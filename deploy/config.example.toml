@@ -1,5 +1,9 @@
 # CommsCraft Server configuration (example). Check with: commscraft-server --check-config <file>
 
+# What this node does; a node opens only the listeners of its roles (see deploy/README.md,
+# "Roles and network zones"). Without roles: a front end with what the sections configure.
+# roles = ["frontend", "web"]        # frontend, relay, media (with frontend), web
+
 [server]
 fqdn = "pool01.example.org"          # TLS certificate name; Kerberos service principal sip/<fqdn>
 listen = "0.0.0.0:5061"              # SIP over TLS only

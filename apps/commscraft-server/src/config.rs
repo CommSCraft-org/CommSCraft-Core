@@ -9,6 +9,10 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// What this node does (see [`Role`]); default: what the sections configure, as before
+    /// roles existed.
+    #[serde(default)]
+    pub roles: Option<Vec<Role>>,
     pub server: Server,
     #[serde(default)]
     pub limits: Limits,
@@ -822,7 +826,136 @@ pub struct User {
     pub sip: String,
 }
 
+/// A node's role. A node opens only the listeners of its roles and holds only the keys they need,
+/// so roles can be put into different network zones (deny by default between them).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// SIP over TLS and WebSocket, registrar, presence, conferences; needs the Kerberos keytab.
+    Frontend,
+    /// The media relay (TURN, `[relay]` with `serve`).
+    Relay,
+    /// The A/V MCU (`[av]`); for now on a front end.
+    Media,
+    /// The web services (`[autodiscover]`: Autodiscover, `/.well-known/commscraft`, meeting
+    /// links, address book, certificate service).
+    Web,
+}
+
+/// The effective roles of a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Roles {
+    pub frontend: bool,
+    pub relay: bool,
+    pub media: bool,
+    pub web: bool,
+}
+
+impl Roles {
+    /// The names of the roles that are on, in a fixed order (for the log and `--check-config`).
+    pub fn names(&self) -> Vec<&'static str> {
+        [
+            ("frontend", self.frontend),
+            ("relay", self.relay),
+            ("media", self.media),
+            ("web", self.web),
+        ]
+        .into_iter()
+        .filter_map(|(n, on)| on.then_some(n))
+        .collect()
+    }
+}
+
 impl Config {
+    /// The node's roles: as configured, else derived from the sections (the behaviour before
+    /// roles existed: a front end with whatever else is configured).
+    pub fn roles(&self) -> Roles {
+        match &self.roles {
+            Some(list) => Roles {
+                frontend: list.contains(&Role::Frontend),
+                relay: list.contains(&Role::Relay),
+                media: list.contains(&Role::Media),
+                web: list.contains(&Role::Web),
+            },
+            None => Roles {
+                frontend: true,
+                relay: self.relay.as_ref().is_some_and(|r| r.serve),
+                media: self.av.is_some(),
+                web: self.autodiscover.is_some(),
+            },
+        }
+    }
+
+    /// The node's own listening ports, which the relay never treats as a peer (SRV-SR-25):
+    /// SIP over TLS only on a front end, every other listener as configured.
+    pub fn service_ports(&self) -> Vec<u16> {
+        let mut ports = Vec::new();
+        if self.roles().frontend {
+            ports.push(self.server.listen.port());
+        }
+        ports.extend(self.websocket.as_ref().map(|w| w.listen.port()));
+        ports.extend(self.admin.as_ref().map(|a| a.listen.port()));
+        ports.extend(self.health.as_ref().map(|a| a.listen.port()));
+        ports.extend(self.autodiscover.as_ref().map(|a| a.listen.port()));
+        ports.extend(self.cluster.as_ref().map(|a| a.listen.port()));
+        ports
+    }
+
+    /// The sections must match the roles (SRV-SR-29): a role without its section, or a section
+    /// whose listener or key the node's roles do not need, stops the start.
+    fn check_roles(&self) -> Result<(), String> {
+        if let Some(list) = &self.roles {
+            if list.is_empty() {
+                return Err("roles: name at least one role".into());
+            }
+            let mut seen = list.clone();
+            seen.dedup();
+            if seen.len() != list.len() {
+                return Err("roles: a role is named twice".into());
+            }
+        }
+        let r = self.roles();
+        let serves = self.relay.as_ref().is_some_and(|x| x.serve);
+        if r.relay != serves {
+            return Err(if r.relay {
+                "roles: relay needs [relay] with serve = true".into()
+            } else {
+                "roles: [relay] serve = true needs the relay role".into()
+            });
+        }
+        if r.media != self.av.is_some() {
+            return Err(if r.media {
+                "roles: media needs [av]".into()
+            } else {
+                "roles: [av] needs the media role".into()
+            });
+        }
+        if r.media && !r.frontend {
+            return Err("roles: media runs on a front end for now (add frontend)".into());
+        }
+        if r.web != self.autodiscover.is_some() {
+            return Err(if r.web {
+                "roles: web needs [autodiscover]".into()
+            } else {
+                "roles: [autodiscover] needs the web role".into()
+            });
+        }
+        if !r.frontend {
+            for (name, set) in [
+                ("websocket", self.websocket.is_some()),
+                ("cluster", self.cluster.is_some()),
+                ("ldap", self.ldap.is_some()),
+                ("ntlm_test_mode", self.ntlm_test_mode.is_some()),
+                ("persistent_chat", self.persistent_chat.is_some()),
+            ] {
+                if set {
+                    return Err(format!("roles: [{name}] needs the frontend role"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn parse(text: &str) -> Result<Self, String> {
         Self::parse_for(text, None)
@@ -879,6 +1012,7 @@ impl Config {
             return Err("server.fqdn is not a host name".into());
         }
         self.websocket_url()?;
+        self.check_roles()?;
         if s.domains.is_empty() || !s.domains.iter().all(|d| host_ok(d)) {
             return Err("server.domains must list SIP domains".into());
         }
@@ -1468,6 +1602,77 @@ sip = "sip:Alice@example.test"
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }
+    }
+
+    /// SRV-SR-29: roles decide the listeners; the sections must match them.
+    #[test]
+    fn roles_must_match_the_sections() {
+        let relay = "[relay]\nsecret_file = \"/r\"\naddress = \"192.0.2.50\"\n";
+        let token_only = format!("{relay}serve = false\n");
+        let av = "[av]\naddress = \"192.0.2.51\"\n";
+        let web = "[autodiscover]\nlisten = \"0.0.0.0:443\"\n";
+        let ws = "[websocket]\nlisten = \"0.0.0.0:8445\"\n";
+        let with = |roles: &str, rest: &str| Config::parse(&format!("{roles}\n{GOOD}\n{rest}"));
+        // Without roles: a front end with what the sections configure (as before).
+        let c = with("", &format!("{relay}{web}")).unwrap();
+        assert_eq!(
+            c.roles(),
+            Roles {
+                frontend: true,
+                relay: true,
+                media: false,
+                web: true
+            }
+        );
+        let c = with("", &token_only).unwrap();
+        assert!(!c.roles().relay && c.roles().frontend);
+        // A relay-only and a web-only node.
+        let c = with("roles = [\"relay\"]", relay).unwrap();
+        assert_eq!(
+            c.roles(),
+            Roles {
+                relay: true,
+                ..Roles::default()
+            }
+        );
+        let c = with("roles = [\"web\"]", web).unwrap();
+        assert_eq!(
+            c.roles(),
+            Roles {
+                web: true,
+                ..Roles::default()
+            }
+        );
+        assert!(with("roles = [\"frontend\", \"media\"]", av).is_ok());
+        // Mismatches stop the start.
+        for (roles, rest) in [
+            ("roles = []", String::new()),
+            ("roles = [\"frontend\", \"frontend\"]", String::new()),
+            ("roles = [\"edge\"]", String::new()),
+            ("roles = [\"relay\"]", String::new()),
+            ("roles = [\"relay\"]", token_only.clone()),
+            ("roles = [\"frontend\"]", relay.to_string()),
+            ("roles = [\"media\"]", av.to_string()),
+            ("roles = [\"frontend\"]", av.to_string()),
+            ("roles = [\"web\"]", String::new()),
+            ("roles = [\"frontend\"]", web.to_string()),
+            ("roles = [\"relay\"]", format!("{relay}{ws}")),
+            ("roles = [\"web\"]", format!("{web}{ws}")),
+        ] {
+            assert!(with(roles, &rest).is_err(), "{roles} {rest}");
+        }
+    }
+
+    /// SRV-SR-25: the relay never relays to the node's own listeners, the WebSocket one included.
+    #[test]
+    fn the_relay_keeps_off_every_own_listener() {
+        let relay = "[relay]\nsecret_file = \"/r\"\naddress = \"192.0.2.50\"\n";
+        let ws = "[websocket]\nlisten = \"0.0.0.0:8445\"\n";
+        let c = Config::parse(&format!("{GOOD}\n{relay}{ws}")).unwrap();
+        let ports = c.service_ports();
+        assert!(ports.contains(&5061) && ports.contains(&8445), "{ports:?}");
+        let c = Config::parse(&format!("roles = [\"relay\"]\n{GOOD}\n{relay}")).unwrap();
+        assert!(!c.service_ports().contains(&5061));
     }
 
     #[test]

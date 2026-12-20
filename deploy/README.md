@@ -188,6 +188,26 @@ still applies to them.
 (persistent through the node's firewall configuration). Clients relayed on the conference's own
 node work without it (the relay hands over internally).
 
+## Roles and network zones
+
+A node runs only the roles named in `roles`, opens only their listeners and holds only their
+keys, so the roles can be placed in different network zones with deny-by-default filtering
+between them:
+
+| Role | Section | Listens | Keys on the node |
+|---|---|---|---|
+| `frontend` | `[server]` (always), `[websocket]`, `[cluster]`, `[ldap]`, `[persistent_chat]` | SIP over TLS, WebSocket, cluster | Kerberos keytab, store access |
+| `relay` | `[relay]` with `serve = true` | TURN (UDP 3478 and relay ports) | relay secret only |
+| `media` | `[av]` | media ports | – (on a front end for now) |
+| `web` | `[autodiscover]` (and `[tls_dsk]` for the certificate service) | HTTPS | TLS key; with `[tls_dsk]` the user CA key and the HTTP keytab |
+
+Without `roles` a node is a front end with whatever its sections configure (as before). A
+relay-only node still needs `[server]` for its name and certificate, but opens no SIP
+listener. Example of a relay node in its own zone: `roles = ["relay"]` with `[relay]`, plus
+`[health]` for the load balancer. A front end that issues relay tokens for relays elsewhere
+keeps `[relay]` with `serve = false` and the same secret. The edge role for a DMZ (external
+SIP over WebSocket, connections opened only from inside) follows.
+
 ## Cluster (several front-end nodes, P3 in progress)
 
 `[cluster]` (see `config.example.toml`) connects the nodes over mutual TLS with a CA of their

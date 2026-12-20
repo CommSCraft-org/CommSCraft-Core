@@ -358,3 +358,14 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   name (no IP literal, no user info), a valid port and a plain path without query, fragment or
   characters that could break JSON or a header; anything else stops the start. GET and HEAD
   only. The client accepts the endpoint only inside the user's SIP domain.
+- **SRV-SR-29** Roles and network zones: a node runs only the roles named in `roles`
+  (`frontend`, `relay`, `media`, `web`; without `roles` a front end with what its sections
+  configure, as before). It opens only the listeners of its roles and holds only their keys: a
+  node without `frontend` opens no SIP listener, loads no Kerberos keytab for SIP and runs no
+  SIP core, so a relay or web node can sit in another zone (deny by default between zones;
+  NIST SP 800-53 SC-7, IEC 62443-3-3 SR 5.1/5.2, ISO/IEC 27001:2022 A.8.22, CIS 12.2, ENS
+  mp.com.4). The sections must match the roles – a role without its section, or a section
+  another role needs (`[websocket]`, `[cluster]`, `[ldap]`, `[persistent_chat]`,
+  `[ntlm_test_mode]` need `frontend`; `[relay]` with `serve`, `[av]` and `[autodiscover]` need
+  their roles), an empty or repeated role stop the start. The relay never relays to any
+  listener of its own node, the WebSocket listener included (SRV-SR-25).
