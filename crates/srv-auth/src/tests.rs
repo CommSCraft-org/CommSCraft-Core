@@ -872,11 +872,13 @@ fn transport_bound_connections() {
             ..
         }
     ));
-    // A second bound connection of the same endpoint replaces the first.
+    // A second bound connection of the same endpoint and principal takes it over
+    // (make-before-break): moved, not replaced.
     a.bind(3, "alice@EXAMPLE.TEST".into(), NOW + 600);
     assert!(matches!(
         a.process(&register(5, EPID), 3, NOW + 2, &mut acc, &Dir, &mut rng),
-        Outcome::Authenticated { first: true, replaced, .. } if replaced == vec![1]
+        Outcome::Authenticated { first: true, replaced, moved, .. }
+            if replaced.is_empty() && moved == vec![1]
     ));
     // At the token's expiry the binding and its SA end.
     let gone = a.expire(NOW + 600);

@@ -792,9 +792,16 @@ impl Core {
                 aor,
                 principal,
                 replaced,
+                moved,
                 first,
             } => {
                 self.by_principal.success(&principal);
+                // Make-before-break (SRV-SR-31): the endpoint's bindings move to this
+                // connection, its presence and dialogs go on; the old connection closes.
+                for old in moved {
+                    self.registrar.move_connection(old, conn, sa);
+                    out.push(Output::Close(old));
+                }
                 for old in replaced {
                     let gone = self.registrar.drop_connection(old);
                     for b in &gone {

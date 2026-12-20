@@ -427,7 +427,11 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   the token. The user is the SIP address in the configured claim and must be an enabled user of
   the directory (SRV-SR-03); the connection is then authenticated by its transport: requests on
   it need no MS-SIPAE credentials and nothing is signed (TLS protects it), but only on that
-  connection, and the binding, its SAs and the connection end when the token expires. The
+  connection, and the binding, its SAs and the connection end when the token expires. Before
+  that the client may open a new connection with a fresh token and register the same endpoint
+  there (make-before-break): when the old connection was authenticated the same way for the same
+  principal, its bindings move to the new one (no unregistration, dialogs and presence go on) and
+  the old connection is closed; any other connection of the endpoint is replaced as before. The
   provider's metadata and key set are fetched over HTTPS with configured trust anchors only (no
   redirects, 64 KiB, 10 s), the metadata's `issuer` must be identical (RFC 8414 §3.3); until a
   key set is loaded every token fails.
