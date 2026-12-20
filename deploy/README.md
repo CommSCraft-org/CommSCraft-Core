@@ -64,6 +64,30 @@ is refused), sends an RSA 3072 request (CommSCraft 1.7.8 or later; older clients
 and are refused) and signs in with the certificate. A disabled or deleted user can no longer
 sign in with an issued certificate; there is no revocation list yet.
 
+## Sign-in with an OpenID Connect provider (optional)
+
+With `[oidc]` the WebSocket accepts access tokens of an external identity provider (SRV-SR-31);
+the server is a resource server only and never sees passwords. Needs `[websocket]`.
+
+1. At the provider: a public client (`client_id`) for the CommSCraft client with the
+   authorization code flow and PKCE (and the device grant for the command line), DPoP-bound
+   access tokens as JWT with `typ` `at+jwt`, the audience `audience`, and a claim with the user's
+   SIP address (`identity_claim`). Signing keys ES256/ES384 or PS256/384/512 with RSA ≥ 3000 bits.
+2. `[oidc]` as in `config.example.toml`; `ca` holds the trust anchors for the provider's HTTPS.
+   The server loads `<issuer>/.well-known/openid-configuration` and the key set at start and
+   every 15 minutes; until the first load every token fails.
+3. `/.well-known/commscraft` then names the provider (`auth.oidc`), so the client knows where
+   to get tokens.
+
+A token is checked at the WebSocket handshake (`Authorization: DPoP …` and a `DPoP` proof for
+`GET` and the `https` form of the announced WebSocket URL); refusals are 401 with
+`WWW-Authenticate: DPoP` and audited without the token. The user must be enabled in the
+directory (`[[users]]` or the store) with that SIP address. The connection closes when the token
+expires; the client reconnects with a fresh one. Without a token the connection works with
+MS-SIPAE as before unless `require = true`. Deviations for providers that cannot do better
+(`accept_types = ["JWT"]`, `allow_rs256 = true`) are the operator's documented decision.
+Not yet through an edge: external users sign in with tokens once the edge checks them.
+
 ## Address book import (optional)
 
 `[ldap]` reads people and mail-enabled groups from Microsoft AD or Samba AD into the store

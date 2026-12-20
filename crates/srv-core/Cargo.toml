@@ -28,6 +28,7 @@ commscraft-register = { workspace = true }
 commscraft-session = { workspace = true }
 commscraft-xccos = { workspace = true }
 commscraft-sipae = { workspace = true }
+commscraft-sip-identity = { workspace = true }
 commscraft-srv-auth = { path = "../srv-auth" }
 commscraft-srv-certprov = { path = "../srv-certprov" }
 commscraft-srv-ntlm = { path = "../srv-ntlm" }

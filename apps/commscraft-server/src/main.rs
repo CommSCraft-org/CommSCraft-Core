@@ -15,6 +15,7 @@ mod config;
 mod edge;
 mod ldap;
 mod meetings;
+mod oidc;
 mod relay;
 #[cfg(test)]
 mod secrets_tests;

@@ -1,0 +1,297 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic
+)]
+use super::*;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+
+pub(crate) const NOW: u64 = 1_800_000_000;
+const ISS: &str = "https://idp.example.test/realms/cs";
+pub(crate) const WSS: &str = "wss://localhost/sip";
+
+fn b64(b: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(b)
+}
+
+pub(crate) struct Key(EcdsaKeyPair);
+
+impl Key {
+    pub(crate) fn new() -> Self {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        Self(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap())
+    }
+    fn jwk(&self) -> Value {
+        let p = self.0.public_key().as_ref();
+        json!({"kty": "EC", "crv": "P-256", "x": b64(&p[1..33]), "y": b64(&p[33..65])})
+    }
+    pub(crate) fn public(&self) -> token::PublicKey {
+        let p = self.0.public_key().as_ref();
+        token::PublicKey::Ec {
+            crv: token::Curve::P256,
+            x: p[1..33].to_vec(),
+            y: p[33..65].to_vec(),
+        }
+    }
+    fn sign(&self, header: Value, claims: Value) -> String {
+        let input = format!(
+            "{}.{}",
+            b64(header.to_string().as_bytes()),
+            b64(claims.to_string().as_bytes())
+        );
+        let sig = self.0.sign(&SystemRandom::new(), input.as_bytes()).unwrap();
+        format!("{input}.{}", b64(sig.as_ref()))
+    }
+}
+
+fn cfg(require: bool) -> Oidc {
+    Oidc {
+        issuer: ISS.into(),
+        audience: "commscraft".into(),
+        client_id: "commscraft-client".into(),
+        scope: "openid".into(),
+        required_scopes: Vec::new(),
+        identity_claim: "upn".into(),
+        accept_types: Vec::new(),
+        allow_rs256: false,
+        require,
+        ca: PathBuf::from("/nonexistent"),
+    }
+}
+
+pub(crate) struct Setup {
+    pub(crate) idp: Key,
+    pub(crate) device: Key,
+    pub(crate) v: Arc<Verifier>,
+}
+
+pub(crate) fn setup(require: bool) -> Setup {
+    let idp = Key::new();
+    let device = Key::new();
+    let v = Verifier::new(&cfg(require), WSS);
+    let mut k = idp.jwk();
+    k["kid"] = json!("k1");
+    v.set_jwks(token::Jwks::parse(json!({"keys": [k]}).to_string().as_bytes()).unwrap());
+    Setup {
+        idp,
+        device,
+        v: Arc::new(v),
+    }
+}
+
+impl Setup {
+    pub(crate) fn token(&self, bound_to: &Key) -> String {
+        self.token_at(bound_to, NOW)
+    }
+    pub(crate) fn token_at(&self, bound_to: &Key, now: u64) -> String {
+        self.idp.sign(
+            json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}),
+            json!({"iss": ISS, "aud": "commscraft", "sub": "u1", "upn": "Alice@Example.test",
+                   "exp": now + 600, "cnf": {"jkt": token::thumbprint(&bound_to.public())}}),
+        )
+    }
+    pub(crate) fn proof(&self, at: &str, jti: &str, htu: &str) -> String {
+        self.proof_at(at, jti, htu, NOW)
+    }
+    pub(crate) fn proof_at(&self, at: &str, jti: &str, htu: &str, now: u64) -> String {
+        let ath =
+            b64(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, at.as_bytes()).as_ref());
+        self.device.sign(
+            json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.device.jwk()}),
+            json!({"jti": jti, "htm": "GET", "htu": htu, "iat": now, "ath": ath}),
+        )
+    }
+}
+
+/// SRV-SR-31: the handshake headers – a good token and proof give the user's SIP address and
+/// the token's expiry; each fault gives the right `error` for `WWW-Authenticate`.
+#[test]
+fn handshake_credentials_are_checked() {
+    let s = setup(false);
+    let htu = "https://localhost/sip";
+    let at = s.token(&s.device);
+    let auth = format!("DPoP {at}");
+    let ok =
+        s.v.check(&[&auth], &[&s.proof(&at, "j1", htu)], NOW)
+            .unwrap();
+    assert_eq!(
+        ok,
+        Some(Identity {
+            aor: "sip:alice@example.test".into(),
+            until: NOW + 600
+        })
+    );
+    let err = |a: &[&str], d: &[&str]| s.v.check(a, d, NOW).unwrap_err().error;
+    // The same proof again: a replay.
+    assert_eq!(
+        err(&[&auth], &[&s.proof(&at, "j1", htu)]),
+        Some("invalid_dpop_proof")
+    );
+    // A proof for another URL, two proofs, none.
+    assert_eq!(
+        err(
+            &[&auth],
+            &[&s.proof(&at, "j2", "https://other.example.test/sip")]
+        ),
+        Some("invalid_dpop_proof")
+    );
+    let p3 = s.proof(&at, "j3", htu);
+    assert_eq!(err(&[&auth], &[&p3, &p3]), Some("invalid_dpop_proof"));
+    assert_eq!(err(&[&auth], &[]), Some("invalid_dpop_proof"));
+    // A token bound to another key; a bearer token; two tokens.
+    let foreign = s.token(&Key::new());
+    assert_eq!(
+        err(
+            &[&format!("DPoP {foreign}")],
+            &[&s.proof(&foreign, "j4", htu)]
+        ),
+        Some("invalid_token")
+    );
+    assert_eq!(
+        err(&[&format!("DPoP {at}"), &auth], &[&s.proof(&at, "j5", htu)]),
+        Some("invalid_request")
+    );
+    // A Bearer token is not ours: like no credentials, but a DPoP proof alone is refused.
+    assert_eq!(s.v.check(&[&format!("Bearer {at}")], &[], NOW), Ok(None));
+    assert_eq!(err(&[], &[&s.proof(&at, "j6", htu)]), None);
+    // Without any key set: every token fails (fail closed).
+    let empty = Verifier::new(&cfg(false), WSS);
+    assert_eq!(
+        empty
+            .check(&[&auth], &[&s.proof(&at, "j7", htu)], NOW)
+            .unwrap_err()
+            .error,
+        Some("invalid_token")
+    );
+    // The case of the scheme does not matter (RFC 9110 §11.1).
+    assert!(s
+        .v
+        .check(&[&format!("dpop {at}")], &[&s.proof(&at, "j8", htu)], NOW)
+        .is_ok());
+}
+
+/// SRV-SR-31: with `require`, a handshake without a token is refused, without an error code.
+#[test]
+fn a_token_can_be_required() {
+    let s = setup(true);
+    let r = s.v.check(&[], &[], NOW).unwrap_err();
+    assert_eq!(r.error, None);
+    assert_eq!(
+        s.v.challenge(None),
+        "DPoP algs=\"ES256 ES384 PS256 PS384 PS512\""
+    );
+    assert_eq!(
+        s.v.challenge(Some("invalid_token")),
+        "DPoP algs=\"ES256 ES384 PS256 PS384 PS512\", error=\"invalid_token\""
+    );
+}
+
+#[test]
+fn urls_and_metadata() {
+    assert_eq!(
+        https_form("wss://cs01.example.test:8445/sip"),
+        "https://cs01.example.test:8445/sip"
+    );
+    assert_eq!(
+        split_url("https://idp.example.test/realms/cs/certs").unwrap(),
+        ("idp.example.test".into(), 443, "/realms/cs/certs".into())
+    );
+    assert_eq!(
+        split_url("https://idp.example.test:8443?x=1").unwrap(),
+        ("idp.example.test".into(), 8443, "/?x=1".into())
+    );
+    assert_eq!(
+        split_url("https://[2001:db8::1]:8443/k").unwrap(),
+        ("2001:db8::1".into(), 8443, "/k".into())
+    );
+    assert!(split_url("http://idp.example.test/").is_err());
+    assert!(split_url("https://u@idp.example.test/").is_err());
+    let m = json!({"issuer": ISS, "jwks_uri": "https://idp.example.test/k"}).to_string();
+    assert_eq!(
+        metadata(m.as_bytes()).unwrap(),
+        (ISS.into(), "https://idp.example.test/k".into())
+    );
+    let plain = json!({"issuer": ISS, "jwks_uri": "http://idp.example.test/k"}).to_string();
+    assert!(metadata(plain.as_bytes()).is_err());
+    assert!(metadata(b"[]").is_err());
+}
+
+/// SRV-SR-31: the key set is loaded over HTTPS with the configured trust anchors, and only from
+/// metadata naming the configured issuer.
+#[tokio::test]
+async fn the_key_set_is_loaded_from_the_metadata() {
+    use rustls::pki_types::PrivateKeyDer;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata");
+    let provider = Arc::new(crate::tls::provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from_pem_file(dir.join("test-cert.pem")).unwrap()],
+            PrivateKeyDer::from_pem_file(dir.join("test-key.pem")).unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let issuer = format!("https://localhost:{port}/realms/cs");
+    let key = Key::new();
+    let meta_good =
+        json!({"issuer": issuer, "jwks_uri": format!("https://localhost:{port}/certs")})
+            .to_string();
+    let jwks = json!({"keys": [key.jwk()]}).to_string();
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = l.accept().await {
+            let Ok(mut s) = acceptor.accept(tcp).await else {
+                continue;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(&buf[..n]).to_string();
+            let meta = head.starts_with("GET /realms/cs/.well-known/openid-configuration ")
+                || head.starts_with("GET /other/.well-known/openid-configuration ");
+            let body = if meta {
+                meta_good.clone()
+            } else if head.starts_with("GET /certs ") {
+                jwks.clone()
+            } else {
+                String::new()
+            };
+            let status = if body.is_empty() {
+                "404 Not Found"
+            } else {
+                "200 OK"
+            };
+            let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let _ = s.write_all(resp.as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+    let mut c = cfg(false);
+    c.ca = dir.join("test-ca.pem");
+    c.issuer = issuer.clone();
+    let tls = client_config(&c).unwrap();
+    let got = load(&c, &tls).await.unwrap();
+    assert_eq!(got.keys.len(), 1);
+    assert_eq!(got.keys[0].key, key.public());
+    // Metadata of another issuer is refused (RFC 8414 §3.3).
+    c.issuer = format!("https://localhost:{port}/other");
+    assert!(load(&c, &tls).await.unwrap_err().contains("issuer"));
+    // No document: an error, nothing loaded.
+    c.issuer = format!("https://localhost:{port}/none");
+    assert!(load(&c, &tls).await.unwrap_err().contains("404"));
+    // Untrusted server certificate: refused.
+    c.ca = dir.join("cluster-ca.pem");
+    c.issuer = issuer;
+    let other = client_config(&c).unwrap();
+    assert!(load(&c, &other).await.is_err());
+}

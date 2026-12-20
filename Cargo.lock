@@ -518,6 +518,8 @@ dependencies = [
 name = "commscraft-server"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
+ "base64",
  "commscraft-call-media",
  "commscraft-h264uc",
  "commscraft-media",
@@ -540,6 +542,7 @@ dependencies = [
  "commscraft-srv-relay",
  "commscraft-srv-store",
  "commscraft-srv-tlsdsk",
+ "commscraft-srv-token",
  "commscraft-srv-web",
  "commscraft-turn",
  "dhat",
@@ -551,6 +554,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "serde",
+ "serde_json",
  "sha2",
  "tokio",
  "tokio-rustls",
@@ -692,6 +696,7 @@ dependencies = [
  "commscraft-provisioning",
  "commscraft-register",
  "commscraft-session",
+ "commscraft-sip-identity",
  "commscraft-sip-msg",
  "commscraft-sipae",
  "commscraft-srv-auth",

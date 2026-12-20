@@ -217,6 +217,14 @@ async fn serve(
         Service::Admin | Service::Health => None,
     };
     let websocket: Option<Arc<str>> = shared.cfg.websocket_url()?.map(Arc::from);
+    let oidc: Option<Arc<commscraft_srv_web::wellknown::Oidc>> =
+        shared.cfg.oidc.as_ref().map(|o| {
+            Arc::new(commscraft_srv_web::wellknown::Oidc {
+                issuer: o.issuer.clone(),
+                client_id: o.client_id.clone(),
+                scope: o.scope.clone(),
+            })
+        });
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -234,6 +242,7 @@ async fn serve(
         let admins = admins.clone();
         let autodiscover = autodiscover.clone();
         let websocket = websocket.clone();
+        let oidc = oidc.clone();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(CONNECTION_TIMEOUT, async move {
                 let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
@@ -253,6 +262,7 @@ async fn serve(
                     let admins = admins.clone();
                     let autodiscover = autodiscover.clone();
                     let websocket = websocket.clone();
+                    let oidc = oidc.clone();
                     let fingerprint = fingerprint.clone();
                     async move {
                         let r = match read(req).await {
@@ -280,7 +290,11 @@ async fn serve(
                                 (Service::Autodiscover, Some(_), _)
                                     if commscraft_srv_web::wellknown::is_service(&r) =>
                                 {
-                                    commscraft_srv_web::wellknown::handle(&r, websocket.as_deref())
+                                    commscraft_srv_web::wellknown::handle(
+                                        &r,
+                                        websocket.as_deref(),
+                                        oidc.as_deref(),
+                                    )
                                 }
                                 (Service::Autodiscover, Some(cfg), _)
                                     if commscraft_srv_web::meet::is_service(&r) =>

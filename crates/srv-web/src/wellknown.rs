@@ -7,8 +7,14 @@
 //! endpoints:
 //!
 //! ```json
-//! { "version": 1, "sip": { "websocket": "wss://pool.contoso.test:8445/sip" } }
+//! { "version": 1, "sip": { "websocket": "wss://pool.contoso.test:8445/sip" },
+//!   "auth": { "oidc": { "issuer": "https://idp.contoso.test/realms/cs",
+//!                       "client_id": "commscraft", "scope": "openid", "dpop": true } } }
 //! ```
+//!
+//! `auth.oidc` names the identity provider whose DPoP-bound access tokens the WebSocket accepts
+//! (SRV-SR-31): the "preconfigured" authorization server of [RFC 8898] §1.4.2; the client finds
+//! the provider's endpoints in its metadata ([RFC 8414]). Only when `[oidc]` is configured.
 //!
 //! It is public by nature (it is fetched before sign-in): it holds nothing but the endpoint the
 //! operator configured, no version, no user data (SRV-SR-28). The client only accepts endpoints
@@ -17,6 +23,8 @@
 //! [RFC 8615]: https://www.rfc-editor.org/rfc/rfc8615
 //! [RFC 7118]: https://www.rfc-editor.org/rfc/rfc7118
 //! [RFC 8259]: https://www.rfc-editor.org/rfc/rfc8259
+//! [RFC 8414]: https://www.rfc-editor.org/rfc/rfc8414
+//! [RFC 8898]: https://www.rfc-editor.org/rfc/rfc8898
 
 use crate::{Request, Response};
 
@@ -24,6 +32,14 @@ use crate::{Request, Response};
 pub const PATH: &str = "/.well-known/commscraft";
 /// The document version.
 pub const VERSION: u32 = 1;
+
+/// The identity provider named to clients (`auth.oidc`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Oidc {
+    pub issuer: String,
+    pub client_id: String,
+    pub scope: String,
+}
 
 pub fn is_service(req: &Request) -> bool {
     req.path == PATH
@@ -73,14 +89,22 @@ pub fn check_url(url: &str) -> Result<(), String> {
 
 /// The document for the configured endpoint (checked with [`check_url`] at start-up); 404 when
 /// SIP over WebSocket is off.
-pub fn handle(req: &Request, websocket: Option<&str>) -> Response {
+pub fn handle(req: &Request, websocket: Option<&str>, oidc: Option<&Oidc>) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return Response::error(405, "method not allowed");
     }
     let Some(url) = websocket else {
         return Response::error(404, "not found");
     };
-    let doc = serde_json::json!({ "version": VERSION, "sip": { "websocket": url } });
+    let mut doc = serde_json::json!({ "version": VERSION, "sip": { "websocket": url } });
+    if let (Some(o), Some(m)) = (oidc, doc.as_object_mut()) {
+        m.insert(
+            "auth".into(),
+            serde_json::json!({ "oidc": {
+                "issuer": o.issuer, "client_id": o.client_id, "scope": o.scope, "dpop": true
+            } }),
+        );
+    }
     let mut r = Response::new(200, "application/json", doc.to_string());
     // Cached for an hour, like other discovery answers; changes are rare.
     r.headers.push(("Cache-Control", "max-age=3600".into()));
@@ -104,20 +128,45 @@ mod tests {
 
     #[test]
     fn names_only_the_websocket_endpoint() {
-        let r = handle(&req("GET", PATH), Some("wss://pool.contoso.test:8445/sip"));
+        let r = handle(
+            &req("GET", PATH),
+            Some("wss://pool.contoso.test:8445/sip"),
+            None,
+        );
         assert_eq!((r.status, r.content_type), (200, "application/json"));
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
             v,
             serde_json::json!({"version": 1, "sip": {"websocket": "wss://pool.contoso.test:8445/sip"}})
         );
-        assert_eq!(handle(&req("GET", PATH), None).status, 404);
+        assert_eq!(handle(&req("GET", PATH), None, None).status, 404);
         assert_eq!(
-            handle(&req("POST", PATH), Some("wss://a.contoso.test/sip")).status,
+            handle(&req("POST", PATH), Some("wss://a.contoso.test/sip"), None).status,
             405
         );
         assert!(is_service(&req("GET", PATH)));
         assert!(!is_service(&req("GET", "/.well-known/commscraft/x")));
+    }
+
+    /// SRV-SR-31: the provider appears only when configured, with nothing but its public data.
+    #[test]
+    fn names_the_identity_provider_when_configured() {
+        let o = Oidc {
+            issuer: "https://idp.contoso.test/realms/cs".into(),
+            client_id: "commscraft".into(),
+            scope: "openid".into(),
+        };
+        let r = handle(
+            &req("GET", PATH),
+            Some("wss://pool.contoso.test/sip"),
+            Some(&o),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(
+            v["auth"],
+            serde_json::json!({"oidc": {"issuer": "https://idp.contoso.test/realms/cs",
+                "client_id": "commscraft", "scope": "openid", "dpop": true}})
+        );
     }
 
     #[test]

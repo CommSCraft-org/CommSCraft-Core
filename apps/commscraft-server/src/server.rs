@@ -86,6 +86,8 @@ pub(crate) enum ToConn {
 
 pub(crate) enum ToCore {
     Opened(ConnId, SocketAddr, mpsc::Sender<ToConn>, Arc<AtomicUsize>),
+    /// The connection is authenticated by an access token (SRV-SR-31): SIP address, expiry.
+    Bound(ConnId, String, u64),
     Message(ConnId, Message),
     /// Presence between nodes (from a node connection).
     Cluster(ConnId, commscraft_srv_core::ClusterMsg),
@@ -404,7 +406,20 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 "listening on {} (SIP over secure WebSocket, path {})",
                 w.listen, w.path
             ));
-            Some((l, tls, Arc::<str>::from(w.path.as_str())))
+            // Access tokens of the provider (SRV-SR-31): the key set is kept current.
+            let oidc = match (&cfg.oidc, cfg.websocket_url()?) {
+                (Some(o), Some(url)) => {
+                    let v = Arc::new(crate::oidc::Verifier::new(o, &url));
+                    tokio::spawn(crate::oidc::refresh(v.clone(), o.clone()));
+                    audit::info(&format!(
+                        "access tokens of {} accepted at the WebSocket",
+                        o.issuer
+                    ));
+                    Some(v)
+                }
+                _ => None,
+            };
+            Some((l, tls, Arc::<str>::from(w.path.as_str()), oidc))
         }
         None => None,
     };
@@ -651,7 +666,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             }
             r = async {
                 match &websocket {
-                    Some((l, _, _)) => l.accept().await,
+                    Some((l, _, _, _)) => l.accept().await,
                     None => std::future::pending().await,
                 }
             } => {
@@ -659,7 +674,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     Ok(v) => v,
                     Err(e) => { audit::warn(&format!("accept failed (WebSocket): {e}")); continue; }
                 };
-                let Some((_, tls, path)) = &websocket else { continue };
+                let Some((_, tls, path, oidc)) = &websocket else { continue };
                 if is_blocked(&blocked, Source::from(peer.ip()), now()) {
                     drop(tcp);
                     continue;
@@ -671,9 +686,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     continue;
                 };
                 let conn: ConnId = ids.fetch_add(1, Ordering::Relaxed);
-                let (tls, path, core_tx) = (tls.clone(), path.clone(), core_tx.clone());
+                let (tls, path, core_tx, oidc) = (tls.clone(), path.clone(), core_tx.clone(), oidc.clone());
                 tokio::spawn(async move {
-                    crate::ws::connection(conn, peer, tcp, tls, core_tx, path).await;
+                    crate::ws::connection(conn, peer, tcp, tls, core_tx, path, oidc).await;
                     drop(permit);
                 });
             }
@@ -802,6 +817,10 @@ async fn core_task(
                 Vec::new()
             }
             ToCore::AvFailed(leg) => core.av_failed(leg, now(), &mut rng),
+            ToCore::Bound(id, aor, until) => {
+                core.bind_connection(id, aor, until);
+                Vec::new()
+            }
             ToCore::Message(id, msg) => {
                 let mut env = Env {
                     acceptor: &mut acceptor,

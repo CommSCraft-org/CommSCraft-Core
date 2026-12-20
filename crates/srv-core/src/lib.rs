@@ -541,6 +541,12 @@ impl Core {
         &self.registrar
     }
 
+    /// A connection authenticated by its transport (an access token at the WebSocket handshake,
+    /// SRV-SR-31) for `principal` until `until`.
+    pub fn bind_connection(&mut self, conn: ConnId, principal: String, until: u64) {
+        self.auth.bind(conn, principal, until);
+    }
+
     pub fn authenticator(&self) -> &Authenticator {
         &self.auth
     }

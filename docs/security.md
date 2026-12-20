@@ -352,7 +352,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   to the top Via (§5.3), so addresses of proxies in front of the server are not disclosed.
 - **SRV-SR-28** The discovery document `GET /.well-known/commscraft` ([RFC 8615] §3; on the
   Autodiscover listener, `srv-web::wellknown`) is public by nature (read before sign-in): it
-  names only the configured `wss://` endpoint, no version, no user or deployment data, and is
+  names only the configured `wss://` endpoint (and, with `[oidc]`, the provider's issuer,
+  public client id and scope: public data of the provider), no version, no user or deployment data, and is
   404 while SIP over WebSocket is off. The URL (`websocket.public_url`, default from
   `server.fqdn`, the listen port and the path) is checked at start-up: `wss://`, a DNS host
   name (no IP literal, no user info), a valid port and a plain path without query, fragment or
@@ -410,3 +411,14 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   replay cache that fails closed when full. Compact forms are at most 8 KiB, base64url must be
   canonical without padding, a `crit` header fails, a JWK set is at most 64 KiB and 32 keys and
   may carry no private key.
+  The token comes with the WebSocket handshake (`Authorization: DPoP`, RFC 9449 §7.1), never
+  inside SIP; the proof is for `GET` and the `https` form of the announced WebSocket URL. A
+  refusal is 401 with `WWW-Authenticate: DPoP` (`invalid_token`, `invalid_dpop_proof`,
+  `invalid_request`; none without credentials, RFC 6750 §3.1), audited with the reason, never
+  the token. The user is the SIP address in the configured claim and must be an enabled user of
+  the directory (SRV-SR-03); the connection is then authenticated by its transport: requests on
+  it need no MS-SIPAE credentials and nothing is signed (TLS protects it), but only on that
+  connection, and the binding, its SAs and the connection end when the token expires. The
+  provider's metadata and key set are fetched over HTTPS with configured trust anchors only (no
+  redirects, 64 KiB, 10 s), the metadata's `issuer` must be identical (RFC 8414 §3.3); until a
+  key set is loaded every token fails.

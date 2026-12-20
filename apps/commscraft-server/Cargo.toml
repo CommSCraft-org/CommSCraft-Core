@@ -33,14 +33,16 @@ commscraft-srv-ldap = { path = "../../crates/srv-ldap" }
 commscraft-srv-ntlm = { version = "0.1.0", path = "../../crates/srv-ntlm" }
 commscraft-srv-store = { version = "0.1.0", path = "../../crates/srv-store" }
 commscraft-srv-tlsdsk = { version = "0.1.0", path = "../../crates/srv-tlsdsk" }
+commscraft-srv-token = { path = "../../crates/srv-token" }
 commscraft-srv-web = { version = "0.1.0", path = "../../crates/srv-web" }
 getrandom = "0.4.4"
 http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper = { version = "1.13.1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
 sha2 = "0.11.0"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
@@ -54,6 +56,8 @@ zeroize = "1.9.2"
 workspace = true
 
 [dev-dependencies]
+aws-lc-rs = "1.20.0"
+base64 = "0.23.1"
 commscraft-register = { workspace = true }
 commscraft-sipae = { workspace = true }
 

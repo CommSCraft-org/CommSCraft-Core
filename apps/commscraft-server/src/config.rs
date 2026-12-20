@@ -28,6 +28,10 @@ pub struct Config {
     pub autodiscover: Option<Autodiscover>,
     #[serde(default)]
     pub websocket: Option<WebSocket>,
+    /// Sign-in with access tokens of an external OpenID Connect provider at the WebSocket
+    /// handshake (SRV-SR-31).
+    #[serde(default)]
+    pub oidc: Option<Oidc>,
     #[serde(default)]
     pub health: Option<Health>,
     #[serde(default)]
@@ -571,6 +575,97 @@ pub struct WebSocket {
     /// The `wss://` URL clients use, named in `/.well-known/commscraft` (e.g. behind a reverse
     /// proxy); default: `wss://<server.fqdn>:<listen port><path>`.
     pub public_url: Option<String>,
+}
+
+/// The external identity provider whose access tokens open a WebSocket connection
+/// (SRV-SR-31). The server is a resource server only: clients get their tokens from the provider
+/// themselves (named to them in `/.well-known/commscraft`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Oidc {
+    /// The issuer identifier (`https://…`, compared exactly with `iss` and the metadata).
+    pub issuer: String,
+    /// The audience this server expects in `aud`.
+    pub audience: String,
+    /// The public client the CommSCraft client uses at the provider.
+    pub client_id: String,
+    /// The scopes the client asks for.
+    #[serde(default = "default_oidc_scope")]
+    pub scope: String,
+    /// Scopes the access token must carry.
+    #[serde(default)]
+    pub required_scopes: Vec<String>,
+    /// The claim holding the user's SIP address (`sip:` may be left out).
+    #[serde(default = "default_identity_claim")]
+    pub identity_claim: String,
+    /// Further `typ` values accepted besides `at+jwt` (a documented deviation for providers
+    /// that issue `JWT`).
+    #[serde(default)]
+    pub accept_types: Vec<String>,
+    /// RS256 (PKCS#1 v1.5) signatures: a documented deviation (TR-02102-1 §1.5).
+    #[serde(default)]
+    pub allow_rs256: bool,
+    /// Without a token a WebSocket connection is refused (otherwise MS-SIPAE still works on it).
+    #[serde(default)]
+    pub require: bool,
+    /// Trust anchors (PEM) for the provider's metadata and key set.
+    pub ca: PathBuf,
+}
+
+fn default_oidc_scope() -> String {
+    "openid".to_string()
+}
+
+fn default_identity_claim() -> String {
+    "sip".to_string()
+}
+
+/// A scope token ([RFC 6749] §3.3: `%x21 / %x23-5B / %x5D-7E`).
+fn scope_token_ok(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 128
+        && t.bytes()
+            .all(|b| b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b))
+}
+
+impl Oidc {
+    pub fn check(&self) -> Result<(), String> {
+        let plain = |v: &str| {
+            !v.is_empty()
+                && v.len() <= 256
+                && v.chars()
+                    .all(|c| c.is_ascii_graphic() && !"\"\\".contains(c))
+        };
+        let rest = self
+            .issuer
+            .strip_prefix("https://")
+            .ok_or("oidc.issuer must be an https URL")?;
+        let host = rest.split(['/', ':']).next().unwrap_or("");
+        if host.is_empty() || !plain(&self.issuer) || self.issuer.contains(['?', '#', '@']) {
+            return Err("oidc.issuer must be https://host[:port][/path] (RFC 8414 §2)".into());
+        }
+        if !plain(&self.audience) || !plain(&self.client_id) {
+            return Err("oidc.audience and oidc.client_id: 1 … 256 printable characters".into());
+        }
+        if !self.scope.split(' ').all(scope_token_ok)
+            || !self.required_scopes.iter().all(|s| scope_token_ok(s))
+        {
+            return Err("oidc.scope / required_scopes: scope tokens of RFC 6749 §3.3".into());
+        }
+        let name_ok = |v: &str, extra: &str| {
+            !v.is_empty()
+                && v.len() <= 64
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+        };
+        if !name_ok(&self.identity_claim, "_-.:") {
+            return Err("oidc.identity_claim: 1 … 64 of a-z A-Z 0-9 _ - . :".into());
+        }
+        if !self.accept_types.iter().all(|t| name_ok(t, "+/-._")) {
+            return Err("oidc.accept_types: media types".into());
+        }
+        Ok(())
+    }
 }
 
 fn default_ws_path() -> String {
@@ -1135,6 +1230,14 @@ impl Config {
             return Err("server.fqdn is not a host name".into());
         }
         self.websocket_url()?;
+        if let Some(o) = &self.oidc {
+            o.check()?;
+            if self.websocket.is_none() {
+                return Err(
+                    "[oidc] needs [websocket]: tokens come with the WebSocket handshake".into(),
+                );
+            }
+        }
         self.check_roles()?;
         if s.domains.is_empty() || !s.domains.iter().all(|d| host_ok(d)) {
             return Err("server.domains must list SIP domains".into());
@@ -1709,6 +1812,50 @@ domains = ["example.test"]
 principal = "alice@CONTOSO.TEST"
 sip = "sip:Alice@example.test"
 "#;
+
+    /// SRV-SR-31: the provider settings are checked at start-up; tokens need a WebSocket.
+    #[test]
+    fn the_oidc_section_is_checked() {
+        let ws = "[websocket]\nlisten = \"0.0.0.0:8445\"\n";
+        let oidc = |extra: &str| {
+            format!("[oidc]\nissuer = \"https://idp.example.test/realms/cs\"\naudience = \"commscraft\"\nclient_id = \"commscraft-client\"\nca = \"/etc/ssl/certs/ca-certificates.crt\"\n{extra}\n")
+        };
+        let c = Config::parse(&format!("{GOOD}\n{ws}{}", oidc(""))).unwrap();
+        let o = c.oidc.unwrap();
+        assert_eq!(
+            (
+                o.scope.as_str(),
+                o.identity_claim.as_str(),
+                o.allow_rs256,
+                o.require
+            ),
+            ("openid", "sip", false, false)
+        );
+        assert!(
+            Config::parse(&format!("{GOOD}\n{}", oidc(""))).is_err(),
+            "needs [websocket]"
+        );
+        for bad in [
+            "issuer = \"http://idp.example.test\"",
+            "issuer = \"https://idp.example.test/?x\"",
+            "issuer = \"https://\"",
+            "audience = \"\"",
+            "scope = \"openid \\\"x\"",
+            "identity_claim = \"a b\"",
+            "accept_types = [\"JWT;x\"]",
+        ] {
+            let key = bad.split(' ').next().unwrap();
+            let text = oidc("")
+                .lines()
+                .filter(|l| !l.starts_with(key))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                Config::parse(&format!("{GOOD}\n{ws}{text}\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
 
     /// SRV-SR-28: the URL of `/.well-known/commscraft` is checked when the file is read.
     #[test]
