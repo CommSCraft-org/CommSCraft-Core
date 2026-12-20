@@ -31,6 +31,7 @@ commscraft-srv-cluster = { path = "../crates/srv-cluster" }
 commscraft-srv-conf = { path = "../crates/srv-conf" }
 commscraft-srv-relay = { path = "../crates/srv-relay" }
 commscraft-srv-edge = { path = "../crates/srv-edge" }
+commscraft-srv-token = { path = "../crates/srv-token" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 zeroize = "1"
@@ -120,5 +121,11 @@ bench = false
 [[bin]]
 name = "edge"
 path = "fuzz_targets/edge.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
 test = false
 doc = false
