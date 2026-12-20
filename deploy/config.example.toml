@@ -54,6 +54,15 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # [health]
 # listen = "0.0.0.0:8444"
 
+
+# SIP over secure WebSocket (RFC 7118) for the CommSCraft client, e.g. behind an ingress or
+# reverse proxy on 443 that forwards the path below. Same certificate as SIP unless set.
+# [websocket]
+# listen = "0.0.0.0:8445"
+# path = "/sip"
+# certificate = "/etc/commscraft-server/ws.pem"
+# private_key = "/etc/commscraft-server/ws-key.pem"
+
 # [autodiscover]
 # listen = "0.0.0.0:443"
 # certificate = "/etc/commscraft-server/tls/web.pem"     # default: the SIP certificate

@@ -20,6 +20,7 @@ mod secrets_tests;
 mod server;
 mod tls;
 mod web;
+mod ws;
 
 use std::process::ExitCode;
 
