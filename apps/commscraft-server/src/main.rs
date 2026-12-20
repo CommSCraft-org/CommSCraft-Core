@@ -160,10 +160,17 @@ fn main() -> ExitCode {
         ["--check-config", path] | ["--check-config", path, "--node", _] => {
             match load_for(path, args.get(3).copied()) {
                 Ok(c) => {
+                    let r = c.roles();
+                    let roles = r.names();
+                    let sip = if r.frontend {
+                        format!(" on {}", c.server.listen)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "configuration ok: {} on {}, {} domain(s), {} user(s)",
+                        "configuration ok: {}{sip}, roles {}, {} domain(s), {} user(s)",
                         c.server.fqdn,
-                        c.server.listen,
+                        roles.join(", "),
                         c.server.domains.len(),
                         c.users.len()
                     );

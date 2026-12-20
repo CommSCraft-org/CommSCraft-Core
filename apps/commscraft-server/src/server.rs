@@ -247,6 +247,39 @@ async fn start_cluster(
     Ok(result)
 }
 
+/// Starts the media relay (TURN) of `[relay]` on this node.
+fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result<(), String> {
+    let service = cfg.service_ports();
+    let mut nonce_key = [0u8; 32];
+    getrandom::fill(&mut nonce_key).map_err(|_| "relay: no entropy")?;
+    let turn = commscraft_srv_relay::turn::Turn::new(r.turn_config(service), r.keys()?, nonce_key);
+    let at = crate::relay::At {
+        bind: r.bind_ip(),
+        announce: r.ip(),
+        announce6: r.address6,
+        udp_port: r.udp_port,
+        ports: r.ports,
+    };
+    audit::info(&format!(
+        "relay: TURN on {}:{}/udp (bound to {}), relay ports {}-{}, IPv6 {}",
+        at.announce,
+        at.udp_port,
+        at.bind,
+        at.ports.0,
+        at.ports.1,
+        at.announce6
+            .map_or_else(|| "off".to_string(), |a| a.to_string())
+    ));
+    let status = shared.status.clone();
+    tokio::spawn(async move {
+        if let Err(e) = crate::relay::run(turn, at, status).await {
+            audit::fatal(&e);
+            std::process::exit(1);
+        }
+    });
+    Ok(())
+}
+
 pub async fn run(cfg: Config) -> Result<(), String> {
     let cfg = Arc::new(cfg);
     let shared = Shared {
@@ -310,6 +343,21 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 }
             }
         });
+    }
+    let roles = cfg.roles();
+    audit::info(&format!("roles: {}", roles.names().join(", ")));
+    if !roles.frontend {
+        // No SIP listener, no Kerberos keytab, no core: only the relay and the web services
+        // (started above) with the admin API and the health probes (SRV-SR-29).
+        if let Some(r) = cfg.relay.as_ref().filter(|r| r.serve) {
+            r.mras_config()?;
+            start_turn(&cfg, r, &shared)?;
+        }
+        if let Ok(mut s) = shared.status.lock() {
+            s.ready = true;
+        }
+        std::future::pending::<()>().await;
+        return Ok(());
     }
     let (core_tx, core_rx) = mpsc::channel::<ToCore>(4096);
     let membership = start_cluster(&cfg, &shared, core_tx.clone()).await?;
@@ -451,42 +499,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 m.minutes
             ));
             if r.serve {
-                let mut service = vec![cfg.server.listen.port()];
-                service.extend(cfg.admin.as_ref().map(|a| a.listen.port()));
-                service.extend(cfg.health.as_ref().map(|a| a.listen.port()));
-                service.extend(cfg.autodiscover.as_ref().map(|a| a.listen.port()));
-                service.extend(cfg.cluster.as_ref().map(|a| a.listen.port()));
-                let mut nonce_key = [0u8; 32];
-                getrandom::fill(&mut nonce_key).map_err(|_| "relay: no entropy")?;
-                let turn = commscraft_srv_relay::turn::Turn::new(
-                    r.turn_config(service),
-                    r.keys()?,
-                    nonce_key,
-                );
-                let at = crate::relay::At {
-                    bind: r.bind_ip(),
-                    announce: r.ip(),
-                    announce6: r.address6,
-                    udp_port: r.udp_port,
-                    ports: r.ports,
-                };
-                audit::info(&format!(
-                    "relay: TURN on {}:{}/udp (bound to {}), relay ports {}-{}, IPv6 {}",
-                    at.announce,
-                    at.udp_port,
-                    at.bind,
-                    at.ports.0,
-                    at.ports.1,
-                    at.announce6
-                        .map_or_else(|| "off".to_string(), |a| a.to_string())
-                ));
-                let status = shared.status.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = crate::relay::run(turn, at, status).await {
-                        audit::fatal(&e);
-                        std::process::exit(1);
-                    }
-                });
+                start_turn(&cfg, r, &shared)?;
             }
             core.with_relay(m)
         }
