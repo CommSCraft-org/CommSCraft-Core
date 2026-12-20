@@ -78,6 +78,11 @@ pub struct Counters {
     pub relay_tokens: u64,
     /// Relay token requests refused by policy (SRV-SR-24).
     pub relay_refusals: u64,
+    /// Client connections the edge refused: no front end, per-source or overall limit
+    /// (SRV-SR-30).
+    pub edge_refused: u64,
+    /// Client connections the edge closed for malformed SIP or a failed handshake.
+    pub edge_malformed: u64,
 }
 
 /// A snapshot of the running server.
@@ -114,6 +119,11 @@ pub struct Status {
     #[serde(skip)]
     pub rooms_changed_elsewhere: u64,
     pub chat_endpoints: u64,
+    /// Edge: tunnels from front ends that are up, client connections it carries.
+    pub edge_tunnels: u64,
+    pub edge_clients: u64,
+    /// Front end: tunnels to edges that are up.
+    pub edge_links_up: u64,
     /// The SIP listener is up.
     pub ready: bool,
     /// The node drains before it stops (it takes no new users).
@@ -565,11 +575,78 @@ pub fn metrics(s: &Status) -> String {
         "Endpoints joined to persistent chat rooms on this node.",
         s.chat_endpoints,
     );
+    metric(
+        "commscraft_edge_tunnels",
+        "gauge",
+        "Edge: tunnels from front ends that are up.",
+        s.edge_tunnels,
+    );
+    metric(
+        "commscraft_edge_clients",
+        "gauge",
+        "Edge: client connections carried to the front ends.",
+        s.edge_clients,
+    );
+    metric(
+        "commscraft_edge_refused",
+        "counter",
+        "Edge: client connections refused (no front end, limits).",
+        s.counters.edge_refused,
+    );
+    metric(
+        "commscraft_edge_malformed",
+        "counter",
+        "Edge: client connections closed for a failed handshake or malformed SIP.",
+        s.counters.edge_malformed,
+    );
+    metric(
+        "commscraft_edge_links_up",
+        "gauge",
+        "Front end: tunnels to edges that are up.",
+        s.edge_links_up,
+    );
     out.push_str("# EOF\n");
     out
 }
 
 const USERS: &str = "/v1/users";
+
+/// Status and metrics on a node without a store (edge, relay; SRV-SR-30): the same certificate
+/// check and `read` role as [`handle`]; every other request is 404.
+pub fn handle_status(
+    req: &Request,
+    fingerprint: &str,
+    admins: &[Admin],
+    status: &Status,
+) -> Outcome {
+    let admin = admins
+        .iter()
+        .find(|a| a.fingerprint.eq_ignore_ascii_case(fingerprint));
+    let method = req.method.to_ascii_uppercase();
+    if method != "GET" || !matches!(req.path.as_str(), "/v1/status" | "/metrics") {
+        return Outcome::plain(Response::error(404, "not found"));
+    }
+    if !admin.is_some_and(|a| a.roles.contains(&Role::Read)) {
+        return Outcome {
+            response: Response::error(403, "forbidden"),
+            audit: Some(AdminAudit::Denied {
+                admin: admin.map(|a| a.name.clone()),
+                method,
+                path: req.path.chars().take(200).collect(),
+            }),
+            reload: false,
+            rooms: false,
+        };
+    }
+    if req.path == "/metrics" {
+        return Outcome::plain(Response::new(
+            200,
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+            metrics(status),
+        ));
+    }
+    Outcome::plain(Response::json(200, &serde_json::json!(status)))
+}
 
 /// Handles one admin request. `fingerprint` is the verified client certificate's.
 pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outcome {
@@ -950,5 +1027,57 @@ mod tests {
             let o = handle(&req("GET", "/v1/status", ""), &"aa".repeat(32), &cx).await;
             assert_eq!(body(&o)["counters"]["sign_ins"], 7);
         });
+    }
+
+    /// SRV-SR-30: a node without a store (edge, relay) shows status and metrics to readers only
+    /// and nothing else.
+    #[test]
+    fn without_a_store_only_status_and_metrics_for_readers() {
+        let admins = admins();
+        let status = Status {
+            edge_tunnels: 2,
+            edge_clients: 5,
+            counters: Counters {
+                edge_refused: 3,
+                ..Counters::default()
+            },
+            ..Status::default()
+        };
+        let o = handle_status(
+            &req("GET", "/metrics", ""),
+            &"aa".repeat(32),
+            &admins,
+            &status,
+        );
+        let text = String::from_utf8(o.response.body).unwrap();
+        assert!(text.contains("commscraft_edge_tunnels 2\n"), "{text}");
+        assert!(text.contains("commscraft_edge_clients 5\n"));
+        assert!(text.contains("commscraft_edge_refused_total 3\n"));
+        let o = handle_status(
+            &req("GET", "/v1/status", ""),
+            &"AA".repeat(32),
+            &admins,
+            &status,
+        );
+        assert_eq!(body(&o)["edge_tunnels"], 2);
+        let o = handle_status(
+            &req("GET", "/metrics", ""),
+            &"ee".repeat(32),
+            &admins,
+            &status,
+        );
+        assert_eq!(o.response.status, 403);
+        assert!(matches!(
+            o.audit,
+            Some(AdminAudit::Denied { admin: None, .. })
+        ));
+        for (m, p) in [
+            ("GET", "/v1/users"),
+            ("PUT", "/v1/users/x"),
+            ("POST", "/metrics"),
+        ] {
+            let o = handle_status(&req(m, p, ""), &"bb".repeat(32), &admins, &status);
+            assert_eq!(o.response.status, 404, "{m} {p}");
+        }
     }
 }

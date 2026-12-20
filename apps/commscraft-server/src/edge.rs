@@ -22,6 +22,7 @@ use crate::server::{ToConn, ToCore, CONNECTION_TIMER, HANDSHAKE_TIMEOUT, IDLE_TI
 use commscraft_sip_msg::Limits;
 use commscraft_srv_auth::ConnId;
 use commscraft_srv_edge::{encode, Decoder, Frame, VERSION};
+use commscraft_srv_web::admin::Status;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -116,8 +117,36 @@ impl Drop for SourceSlot {
     }
 }
 
-/// Runs the edge: the external WebSocket listener and the tunnel listener.
-pub async fn run(cfg: Arc<Config>) -> Result<(), String> {
+/// The node's status (`/v1/status`, `/metrics`).
+pub type StatusRef = Arc<Mutex<Status>>;
+
+fn note(s: &StatusRef, f: impl FnOnce(&mut Status)) {
+    if let Ok(mut s) = s.lock() {
+        f(&mut s);
+    }
+}
+
+fn refused(s: &StatusRef, why: &str) {
+    audit::warn(why);
+    note(s, |s| {
+        s.counters.edge_refused = s.counters.edge_refused.saturating_add(1)
+    });
+}
+
+/// What the edge's external listener serves besides SIP over WebSocket – all of it computed
+/// from the request alone, so the DMZ needs nothing from inside for it.
+struct Site {
+    /// WebSocket request path.
+    path: String,
+    /// The URL `/.well-known/commscraft` names (SRV-SR-28).
+    websocket_url: String,
+    /// The Join Manager of meeting links (SRV-SR-23), with this edge as web host.
+    meet: commscraft_srv_web::meet::Config,
+}
+
+/// Runs the edge: the external listener (SIP over secure WebSocket, `/.well-known/commscraft`,
+/// meeting links) and the tunnel listener.
+pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
     let e = cfg.edge.as_ref().ok_or("no [edge]")?;
     let cert = e.certificate.as_ref().unwrap_or(&cfg.server.certificate);
     let key = e.private_key.as_ref().unwrap_or(&cfg.server.private_key);
@@ -131,6 +160,19 @@ pub async fn run(cfg: Arc<Config>) -> Result<(), String> {
         .as_ref()
         .unwrap_or(&cfg.server.private_key);
     let inside = TlsAcceptor::from(crate::tls::https_config(tcert, tkey, Some(&e.tunnel_ca))?);
+    let base = if e.listen.port() == 443 {
+        format!("https://{}", cfg.server.fqdn)
+    } else {
+        format!("https://{}:{}", cfg.server.fqdn, e.listen.port())
+    };
+    let site = Arc::new(Site {
+        path: e.path.clone(),
+        websocket_url: cfg.edge_url()?,
+        meet: commscraft_srv_web::meet::Config {
+            base,
+            domains: cfg.domains(),
+        },
+    });
     let clients = TcpListener::bind(e.listen)
         .await
         .map_err(|x| format!("{}: {x}", e.listen))?;
@@ -138,51 +180,245 @@ pub async fn run(cfg: Arc<Config>) -> Result<(), String> {
         .await
         .map_err(|x| format!("{}: {x}", e.tunnel_listen))?;
     audit::info(&format!(
-        "edge: SIP over secure WebSocket on {} (path {}), tunnels from the front ends on {}",
-        e.listen, e.path, e.tunnel_listen
+        "edge: SIP over secure WebSocket on {} (path {}, announced as {}), tunnels from the front ends on {}",
+        e.listen, e.path, site.websocket_url, e.tunnel_listen
     ));
     let tunnels = Arc::new(Tunnels::default());
     let sources = Arc::new(Sources::default());
     let slots = Arc::new(Semaphore::new(cfg.limits.max_connections));
-    let path: Arc<str> = Arc::from(e.path.as_str());
     let max_per_source = e.max_per_source;
-    let mut next: u64 = 1;
+    let ids = Arc::new(AtomicU64::new(1));
     loop {
         tokio::select! {
             r = tunnels_at.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
-                let (inside, tunnels) = (inside.clone(), tunnels.clone());
-                tokio::spawn(async move { tunnel(tcp, peer, inside, tunnels).await });
+                let (inside, tunnels, status) = (inside.clone(), tunnels.clone(), status.clone());
+                tokio::spawn(async move { tunnel(tcp, peer, inside, tunnels, status).await });
             }
             r = clients.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
-                // Only with a front end to carry it: else refuse at once.
-                let Some(t) = tunnels.pick() else {
-                    audit::warn(&format!("edge: no front end connected; {peer} refused"));
-                    continue;
-                };
                 let Some(slot) = sources.take(peer.ip(), max_per_source) else {
-                    audit::warn(&format!("edge: {} has {max_per_source} connections; refused", peer.ip()));
+                    refused(&status, &format!("edge: {} has {max_per_source} connections; refused", peer.ip()));
                     continue;
                 };
                 let Ok(permit) = slots.clone().try_acquire_owned() else {
-                    audit::warn("edge: connection limit reached; connection refused");
+                    refused(&status, "edge: connection limit reached; connection refused");
                     continue;
                 };
-                let id = next;
-                next = next.saturating_add(1);
-                let (external, path) = (external.clone(), path.clone());
+                let held = Arc::new((slot, permit));
+                let (external, site, tunnels, ids, status) =
+                    (external.clone(), site.clone(), tunnels.clone(), ids.clone(), status.clone());
                 tokio::spawn(async move {
-                    client(id, peer, tcp, external, path, t).await;
-                    drop((slot, permit));
+                    external_connection(peer, tcp, external, site, tunnels, ids, status, held).await;
                 });
             }
         }
     }
 }
 
+/// How long one external HTTP connection may take before it is upgraded or closed.
+const HTTP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One external connection: TLS, then HTTP/1.1 – a WebSocket upgrade for SIP (RFC 6455 §4.2,
+/// RFC 7118 §4.1) or a request for `/.well-known/commscraft` or a meeting link.
+#[allow(clippy::too_many_arguments)]
+async fn external_connection(
+    peer: SocketAddr,
+    tcp: TcpStream,
+    tls: TlsAcceptor,
+    site: Arc<Site>,
+    tunnels: Arc<Tunnels>,
+    ids: Arc<AtomicU64>,
+    status: StatusRef,
+    held: Arc<(SourceSlot, OwnedSemaphorePermit)>,
+) {
+    let _ = tcp.set_nodelay(true);
+    let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
+        Ok(Ok(s)) => s,
+        failed => {
+            let why = match failed {
+                Ok(Err(e)) => e.to_string(),
+                _ => "timed out".to_string(),
+            };
+            audit::warn(&format!("edge: TLS with {peer} failed: {why}"));
+            note(&status, |s| {
+                s.counters.edge_malformed = s.counters.edge_malformed.saturating_add(1)
+            });
+            return;
+        }
+    };
+    let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        let (site, tunnels, ids, status, held) = (
+            site.clone(),
+            tunnels.clone(),
+            ids.clone(),
+            status.clone(),
+            held.clone(),
+        );
+        async move {
+            let wants_upgrade = req
+                .headers()
+                .get("upgrade")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    v.split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("websocket"))
+                });
+            if !wants_upgrade {
+                let r = match crate::web::read(req).await {
+                    Some(r) if commscraft_srv_web::wellknown::is_service(&r) => {
+                        commscraft_srv_web::wellknown::handle(&r, Some(&site.websocket_url))
+                    }
+                    Some(r) if commscraft_srv_web::meet::is_service(&r) => {
+                        commscraft_srv_web::meet::handle(&r, &site.meet)
+                    }
+                    Some(_) => commscraft_srv_web::Response::error(404, "not found"),
+                    None => commscraft_srv_web::Response::new(413, "text/plain", Vec::new()),
+                };
+                return Ok::<_, std::convert::Infallible>(crate::web::to_hyper(r));
+            }
+            let head = Upgrade::from_request(&req);
+            let accept = match check_upgrade(&head, &site.path) {
+                Ok(a) => a,
+                Err(code) => {
+                    audit::warn(&format!(
+                        "edge: WebSocket handshake from {peer} refused ({code})"
+                    ));
+                    note(&status, |s| {
+                        s.counters.edge_malformed = s.counters.edge_malformed.saturating_add(1)
+                    });
+                    return Ok(empty(code));
+                }
+            };
+            // Only with a front end to carry it: else refuse at once.
+            let Some(t) = tunnels.pick() else {
+                refused(
+                    &status,
+                    &format!("edge: no front end connected; {peer} refused"),
+                );
+                return Ok(empty(503));
+            };
+            let upgraded = hyper::upgrade::on(&mut req);
+            let id = ids.fetch_add(1, Ordering::Relaxed);
+            tokio::spawn(async move {
+                let Ok(io) = upgraded.await else { return };
+                let limits = Limits::default();
+                let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                    hyper_util::rt::TokioIo::new(io),
+                    tokio_tungstenite::tungstenite::protocol::Role::Server,
+                    Some(crate::ws::config(&limits)),
+                )
+                .await;
+                carry(id, peer, ws, t, &status).await;
+                drop(held);
+            });
+            let mut r = hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+            *r.status_mut() = hyper::StatusCode::SWITCHING_PROTOCOLS;
+            let h = r.headers_mut();
+            h.insert(
+                "upgrade",
+                hyper::header::HeaderValue::from_static("websocket"),
+            );
+            h.insert(
+                "connection",
+                hyper::header::HeaderValue::from_static("Upgrade"),
+            );
+            h.insert(
+                "sec-websocket-protocol",
+                hyper::header::HeaderValue::from_static(crate::ws::SUBPROTOCOL),
+            );
+            if let Ok(v) = hyper::header::HeaderValue::from_str(&accept) {
+                h.insert("sec-websocket-accept", v);
+            }
+            Ok(r)
+        }
+    });
+    let serve = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(HANDSHAKE_TIMEOUT)
+        .max_buf_size(64 * 1024)
+        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+        .with_upgrades();
+    let _ = tokio::time::timeout(HTTP_CONNECTION_TIMEOUT, serve).await;
+}
+
+fn empty(code: u16) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut r = hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
+    *r.status_mut() = hyper::StatusCode::from_u16(code).unwrap_or(hyper::StatusCode::BAD_REQUEST);
+    r
+}
+
+/// The parts of a WebSocket opening handshake that are checked.
+#[derive(Debug, Default)]
+struct Upgrade {
+    method: String,
+    path: String,
+    connection: Vec<String>,
+    version: Option<String>,
+    key: Option<String>,
+    protocols: Vec<String>,
+}
+
+impl Upgrade {
+    fn from_request<B>(req: &hyper::Request<B>) -> Self {
+        let all = |n: &str| -> Vec<String> {
+            req.headers()
+                .get_all(n)
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_string))
+                .collect()
+        };
+        let one = |n: &str| all(n).into_iter().next();
+        Self {
+            method: req.method().as_str().to_string(),
+            path: req.uri().path().to_string(),
+            connection: all("connection"),
+            version: one("sec-websocket-version"),
+            key: one("sec-websocket-key"),
+            protocols: all("sec-websocket-protocol"),
+        }
+    }
+}
+
+/// RFC 6455 §4.2.1 (GET, `Connection: Upgrade`, version 13, a key of 16 octets in base64) and
+/// RFC 7118 §4.1 (path, `sip` subprotocol): the `Sec-WebSocket-Accept` value (§4.2.2) or the
+/// HTTP status to refuse with.
+fn check_upgrade(u: &Upgrade, path: &str) -> Result<String, u16> {
+    if u.method != "GET" {
+        return Err(405);
+    }
+    let upgrade = u
+        .connection
+        .iter()
+        .flat_map(|h| h.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+    if !upgrade || u.version.as_deref().map(str::trim) != Some("13") {
+        return Err(400);
+    }
+    // 16 octets in base64: 22 characters and "==".
+    let key = u.key.as_deref().map(str::trim).unwrap_or_default();
+    let key_ok = key.len() == 24
+        && key.ends_with("==")
+        && key
+            .bytes()
+            .take(22)
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    if !key_ok {
+        return Err(400);
+    }
+    let offered: Vec<&str> = u.protocols.iter().map(String::as_str).collect();
+    crate::ws::check_handshake(&u.path, &offered, path)?;
+    Ok(tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes()))
+}
+
 /// One tunnel from a front end: TLS with its client certificate, the Hello, then frames.
-async fn tunnel(tcp: TcpStream, peer: SocketAddr, tls: TlsAcceptor, tunnels: Arc<Tunnels>) {
+async fn tunnel(
+    tcp: TcpStream,
+    peer: SocketAddr,
+    tls: TlsAcceptor,
+    tunnels: Arc<Tunnels>,
+    status: StatusRef,
+) {
     let _ = tcp.set_nodelay(true);
     let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
         Ok(Ok(s)) => s,
@@ -214,6 +450,9 @@ async fn tunnel(tcp: TcpStream, peer: SocketAddr, tls: TlsAcceptor, tunnels: Arc
     });
     tokio::spawn(writer(wr, rx));
     tunnels.add(t.clone());
+    note(&status, |s| {
+        s.edge_tunnels = s.edge_tunnels.saturating_add(1)
+    });
     audit::info(&format!("edge: tunnel from front end {peer} up"));
     loop {
         let f = match tokio::time::timeout(DEAD_AFTER, read_frame(&mut rd, &mut dec)).await {
@@ -261,6 +500,9 @@ async fn tunnel(tcp: TcpStream, peer: SocketAddr, tls: TlsAcceptor, tunnels: Arc
         }
     }
     tunnels.remove(&t);
+    note(&status, |s| {
+        s.edge_tunnels = s.edge_tunnels.saturating_sub(1)
+    });
     // Dropping the senders closes the clients of this tunnel.
     if let Ok(mut m) = t.clients.lock() {
         m.clear();
@@ -268,19 +510,17 @@ async fn tunnel(tcp: TcpStream, peer: SocketAddr, tls: TlsAcceptor, tunnels: Arc
     audit::info(&format!("edge: tunnel from front end {peer} down"));
 }
 
-/// One client on the edge: the WebSocket handshake, then SIP messages both ways.
-async fn client(
+/// One client on the edge after the handshake: SIP messages both ways through the tunnel.
+async fn carry<S>(
     id: u64,
     peer: SocketAddr,
-    tcp: TcpStream,
-    tls: TlsAcceptor,
-    path: Arc<str>,
+    ws: tokio_tungstenite::WebSocketStream<S>,
     t: Arc<Tunnel>,
-) {
+    status: &StatusRef,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let limits = Limits::default();
-    let Some(ws) = crate::ws::accept(peer, tcp, tls, path, &limits).await else {
-        return;
-    };
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CLIENT_QUEUE);
     if let Ok(mut m) = t.clients.lock() {
         m.insert(id, tx);
@@ -288,6 +528,9 @@ async fn client(
     if t.out.send(Frame::Open { conn: id, peer }).await.is_err() {
         return;
     }
+    note(status, |s| {
+        s.edge_clients = s.edge_clients.saturating_add(1)
+    });
     let (mut sink, mut stream) = ws.split();
     let idle = tokio::time::sleep(IDLE_TIMER);
     tokio::pin!(idle);
@@ -301,6 +544,7 @@ async fn client(
                 // Only well-formed, bounded SIP goes inside (RFC 7118 §5).
                 if let Err(e) = commscraft_sip_msg::parse(data, &limits) {
                     audit::warn(&format!("edge: malformed SIP over WebSocket from {peer}: {e:?}; closing"));
+                    note(status, |s| s.counters.edge_malformed = s.counters.edge_malformed.saturating_add(1));
                     break;
                 }
                 if t.out.send(Frame::Data { conn: id, data: data.to_vec() }).await.is_err() {
@@ -323,6 +567,9 @@ async fn client(
     if gone {
         let _ = t.out.try_send(Frame::Close { conn: id });
     }
+    note(status, |s| {
+        s.edge_clients = s.edge_clients.saturating_sub(1)
+    });
     let _ = sink.close().await;
 }
 
@@ -377,6 +624,7 @@ pub struct LinkContext {
     pub ids: Arc<AtomicU64>,
     /// The core's block list: a blocked client is refused at the edge as well.
     pub blocked: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
+    pub status: StatusRef,
 }
 
 /// Starts one link per configured edge; each reconnects on its own.
@@ -424,7 +672,13 @@ async fn link_loop(host: String, port: u16, tls: TlsConnector, ctx: LinkContext)
             Ok(stream) => {
                 audit::info(&format!("edge link: tunnel to {host}:{port} up"));
                 backoff = Duration::from_secs(1);
+                note(&ctx.status, |s| {
+                    s.edge_links_up = s.edge_links_up.saturating_add(1)
+                });
                 let why = link(stream, &ctx).await;
+                note(&ctx.status, |s| {
+                    s.edge_links_up = s.edge_links_up.saturating_sub(1)
+                });
                 audit::warn(&format!("edge link: tunnel to {host}:{port} down: {why}"));
             }
             Err(e) => audit::warn(&format!("edge link: {host}:{port}: {e}")),

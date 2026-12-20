@@ -370,8 +370,10 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   their roles), an empty or repeated role stop the start. The relay never relays to any
   listener of its own node, the WebSocket listener included (SRV-SR-25).
 - **SRV-SR-30** Edge in a DMZ: a node with the role `edge` (alone or with `relay`; never with
-  `frontend`, `media` or `web`, and without `[store]`, `[[users]]`, `[admin]` or `[websocket]`)
-  holds no keytab, store, directory or user CA key. It takes SIP over secure WebSocket from
+  `frontend`, `media` or `web`, and without `[store]`, `[[users]]` or `[websocket]`)
+  holds no keytab, store, directory or user CA key. Its `[admin]` API (if any) shows only
+  `/v1/status` and `/metrics`, to admins with the `read` role; every other request is 404. The
+  same holds for every node without a store. It takes SIP over secure WebSocket from
   outside (RFC 7118 §4.1 handshake, one bounded SIP message per WebSocket message, §5) and
   carries each client connection to a front end over a tunnel that the **front end** opens
   (`[edge_link]`), so no connection is ever opened from the DMZ into the internal network (NIST
@@ -384,6 +386,12 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   tunnel. The edge refuses a client when no front end is connected, beyond `max_per_source`
   connections per source address or beyond `limits.max_connections`, closes a client that
   sends anything but well-formed SIP or does not read its messages, and audits every refusal.
+  The external listener speaks HTTP/1.1 first: a WebSocket upgrade must meet RFC 6455 §4.2.1
+  (GET, `Connection: Upgrade`, version 13, a key of 16 octets) and RFC 7118 §4.1; other
+  requests get only `/.well-known/commscraft` (SRV-SR-28, naming the edge's own `wss://` URL) and
+  meeting links (SRV-SR-23, computed from the path alone), so the DMZ needs nothing from inside
+  for them; anything else is 404. Headers within 10 s, a connection is upgraded or closed
+  within 30 s.
   On the front end a tunnelled connection gets the same block list, connection limit, 32 s
   first-success timer and queue bound as a direct one (SRV-SR-07). The front end pings every
   15 s; a tunnel silent for 45 s is dropped together with its client connections.

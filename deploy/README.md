@@ -223,14 +223,32 @@ allows only front end → edge on the tunnel port, nothing in the other directio
   for its name and certificate, `[edge]` with `listen` (e.g. `0.0.0.0:443`), `path`,
   `tunnel_listen` and `tunnel_ca` (the CA of the front ends' client certificates); optionally a
   publicly trusted `certificate`/`private_key` for clients and a separate
-  `tunnel_certificate`/`tunnel_private_key`. No `[store]`, `[[users]]`, `[admin]`.
+  `tunnel_certificate`/`tunnel_private_key`. No `[store]` or `[[users]]`. An `[admin]` section
+  serves only `/v1/status` and `/metrics` (role `read`), with the `commscraft_edge_*` metrics.
 - Front end: `[edge_link]` with `edges = ["edge1.example.org:5072", …]`, `ca` (the CA of the
   edges' tunnel certificates) and the front end's client `certificate`/`private_key` (extended
   key usage client authentication). Each front end connects to every edge; the edge spreads new
   clients over the connected front ends.
-- Clients outside: `.well-known/commscraft` on the SIP domain names
-  `wss://<edge name>/<path>` (`[websocket] public_url` on the web role, or a static file on the
-  reverse proxy).
+- Clients outside: the edge answers `/.well-known/commscraft` itself with its own
+  `wss://<server.fqdn>[:port]<path>` (or `public_url`), and meeting links `/meet/…` with itself
+  as web host. Point the SIP domain's apex (and the meeting host) at the edge in external DNS;
+  its client certificate must name them.
+- Media from outside: `roles = ["edge", "relay"]` with `[relay]` (`serve = true`, the edge's
+  public address); the front ends keep `[relay]` with `serve = false`, the same secret and the
+  edge's address, so the relay tokens they issue name the edge's TURN service.
+- Front end metric `commscraft_edge_links_up`: tunnels to edges that are up.
+- Firewall flows (deny everything else, in both directions):
+
+  | From | To | Port | Why |
+  |---|---|---|---|
+  | Internet | edge (outside) | 443/tcp | SIP over WebSocket, `.well-known`, meeting links |
+  | Internet | edge (outside) | 3478/udp, relay ports | TURN (with `relay`) |
+  | front ends | edge (inside) | tunnel port (e.g. 5072/tcp) | tunnels, opened from inside only |
+  | internal clients | edge | 3478/udp, relay ports | TURN for internal clients (`[relay] bind`) |
+  | edge | inside | UDP to internal clients, DNS, NTP | relayed media and name/time only; no new TCP |
+
+  Keep the log rule and the drop rule of a filter apart: a rate limit on a combined rule lets
+  packets above the limit fall through to the chain's policy.
 - Liveness: front ends ping every 15 s; a tunnel silent for 45 s is dropped and its clients
   reconnect through another one. Without any tunnel the edge refuses clients at once.
 

@@ -412,7 +412,13 @@ async fn admin_request(
     peer: SocketAddr,
 ) -> Response {
     let Some(store) = &shared.store else {
-        return Response::error(503, "no store");
+        // Edge and relay nodes: status and metrics only.
+        let status = shared.status.lock().map(|s| s.clone()).unwrap_or_default();
+        let out = admin::handle_status(r, fingerprint, admins, &status);
+        if let Some(a) = &out.audit {
+            audit::admin(a, peer);
+        }
+        return out.response;
     };
     let mut status = shared.status.lock().map(|s| s.clone()).unwrap_or_default();
     status.schema_version = store.schema_version().await.unwrap_or(0);
@@ -443,7 +449,7 @@ async fn admin_request(
     out.response
 }
 
-async fn read(req: hyper::Request<Incoming>) -> Option<Request> {
+pub(crate) async fn read(req: hyper::Request<Incoming>) -> Option<Request> {
     let (parts, body) = req.into_parts();
     let body = Limited::new(body, MAX_BODY)
         .collect()
@@ -463,7 +469,7 @@ async fn read(req: hyper::Request<Incoming>) -> Option<Request> {
     })
 }
 
-fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
+pub(crate) fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
     let mut b = hyper::Response::builder()
         .status(r.status)
         .header("content-type", r.content_type)
