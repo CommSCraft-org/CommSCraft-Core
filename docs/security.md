@@ -198,7 +198,11 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   SOAPAction, ABS only GET requests for the current full file by its exact name (no paths, no
   other files; 404 otherwise), both over the TLS listener, authenticated with HTTP Negotiate and a Kerberos token for
   `HTTP/<host>` (one leg, RFC 4559; NTLM is not offered); the principal must belong to a user
-  with a SIP address, else 403. Documents are bounded and parsed without external entities;
+  with a SIP address, else 403. Where an OpenID Connect provider is configured they also take
+  its DPoP-bound access tokens (`Authorization: DPoP` and one `DPoP` proof, SRV-SR-31) with the
+  verifier and replay cache of the WebSocket; the proof must name the request's method and the
+  announced `https` URL with the request's path, the token's SIP address must be an enabled
+  user, else 403. A 401 names every scheme offered (`Negotiate`, `DPoP` with the error). Documents are bounded and parsed without external entities;
   malformed ones get a SOAP fault. Searches see enabled people and groups only; results are
   capped (100 entries, 100 members per expansion, MemberCountLimitExceeded beyond), nested
   groups are only named, never expanded on the server (no loops; the client asks for them), and

@@ -101,11 +101,14 @@ impl Setup {
         self.proof_at(at, jti, htu, NOW)
     }
     pub(crate) fn proof_at(&self, at: &str, jti: &str, htu: &str, now: u64) -> String {
+        self.proof_for(at, jti, "GET", htu, now)
+    }
+    pub(crate) fn proof_for(&self, at: &str, jti: &str, htm: &str, htu: &str, now: u64) -> String {
         let ath =
             b64(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, at.as_bytes()).as_ref());
         self.device.sign(
             json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.device.jwk()}),
-            json!({"jti": jti, "htm": "GET", "htu": htu, "iat": now, "ath": ath}),
+            json!({"jti": jti, "htm": htm, "htu": htu, "iat": now, "ath": ath}),
         )
     }
 }
@@ -294,4 +297,59 @@ async fn the_key_set_is_loaded_from_the_metadata() {
     c.issuer = issuer;
     let other = client_config(&c).unwrap();
     assert!(load(&c, &other).await.is_err());
+}
+
+/// SRV-SR-20, SRV-SR-31: the address book services take the same tokens; the proof must name
+/// the request's method and URL.
+#[test]
+fn address_book_requests_are_checked() {
+    let s = setup(false);
+    let at = s.token(&s.device);
+    let auth = format!("DPoP {at}");
+    let dlx = "https://web.example.test:4443/groupexpansion/service.svc";
+    let abs = "https://web.example.test:4443/abs/handler/F-1234.lsabs";
+    let ok = s.v.check_request(
+        &[&auth],
+        &[&s.proof_for(&at, "w1", "POST", dlx, NOW)],
+        "POST",
+        dlx,
+        NOW,
+    );
+    assert_eq!(ok.unwrap().unwrap().aor, "sip:alice@example.test");
+    let ok = s.v.check_request(
+        &[&auth],
+        &[&s.proof_for(&at, "w2", "GET", abs, NOW)],
+        "GET",
+        abs,
+        NOW,
+    );
+    assert!(matches!(ok, Ok(Some(_))));
+    // A proof for another method, another file, or the WebSocket.
+    for (jti, htm, htu) in [
+        ("w3", "GET", dlx),
+        (
+            "w4",
+            "GET",
+            "https://web.example.test:4443/abs/handler/F-1235.lsabs",
+        ),
+        ("w5", "GET", "https://localhost/sip"),
+    ] {
+        let r = s.v.check_request(
+            &[&auth],
+            &[&s.proof_for(&at, jti, htm, htu, NOW)],
+            "POST",
+            dlx,
+            NOW,
+        );
+        assert_eq!(r.unwrap_err().error, Some("invalid_dpop_proof"), "{jti}");
+    }
+    // A proof used at the WebSocket is not taken again here (one replay cache).
+    let p = s.proof_for(&at, "w6", "GET", abs, NOW);
+    assert!(s.v.check_request(&[&auth], &[&p], "GET", abs, NOW).is_ok());
+    assert_eq!(
+        s.v.check_request(&[&auth], &[&p], "GET", abs, NOW)
+            .unwrap_err()
+            .error,
+        Some("invalid_dpop_proof")
+    );
 }

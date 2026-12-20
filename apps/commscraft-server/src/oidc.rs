@@ -145,6 +145,19 @@ impl Verifier {
         htu: &str,
         now: u64,
     ) -> Result<Option<Identity>, Refusal> {
+        self.check_request(authorization, dpop, "GET", htu, now)
+    }
+
+    /// As [`Verifier::check`] for an HTTP request of method `method` to `htu` (the target URI
+    /// without query and fragment, RFC 9449 §4.2): the address book services.
+    pub fn check_request(
+        &self,
+        authorization: &[&str],
+        dpop: &[&str],
+        method: &str,
+        htu: &str,
+        now: u64,
+    ) -> Result<Option<Identity>, Refusal> {
         let refuse = |error: &'static str, reason: String| Refusal {
             error: Some(error),
             reason,
@@ -182,7 +195,7 @@ impl Verifier {
         let t = token::access_token(at, &jwks, &self.policy, now)
             .map_err(|e| refuse("invalid_token", format!("access token: {e:?}")))?;
         let req = token::Request {
-            method: "GET",
+            method,
             uri: htu,
             now,
             max_age: PROOF_AGE,

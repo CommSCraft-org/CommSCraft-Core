@@ -44,6 +44,9 @@ pub struct Shared {
     pub abs: Arc<RwLock<Arc<abs::File>>>,
     /// Kerberos acceptor for `HTTP/<web_host>` of the address book services (with `[ldap]`).
     pub http_kerberos: Option<Arc<Mutex<commscraft_srv_gssapi::KerberosAcceptor>>>,
+    /// Access tokens of the OpenID Connect provider, when `[oidc]` is set (the verifier of the
+    /// WebSocket, one replay cache; set once it exists).
+    pub oidc: Arc<std::sync::OnceLock<Arc<crate::oidc::Verifier>>>,
 }
 
 /// Issuer and HTTP Kerberos acceptor of the certificate service.
@@ -89,6 +92,11 @@ impl Shared {
         if let Ok(mut w) = self.address_book.write() {
             *w = Arc::new(book);
         }
+    }
+
+    /// The address book services answer: with the directory import and a way to sign in.
+    fn books(&self) -> bool {
+        self.cfg.ldap.is_some() && (self.http_kerberos.is_some() || self.oidc.get().is_some())
     }
 
     fn abs_file(&self) -> Arc<abs::File> {
@@ -273,12 +281,12 @@ async fn serve(
                             }
                             Some(r) => match (service, &autodiscover, &shared.certprov) {
                                 (Service::Autodiscover, Some(_), _)
-                                    if dlx::is_service(&r) && shared.http_kerberos.is_some() =>
+                                    if dlx::is_service(&r) && shared.books() =>
                                 {
                                     book_request(r, &shared, peer, Book::Dlx).await
                                 }
                                 (Service::Autodiscover, Some(_), _)
-                                    if abs::is_service(&r) && shared.http_kerberos.is_some() =>
+                                    if abs::is_service(&r) && shared.books() =>
                                 {
                                     book_request(r, &shared, peer, Book::Abs).await
                                 }
@@ -375,17 +383,110 @@ enum Book {
     Abs,
 }
 
+/// The 401 of the address book services: every scheme they take (Negotiate, DPoP with the
+/// profile's algorithms and the error, RFC 9449 §7.1).
+fn book_challenge(shared: &Shared, error: Option<&str>) -> Response {
+    let mut r = Response::new(401, "text/plain", Vec::new());
+    if shared.http_kerberos.is_some() {
+        r.headers.push(("www-authenticate", "Negotiate".into()));
+    }
+    if shared.oidc.get().is_some() {
+        r.headers
+            .push(("www-authenticate", crate::oidc::challenge(error)));
+    }
+    r
+}
+
+/// True if the request carries `Authorization: DPoP …` (RFC 9449 §7.1).
+fn names_dpop(r: &Request) -> bool {
+    r.headers.iter().any(|(n, v)| {
+        n == "authorization"
+            && v.trim()
+                .split_once(' ')
+                .is_some_and(|(s, _)| s.eq_ignore_ascii_case("DPoP"))
+    })
+}
+
+/// An address book request with an access token: the proof is for the request's method and
+/// the `https` URL the provisioning announces with the request's path (no query; RFC 9449
+/// §4.2–4.3). The user is the token's SIP address and must be an enabled user (SRV-SR-03).
+fn book_with_token(
+    r: &Request,
+    shared: &Shared,
+    verifier: &crate::oidc::Verifier,
+    peer: SocketAddr,
+) -> Result<(), Response> {
+    let Some(base) = shared
+        .cfg
+        .dlx_url()
+        .map(|d| d.trim_end_matches(dlx::PATH).to_string())
+    else {
+        return Err(Response::new(404, "text/plain", Vec::new()));
+    };
+    let values = |name: &str| -> Vec<&str> {
+        r.headers
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    };
+    let htu = format!("{base}{}", r.path);
+    let checked = verifier.check_request(
+        &values("authorization"),
+        &values("dpop"),
+        &r.method,
+        &htu,
+        crate::server::now(),
+    );
+    let aor = match checked {
+        Ok(Some(id)) => id.aor,
+        Ok(None) => return Err(book_challenge(shared, None)),
+        Err(refusal) => {
+            audit::warn(&format!(
+                "address book service: access token refused: {} (peer {peer})",
+                refusal.reason
+            ));
+            return Err(book_challenge(shared, refusal.error));
+        }
+    };
+    let allowed = shared
+        .directory
+        .read()
+        .map(|d| commscraft_srv_auth::Directory::may_use(&*d, &aor, &aor))
+        .unwrap_or(false);
+    if !allowed {
+        audit::warn(&format!(
+            "address book service: {aor} is no enabled user (peer {peer})"
+        ));
+        return Err(Response::new(403, "text/plain", Vec::new()));
+    }
+    Ok(())
+}
+
 async fn book_request(r: Request, shared: &Shared, peer: SocketAddr, which: Book) -> Response {
+    let accepted = match which {
+        Book::Dlx => dlx::accepts(&r),
+        Book::Abs => abs::accepts(&r),
+    };
+    if let Err(resp) = accepted {
+        return resp;
+    }
+    // An access token (SRV-SR-31) where the provider is configured.
+    if let (Some(v), true) = (shared.oidc.get(), names_dpop(&r)) {
+        if let Err(resp) = book_with_token(&r, shared, v, peer) {
+            return resp;
+        }
+        return match which {
+            Book::Dlx => dlx::handle(&r, &shared.dlx_index()),
+            Book::Abs => abs::handle(&r, &shared.abs_file()),
+        };
+    }
     let Some(kerberos) = shared.http_kerberos.clone() else {
-        return Response::new(404, "text/plain", Vec::new());
+        return book_challenge(shared, None);
     };
-    let begun = match which {
-        Book::Dlx => dlx::begin(&r),
-        Book::Abs => abs::begin(&r),
-    };
-    let token = match begun {
+    let token = match commscraft_srv_web::negotiate_token(&r) {
         Ok(t) => t,
-        Err(resp) => return resp,
+        Err(_) => return book_challenge(shared, None),
     };
     let accepted = tokio::task::spawn_blocking(move || {
         let mut acceptor = kerberos.lock().map_err(|_| "lock".to_string())?;
@@ -398,7 +499,7 @@ async fn book_request(r: Request, shared: &Shared, peer: SocketAddr, which: Book
             audit::warn(&format!(
                 "address book service: Kerberos token not accepted (peer {peer})"
             ));
-            return commscraft_srv_web::negotiate_challenge();
+            return book_challenge(shared, None);
         }
     };
     let allowed = shared
@@ -520,9 +621,23 @@ pub fn meet_config(
 
 #[cfg(test)]
 mod tests {
+    use super::{names_dpop, Request};
     use commscraft_srv_web::autodiscover::{AccessLocation, Config};
 
     /// The join links name the Autodiscover host, without the default port.
+    #[test]
+    fn dpop_is_named_only_by_its_scheme() {
+        let req = |v: &str| Request {
+            headers: vec![("authorization".into(), v.into())],
+            ..Request::default()
+        };
+        assert!(names_dpop(&req("DPoP eyJ")));
+        assert!(names_dpop(&req("dpop eyJ")));
+        assert!(!names_dpop(&req("Negotiate YII")));
+        assert!(!names_dpop(&req("DPoPx eyJ")));
+        assert!(!names_dpop(&Request::default()));
+    }
+
     #[test]
     fn join_links_name_the_autodiscover_host() {
         let mut a = Config {

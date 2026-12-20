@@ -509,6 +509,12 @@ pub fn is_service(req: &Request) -> bool {
 
 /// Method and action check, then the Negotiate token for the adapter to accept.
 pub fn begin(req: &Request) -> Result<Vec<u8>, Response> {
+    accepts(req)?;
+    crate::negotiate_token(req)
+}
+
+/// The request is one the service takes (method, SOAPAction), before any authentication.
+pub fn accepts(req: &Request) -> Result<(), Response> {
     if req.method != "POST" {
         let mut r = Response::new(405, "text/plain", Vec::new());
         r.headers.push(("allow", "POST".into()));
@@ -521,7 +527,7 @@ pub fn begin(req: &Request) -> Result<Vec<u8>, Response> {
     if action != ACTION_SEARCH && action != ACTION_EXPAND {
         return Err(client_fault("unknown SOAPAction"));
     }
-    crate::negotiate_token(req)
+    Ok(())
 }
 
 /// Answers an authenticated request (the adapter has accepted the token and checked that the
