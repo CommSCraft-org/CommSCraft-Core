@@ -55,7 +55,11 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 
 ## Rules
 - **SRV-SR-01** TLS everywhere, no plaintext listener; BSI profile per
-  [bsi/krypto-abgleich.md](bsi/krypto-abgleich.md) K1–K4; certificates always validated.
+  [bsi/krypto-abgleich.md](bsi/krypto-abgleich.md) K1–K4; certificates always validated. Key
+  exchange with the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768 ahead of
+  the classical groups (rustls on aws-lc-rs, `srv-store::tls_provider`, used by every listener
+  and by the connections to PostgreSQL and LDAP), against recorded traffic being decrypted later
+  by a quantum computer; TLS-DSK (TLS 1.2 inside MS-SIPAE) keeps the classical groups.
 - **SRV-SR-02** Authentication: Kerberos (AES) and TLS-DSK; NTLM and Digest are not offered in
   the BSI profile. NTLMv2 exists only as an explicit test mode (`[ntlm_test_mode]` with
   `insecure = true`, a warning at every start; never at the certificate service): connectionless

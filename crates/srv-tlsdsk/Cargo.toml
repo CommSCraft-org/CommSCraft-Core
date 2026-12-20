@@ -11,7 +11,7 @@ publish.workspace = true
 commscraft-sipae = { workspace = true }
 commscraft-srv-auth = { version = "0.1.0", path = "../srv-auth" }
 hmac = "0.13"
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2 = "0.11"
 subtle = "2.6.1"
 x509-parser = "0.18.1"

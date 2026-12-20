@@ -1,36 +1,20 @@
 //! TLS server configuration in the BSI profile (docs/bsi/krypto-abgleich.md K1–K4):
 //! TLS 1.3 and TLS 1.2 only; TLS 1.3 with AES-GCM; TLS 1.2 with ECDHE and AES-GCM; key exchange
-//! on secp256r1/secp384r1 ([BSI TR-02102-2] 2026-01 Tables 3 and 13, pp. 7 and 14, groups p. 13).
-//! ChaCha20-Poly1305 and X25519 are not listed there and are therefore not offered.
+//! with the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768 first, then
+//! secp384r1/secp256r1 ([BSI TR-02102-2] 2026-01 Tables 3 and 13, pp. 7 and 14, groups and the
+//! announced hybrids p. 13). ChaCha20-Poly1305 and X25519 are not listed there and are therefore
+//! not offered. The profile itself is `commscraft_srv_store::tls_provider`.
 
-use rustls::crypto::{ring, CryptoProvider};
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The ring provider narrowed to the TR-02102-2 recommendations.
-///
-/// rustls deprecates `ring::default_provider` because *ring* has no post-quantum key exchange.
-/// TR-02102-2 does not yet recommend a hybrid group for TLS (it announces SecP256r1MLKEM768 and
-/// SecP384r1MLKEM1024, p. 13); revisit then (aws-lc-rs provider). Same choice as the client.
-#[allow(deprecated)]
+/// The server's TLS profile.
 pub fn provider() -> CryptoProvider {
-    use ring::cipher_suite as cs;
-    let base = ring::default_provider();
-    CryptoProvider {
-        cipher_suites: vec![
-            cs::TLS13_AES_256_GCM_SHA384,
-            cs::TLS13_AES_128_GCM_SHA256,
-            cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-            cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-            cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-            cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        ],
-        kx_groups: vec![ring::kx_group::SECP384R1, ring::kx_group::SECP256R1],
-        ..base
-    }
+    commscraft_srv_store::tls_provider()
 }
 
 type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
@@ -122,6 +106,93 @@ mod tests {
             .iter()
             .map(|g| format!("{:?}", g.name()))
             .collect();
-        assert_eq!(groups, ["secp384r1", "secp256r1"]);
+        assert_eq!(
+            groups,
+            [
+                "secp384r1MLKEM1024",
+                "secp256r1MLKEM768",
+                "secp384r1",
+                "secp256r1"
+            ]
+        );
+    }
+
+    /// In-memory handshake between the server profile and a client offering `groups`; returns
+    /// the negotiated group.
+    fn handshake(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> String {
+        use rustls::pki_types::ServerName;
+        const CERT: &[u8] = include_bytes!("testdata/test-cert.pem");
+        const KEY: &[u8] = include_bytes!("testdata/test-key.pem");
+        const CA: &[u8] = include_bytes!("testdata/test-ca.pem");
+        let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(CERT)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+        let server = ServerConfig::builder_with_provider(Arc::new(provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        for c in CertificateDer::pem_slice_iter(CA) {
+            roots.add(c.unwrap()).unwrap();
+        }
+        let client_provider = CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(client_provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut c = rustls::ClientConnection::new(
+            Arc::new(client),
+            ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        let mut s = rustls::ServerConnection::new(Arc::new(server)).unwrap();
+        for _ in 0..10 {
+            let mut buf = Vec::new();
+            c.write_tls(&mut buf).unwrap();
+            s.read_tls(&mut buf.as_slice()).unwrap();
+            s.process_new_packets().unwrap();
+            let mut buf = Vec::new();
+            s.write_tls(&mut buf).unwrap();
+            c.read_tls(&mut buf.as_slice()).unwrap();
+            c.process_new_packets().unwrap();
+            if !c.is_handshaking() && !s.is_handshaking() {
+                break;
+            }
+        }
+        assert!(!c.is_handshaking());
+        format!("{:?}", c.negotiated_key_exchange_group().unwrap().name())
+    }
+
+    /// rustls ranks every hybrid post-quantum group above every classical one and secp384r1
+    /// above secp256r1 (rustls 0.23.49 `NamedGroup::rank`); among equals the client's order
+    /// decides, so the CommSCraft client (SecP384r1MLKEM1024 first) gets it without a
+    /// HelloRetryRequest. A classical-only client still connects.
+    #[test]
+    fn hybrid_post_quantum_groups_are_preferred() {
+        use rustls::crypto::aws_lc_rs::kx_group as g;
+        assert_eq!(
+            handshake(vec![
+                g::X25519MLKEM768,
+                g::SECP384R1MLKEM1024,
+                g::SECP256R1MLKEM768
+            ]),
+            "secp384r1MLKEM1024"
+        );
+        assert_eq!(
+            handshake(vec![g::SECP256R1, g::SECP256R1MLKEM768]),
+            "secp256r1MLKEM768"
+        );
+        assert_eq!(
+            handshake(vec![g::X25519, g::SECP256R1, g::SECP384R1]),
+            "secp384r1"
+        );
+        assert_eq!(handshake(vec![g::X25519, g::SECP256R1]), "secp256r1");
     }
 }

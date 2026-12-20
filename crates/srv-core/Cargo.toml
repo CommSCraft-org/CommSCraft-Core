@@ -35,7 +35,7 @@ commscraft-srv-tlsdsk = { path = "../srv-tlsdsk" }
 commscraft-tlsdsk = { workspace = true }
 hmac = "0.13.0"
 rcgen = { version = "0.14.7", default-features = false, features = ["ring", "pem"] }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2 = "0.11.3"
 zeroize = "1.9.2"
 

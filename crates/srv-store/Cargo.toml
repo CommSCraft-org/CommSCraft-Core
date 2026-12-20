@@ -10,7 +10,7 @@ publish.workspace = true
 [dependencies]
 ring = "0.17.14"
 rusqlite = "0.44"
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio = { version = "1.54.2", features = ["macros", "rt", "sync"] }
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = "0.14.0"

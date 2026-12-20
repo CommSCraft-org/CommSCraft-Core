@@ -17,7 +17,7 @@
 use commscraft_sipae::{Error as SipaeError, Mic};
 use commscraft_srv_auth::{Accepted, TlsDskAcceptor, TlsDskHandshake, TlsStep};
 use hmac::{Hmac, KeyInit, Mac};
-use rustls::crypto::{ring, CryptoProvider};
+use rustls::crypto::{aws_lc_rs, CryptoProvider};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::WebPkiClientVerifier;
@@ -33,17 +33,20 @@ pub const KEY_LABEL: &[u8] = b"client EAP encryption";
 /// Upper bound of the TLS bytes of one round trip in either direction.
 pub const MAX_TOKEN: usize = 32 * 1024;
 
-/// The provider: TLS 1.2 ECDHE AES-128-GCM SHA-256 suites, P-384/P-256 (TR-02102-2).
-#[allow(deprecated)]
+/// The provider: TLS 1.2 ECDHE AES-128-GCM SHA-256 suites, P-384/P-256 (TR-02102-2). Classical
+/// groups only: TLS-DSK is TLS 1.2 inside MS-SIPAE, where no hybrid group exists.
 pub fn provider() -> CryptoProvider {
-    use ring::cipher_suite as cs;
-    let base = ring::default_provider();
+    use aws_lc_rs::cipher_suite as cs;
+    let base = aws_lc_rs::default_provider();
     CryptoProvider {
         cipher_suites: vec![
             cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
             cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         ],
-        kx_groups: vec![ring::kx_group::SECP384R1, ring::kx_group::SECP256R1],
+        kx_groups: vec![
+            aws_lc_rs::kx_group::SECP384R1,
+            aws_lc_rs::kx_group::SECP256R1,
+        ],
         ..base
     }
 }

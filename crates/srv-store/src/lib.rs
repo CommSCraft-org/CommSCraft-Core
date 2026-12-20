@@ -604,10 +604,7 @@ fn client_tls(ca: &Path, client: Option<(&Path, &Path)>) -> Result<rustls::Clien
     if roots.is_empty() {
         return Err(Error::Tls(format!("{}: no certificate", ca.display())));
     }
-    // Same provider choice as the SIP listener (TR-02102-2 suites; see the app's tls.rs).
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(tls_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| Error::Tls(e.to_string()))
         .map(|b| b.with_root_certificates(roots))?;
@@ -627,6 +624,33 @@ fn client_tls(ca: &Path, client: Option<(&Path, &Path)>) -> Result<rustls::Clien
                 .with_client_auth_cert(chain, key)
                 .map_err(|e| Error::Tls(e.to_string()))
         }
+    }
+}
+
+/// The TLS profile of every connection of the server (SIP, HTTPS, WebSocket, PostgreSQL, LDAP):
+/// rustls on aws-lc-rs narrowed to [BSI TR-02102-2] 2026-01: TLS 1.3 with AES-GCM, TLS 1.2 with
+/// ECDHE and AES-GCM (Tables 3 and 13, pp. 7 and 14). Key exchange: the hybrid post-quantum
+/// groups SecP384r1MLKEM1024 and SecP256r1MLKEM768 first – the two the guideline announces for
+/// TLS (p. 13) – then secp384r1 and secp256r1 (p. 13), so peers without a hybrid still connect.
+/// ChaCha20-Poly1305 and X25519 are not listed there and are therefore not offered.
+pub fn tls_provider() -> rustls::crypto::CryptoProvider {
+    use rustls::crypto::aws_lc_rs::{cipher_suite as cs, default_provider, kx_group};
+    rustls::crypto::CryptoProvider {
+        cipher_suites: vec![
+            cs::TLS13_AES_256_GCM_SHA384,
+            cs::TLS13_AES_128_GCM_SHA256,
+            cs::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+            cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        ],
+        kx_groups: vec![
+            kx_group::SECP384R1MLKEM1024,
+            kx_group::SECP256R1MLKEM768,
+            kx_group::SECP384R1,
+            kx_group::SECP256R1,
+        ],
+        ..default_provider()
     }
 }
 

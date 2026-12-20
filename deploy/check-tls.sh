@@ -1,6 +1,8 @@
 #!/bin/sh
 # Live check of the TLS profile (SRV-SR-01, BSI TR-02102-2): the server must complete a TLS 1.3
-# handshake with the given CA and must refuse ChaCha20, X25519 and TLS 1.1.
+# handshake with the given CA, also with the hybrid post-quantum groups SecP384r1MLKEM1024 and
+# SecP256r1MLKEM768 (needs OpenSSL 3.5 or later, else skipped), and must refuse ChaCha20,
+# X25519, X25519MLKEM768 and TLS 1.1.
 # Usage: check-tls.sh HOST[:PORT] CA.pem [SNI]
 set -eu
 TARGET=$1                                   # host:port of the server
@@ -32,5 +34,13 @@ must_work -tls1_2 -cipher ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA
 must_fail -tls1_3 -ciphersuites TLS_CHACHA20_POLY1305_SHA256
 must_fail -tls1_2 -cipher ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305
 must_fail -tls1_3 -groups X25519
+# Hybrid post-quantum key exchange (OpenSSL 3.5 names; older OpenSSL cannot test it).
+if openssl list -kem-algorithms 2>/dev/null | grep -qi 'mlkem'; then
+    must_work -tls1_3 -groups SecP384r1MLKEM1024
+    must_work -tls1_3 -groups SecP256r1MLKEM768
+    must_fail -tls1_3 -groups X25519MLKEM768
+else
+    echo "skipped post-quantum groups (OpenSSL without ML-KEM)"
+fi
 must_fail -tls1_1
 exit $FAIL

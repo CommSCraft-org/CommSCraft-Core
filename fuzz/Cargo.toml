@@ -31,7 +31,7 @@ commscraft-srv-cluster = { path = "../crates/srv-cluster" }
 commscraft-srv-conf = { path = "../crates/srv-conf" }
 commscraft-srv-relay = { path = "../crates/srv-relay" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 zeroize = "1"
 
 [[bin]]
