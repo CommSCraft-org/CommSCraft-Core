@@ -58,10 +58,20 @@ pub struct Refusal {
     pub reason: String,
 }
 
+/// The value of `WWW-Authenticate` for a refusal (RFC 9449 §7.1): the algorithms of the profile
+/// and the error, if any.
+pub fn challenge(error: Option<&str>) -> String {
+    let algs: Vec<&str> = token::Alg::PROFILE.iter().map(|a| a.name()).collect();
+    match error {
+        Some(e) => format!("DPoP algs=\"{}\", error=\"{e}\"", algs.join(" ")),
+        None => format!("DPoP algs=\"{}\"", algs.join(" ")),
+    }
+}
+
 pub struct Verifier {
     policy: token::Policy,
-    /// The `https` form of the WebSocket URL (the `htu` of the proofs).
-    htu: String,
+    /// The `https` form of the WebSocket URL (the `htu` of the proofs at our own listener).
+    htu: Option<String>,
     require: bool,
     jwks: RwLock<Arc<token::Jwks>>,
     replay: Mutex<token::ReplayCache>,
@@ -76,7 +86,8 @@ pub fn https_form(wss: &str) -> String {
 }
 
 impl Verifier {
-    pub fn new(cfg: &Oidc, websocket_url: &str) -> Self {
+    /// `websocket_url`: our own WebSocket listener's URL, if there is one.
+    pub fn new(cfg: &Oidc, websocket_url: Option<&str>) -> Self {
         let mut policy = token::Policy::new(&cfg.issuer, &cfg.audience);
         if cfg.allow_rs256 {
             policy.algs.push(token::Alg::Rs256);
@@ -86,7 +97,7 @@ impl Verifier {
         policy.scopes = cfg.required_scopes.clone();
         Self {
             policy,
-            htu: https_form(websocket_url),
+            htu: websocket_url.map(https_form),
             require: cfg.require,
             jwks: RwLock::new(Arc::new(token::Jwks::default())),
             replay: Mutex::new(token::ReplayCache::new(REPLAY_ENTRIES)),
@@ -101,19 +112,37 @@ impl Verifier {
 
     /// The value of `WWW-Authenticate` for a refusal (RFC 9449 §7.1).
     pub fn challenge(&self, error: Option<&str>) -> String {
-        let algs: Vec<&str> = token::Alg::PROFILE.iter().map(|a| a.name()).collect();
-        match error {
-            Some(e) => format!("DPoP algs=\"{}\", error=\"{e}\"", algs.join(" ")),
-            None => format!("DPoP algs=\"{}\"", algs.join(" ")),
-        }
+        challenge(error)
     }
 
-    /// Checks the handshake's `Authorization` and `DPoP` header values at `now`: `Ok(None)` for
-    /// a request without credentials where they are optional.
+    /// Checks the handshake's `Authorization` and `DPoP` header values at our own listener at
+    /// `now`: `Ok(None)` for a request without credentials where they are optional.
     pub fn check(
         &self,
         authorization: &[&str],
         dpop: &[&str],
+        now: u64,
+    ) -> Result<Option<Identity>, Refusal> {
+        let htu = self.htu.clone().unwrap_or_default();
+        self.check_for(authorization, dpop, &htu, now)
+    }
+
+    /// As [`Verifier::check`] for a handshake at the WebSocket URL `websocket_url` (an edge's).
+    pub fn check_at(
+        &self,
+        authorization: &[&str],
+        dpop: &[&str],
+        websocket_url: &str,
+        now: u64,
+    ) -> Result<Option<Identity>, Refusal> {
+        self.check_for(authorization, dpop, &https_form(websocket_url), now)
+    }
+
+    fn check_for(
+        &self,
+        authorization: &[&str],
+        dpop: &[&str],
+        htu: &str,
         now: u64,
     ) -> Result<Option<Identity>, Refusal> {
         let refuse = |error: &'static str, reason: String| Refusal {
@@ -154,7 +183,7 @@ impl Verifier {
             .map_err(|e| refuse("invalid_token", format!("access token: {e:?}")))?;
         let req = token::Request {
             method: "GET",
-            uri: &self.htu,
+            uri: htu,
             now,
             max_age: PROOF_AGE,
             max_ahead: PROOF_AHEAD,

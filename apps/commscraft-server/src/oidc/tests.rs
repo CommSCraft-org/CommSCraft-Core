@@ -75,7 +75,7 @@ pub(crate) struct Setup {
 pub(crate) fn setup(require: bool) -> Setup {
     let idp = Key::new();
     let device = Key::new();
-    let v = Verifier::new(&cfg(require), WSS);
+    let v = Verifier::new(&cfg(require), Some(WSS));
     let mut k = idp.jwk();
     k["kid"] = json!("k1");
     v.set_jwks(token::Jwks::parse(json!({"keys": [k]}).to_string().as_bytes()).unwrap());
@@ -162,7 +162,7 @@ fn handshake_credentials_are_checked() {
     assert_eq!(s.v.check(&[&format!("Bearer {at}")], &[], NOW), Ok(None));
     assert_eq!(err(&[], &[&s.proof(&at, "j6", htu)]), None);
     // Without any key set: every token fails (fail closed).
-    let empty = Verifier::new(&cfg(false), WSS);
+    let empty = Verifier::new(&cfg(false), Some(WSS));
     assert_eq!(
         empty
             .check(&[&auth], &[&s.proof(&at, "j7", htu)], NOW)

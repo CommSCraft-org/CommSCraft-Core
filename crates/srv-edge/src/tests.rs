@@ -19,6 +19,40 @@ fn all() -> Vec<Frame> {
         Frame::Close { conn: 7 },
         Frame::Ping,
         Frame::Pong,
+        Frame::Announce { idp: None },
+        Frame::Announce {
+            idp: Some(Idp {
+                issuer: "https://idp.example.test/realms/cs".into(),
+                client_id: "commscraft-client".into(),
+                scope: "openid sip".into(),
+            }),
+        },
+        Frame::Site {
+            url: "wss://edge.example.test/sip".into(),
+        },
+        Frame::Auth {
+            conn: 7,
+            authorization: vec![],
+            dpop: vec![],
+        },
+        Frame::Auth {
+            conn: 7,
+            authorization: vec!["DPoP eyJhbGciOiJFUzI1NiJ9.e30.c2ln".into()],
+            dpop: vec!["eyJ0eXAiOiJkcG9wK2p3dCJ9.e30.c2ln".into(), "x".into()],
+        },
+        Frame::Accept { conn: 7, until: 0 },
+        Frame::Accept {
+            conn: 7,
+            until: 1_800_000_000,
+        },
+        Frame::Refuse {
+            conn: 7,
+            error: None,
+        },
+        Frame::Refuse {
+            conn: 7,
+            error: Some(AuthError::InvalidDpopProof),
+        },
     ]
 }
 
@@ -66,7 +100,7 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
         d.push(&f);
         d.next_frame()
     };
-    assert_eq!(bad(9, 1, b""), Err(Error::Kind(9)));
+    assert_eq!(bad(99, 1, b""), Err(Error::Kind(99)));
     assert_eq!(bad(1, 0, b""), Err(Error::Body));
     assert_eq!(bad(1, 5, &[1]), Err(Error::Conn));
     assert_eq!(bad(2, 1, &[4, 1, 2, 3]), Err(Error::Body));
@@ -77,4 +111,105 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     assert_eq!(bad(4, 1, b"x"), Err(Error::Body));
     assert_eq!(bad(5, 1, b""), Err(Error::Conn));
     assert_eq!(bad(6, 0, b"x"), Err(Error::Body));
+    // Announce: an https issuer and exactly three texts without control characters.
+    let texts = |ts: &[&[u8]]| {
+        let mut b = Vec::new();
+        for t in ts {
+            b.extend_from_slice(&u16::try_from(t.len()).unwrap().to_be_bytes());
+            b.extend_from_slice(t);
+        }
+        b
+    };
+    let good: [&[u8]; 3] = [b"https://idp.example.test", b"c", b"openid"];
+    assert!(bad(7, 0, &texts(&good)).is_ok());
+    assert_eq!(bad(7, 1, &texts(&good)), Err(Error::Conn));
+    assert_eq!(
+        bad(7, 0, &texts(&[b"http://idp.example.test", b"c", b"openid"])),
+        Err(Error::Body)
+    );
+    assert_eq!(
+        bad(
+            7,
+            0,
+            &texts(&[b"https://idp.example.test", b"c\"\r\n", b"openid"])
+        ),
+        Err(Error::Body)
+    );
+    assert_eq!(
+        bad(7, 0, &texts(&[b"https://idp.example.test", b"c"])),
+        Err(Error::Body)
+    );
+    let mut extra = texts(&good);
+    extra.push(0);
+    assert_eq!(bad(7, 0, &extra), Err(Error::Body));
+    assert_eq!(bad(7, 0, &[0, 200, b'h']), Err(Error::Body));
+    // Site: a wss URL of printable characters.
+    assert!(bad(8, 0, b"wss://edge.example.test/sip").is_ok());
+    assert_eq!(
+        bad(8, 0, b"https://edge.example.test/sip"),
+        Err(Error::Body)
+    );
+    assert_eq!(bad(8, 0, b"wss://edge example"), Err(Error::Body));
+    assert_eq!(bad(8, 0, &[b'w'; MAX_TEXT + 1]), Err(Error::Body));
+    // Auth: bounded counts and values, all of the body used.
+    assert!(bad(9, 1, &[0, 0]).is_ok());
+    assert_eq!(bad(9, 0, &[0, 0]), Err(Error::Conn));
+    assert_eq!(bad(9, 1, &[0]), Err(Error::Body));
+    assert_eq!(bad(9, 1, &[5, 0]), Err(Error::Body));
+    assert_eq!(bad(9, 1, &[1, 0, 0, 3, b'a', b'b']), Err(Error::Body));
+    assert_eq!(bad(9, 1, &[1, 0, 0, 1, b'a', b'b']), Err(Error::Body));
+    assert_eq!(bad(9, 1, &[1, 0, 0, 0]), Err(Error::Body));
+    assert_eq!(bad(9, 1, &[1, 0, 0, 2, b'a', 0x7f]), Err(Error::Body));
+    let long = vec![b'a'; MAX_VALUE + 1];
+    let mut b = vec![1, 0];
+    b.extend_from_slice(&u16::try_from(long.len()).unwrap().to_be_bytes());
+    b.extend_from_slice(&long);
+    assert_eq!(bad(9, 1, &b), Err(Error::Body));
+    // Accept and Refuse.
+    assert_eq!(bad(10, 1, &[0; 7]), Err(Error::Body));
+    assert_eq!(bad(10, 0, &[0; 8]), Err(Error::Conn));
+    assert_eq!(bad(11, 1, &[4]), Err(Error::Body));
+    assert_eq!(bad(11, 1, &[]), Err(Error::Body));
+    assert_eq!(bad(12, 1, b""), Err(Error::Kind(12)));
+}
+
+#[test]
+fn control_frames_have_their_own_limit() {
+    // A small Data limit still lets the credentials through; neither grows without bound.
+    let auth = Frame::Auth {
+        conn: 1,
+        authorization: vec![format!("DPoP {}", "a".repeat(8000))],
+        dpop: vec!["b".repeat(2000)],
+    };
+    let mut d = Decoder::new(16);
+    d.push(&encode(&auth));
+    assert_eq!(d.next_frame(), Ok(Some(auth)));
+    let mut d = Decoder::new(16);
+    let len = u32::try_from(MAX_CONTROL + 10).unwrap();
+    d.push(&len.to_be_bytes());
+    d.push(&[9]);
+    assert!(matches!(d.next_frame(), Err(Error::Length(_))));
+    // A large Data limit does not raise the limit of the others.
+    let mut d = Decoder::new(MAX_CONTROL * 4);
+    d.push(&len.to_be_bytes());
+    d.push(&[9]);
+    assert!(matches!(d.next_frame(), Err(Error::Length(_))));
+    let names = [
+        AuthError::InvalidRequest,
+        AuthError::InvalidToken,
+        AuthError::InvalidDpopProof,
+    ];
+    for e in names {
+        assert_eq!(AuthError::from_name(e.as_str()), Some(e));
+    }
+    assert_eq!(AuthError::from_name("other"), None);
+    let idp = |issuer: &str, scope: &str| Idp {
+        issuer: issuer.into(),
+        client_id: "c".into(),
+        scope: scope.into(),
+    };
+    assert!(idp("https://idp.example.test", "openid sip").fits());
+    assert!(!idp("http://idp.example.test", "openid").fits());
+    assert!(!idp("https://idp.example.test", "openid\n").fits());
+    assert!(!idp(&format!("https://{}", "a".repeat(MAX_TEXT)), "openid").fits());
 }

@@ -67,7 +67,8 @@ sign in with an issued certificate; there is no revocation list yet.
 ## Sign-in with an OpenID Connect provider (optional)
 
 With `[oidc]` the WebSocket accepts access tokens of an external identity provider (SRV-SR-31);
-the server is a resource server only and never sees passwords. Needs `[websocket]`.
+the server is a resource server only and never sees passwords. Needs `[websocket]` or
+`[edge_link]`.
 
 1. At the provider: a public client (`client_id`) for the CommSCraft client with the
    authorization code flow and PKCE (and the device grant for the command line), DPoP-bound
@@ -86,7 +87,10 @@ directory (`[[users]]` or the store) with that SIP address. The connection close
 expires; the client reconnects with a fresh one. Without a token the connection works with
 MS-SIPAE as before unless `require = true`. Deviations for providers that cannot do better
 (`accept_types = ["JWT"]`, `allow_rs256 = true`) are the operator's documented decision.
-Not yet through an edge: external users sign in with tokens once the edge checks them.
+Through an edge: the front end checks the tokens its edges pass on, for the edge's own WebSocket
+URL, and names the provider to the edge for the edge's `/.well-known/commscraft`; the edge
+needs no `[oidc]`, holds no key set and never vouches for a user. The front ends and the edges
+must run the same version (tunnel version 2).
 
 ## Address book import (optional)
 

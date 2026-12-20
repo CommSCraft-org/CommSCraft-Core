@@ -13,6 +13,11 @@
 //! - Front end: each tunnelled connection enters the core like any other connection – the same
 //!   block list, connection limit, 32 s first-success timer and queue bound (SRV-SR-07); the
 //!   client's address comes from the authenticated edge.
+//! - Sign-in with access tokens (SRV-SR-31): the edge hands the credentials of each WebSocket
+//!   handshake to the front end, which checks them (for the edge's URL) and answers before the
+//!   edge completes the handshake – the edge never vouches for a user and holds no key set. The
+//!   front end names its identity provider to the edge for the edge's `/.well-known/commscraft`;
+//!   the connection ends with the token, on both sides.
 //! - Liveness: the front end pings every 15 s; either side drops a tunnel silent for 45 s, which
 //!   closes its client connections (clients reconnect through another tunnel).
 
@@ -21,17 +26,17 @@ use crate::config::{Config, EdgeLink};
 use crate::server::{ToConn, ToCore, CONNECTION_TIMER, HANDSHAKE_TIMEOUT, IDLE_TIMER, QUEUE};
 use commscraft_sip_msg::Limits;
 use commscraft_srv_auth::ConnId;
-use commscraft_srv_edge::{encode, Decoder, Frame, VERSION};
+use commscraft_srv_edge::{encode, AuthError, Decoder, Frame, Idp, MAX_VALUE, MAX_VALUES, VERSION};
 use commscraft_srv_web::admin::Status;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::tungstenite::Message as Ws;
 
@@ -45,6 +50,8 @@ const TUNNEL_QUEUE: usize = 8192;
 const CLIENT_QUEUE: usize = 256;
 /// Longest wait between two tries to reach an edge.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Connections a front end holds between Open and Auth at most.
+const MAX_OPENING: usize = 4096;
 
 // ---------------------------------------------------------------------------------------------
 // Edge
@@ -53,6 +60,18 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 struct Tunnel {
     out: mpsc::Sender<Frame>,
     clients: Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>,
+    /// Handshakes waiting for the front end's answer to their credentials.
+    pending: Mutex<HashMap<u64, oneshot::Sender<Verdict>>>,
+}
+
+/// The front end's answer to the credentials of a handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    /// Take it; the token's end (0: no token).
+    Accept(u64),
+    Refuse(Option<AuthError>),
+    /// The front end does not take it (closed it, went away or did not answer in time).
+    Gone,
 }
 
 /// The tunnels that are up; new client connections go round-robin.
@@ -142,6 +161,8 @@ struct Site {
     websocket_url: String,
     /// The Join Manager of meeting links (SRV-SR-23), with this edge as web host.
     meet: commscraft_srv_web::meet::Config,
+    /// The identity provider the front ends name (SRV-SR-31), for `/.well-known/commscraft`.
+    idp: RwLock<Option<commscraft_srv_web::wellknown::Oidc>>,
 }
 
 /// Runs the edge: the external listener (SIP over secure WebSocket, `/.well-known/commscraft`,
@@ -172,6 +193,7 @@ pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
             base,
             domains: cfg.domains(),
         },
+        idp: RwLock::new(None),
     });
     let clients = TcpListener::bind(e.listen)
         .await
@@ -192,8 +214,9 @@ pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
         tokio::select! {
             r = tunnels_at.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
-                let (inside, tunnels, status) = (inside.clone(), tunnels.clone(), status.clone());
-                tokio::spawn(async move { tunnel(tcp, peer, inside, tunnels, status).await });
+                let (inside, tunnels, site, status) =
+                    (inside.clone(), tunnels.clone(), site.clone(), status.clone());
+                tokio::spawn(async move { tunnel(tcp, peer, inside, tunnels, site, status).await });
             }
             r = clients.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
@@ -267,7 +290,12 @@ async fn external_connection(
             if !wants_upgrade {
                 let r = match crate::web::read(req).await {
                     Some(r) if commscraft_srv_web::wellknown::is_service(&r) => {
-                        commscraft_srv_web::wellknown::handle(&r, Some(&site.websocket_url), None)
+                        let idp = site.idp.read().ok().and_then(|i| i.clone());
+                        commscraft_srv_web::wellknown::handle(
+                            &r,
+                            Some(&site.websocket_url),
+                            idp.as_ref(),
+                        )
                     }
                     Some(r) if commscraft_srv_web::meet::is_service(&r) => {
                         commscraft_srv_web::meet::handle(&r, &site.meet)
@@ -298,10 +326,43 @@ async fn external_connection(
                 );
                 return Ok(empty(503));
             };
-            let upgraded = hyper::upgrade::on(&mut req);
+            let Some(credentials) = Credentials::from_request(&req) else {
+                audit::warn(&format!(
+                    "edge: WebSocket handshake from {peer} refused (credential headers out of bounds)"
+                ));
+                note(&status, |s| {
+                    s.counters.edge_malformed = s.counters.edge_malformed.saturating_add(1)
+                });
+                return Ok(empty(400));
+            };
             let id = ids.fetch_add(1, Ordering::Relaxed);
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(CLIENT_QUEUE);
+            // The front end decides on the credentials before the handshake completes.
+            let until = match open(&t, id, peer, credentials, tx).await {
+                Verdict::Accept(until) => until,
+                Verdict::Refuse(error) => {
+                    refused(
+                        &status,
+                        &format!(
+                            "edge: WebSocket handshake from {peer}: token refused by the front end"
+                        ),
+                    );
+                    return Ok(unauthorized(error));
+                }
+                Verdict::Gone => {
+                    refused(
+                        &status,
+                        &format!("edge: the front end did not take {peer}; refused"),
+                    );
+                    return Ok(empty(503));
+                }
+            };
+            let upgraded = hyper::upgrade::on(&mut req);
             tokio::spawn(async move {
-                let Ok(io) = upgraded.await else { return };
+                let Ok(io) = upgraded.await else {
+                    forget(&t, id);
+                    return;
+                };
                 let limits = Limits::default();
                 let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
                     hyper_util::rt::TokioIo::new(io),
@@ -309,7 +370,7 @@ async fn external_connection(
                     Some(crate::ws::config(&limits)),
                 )
                 .await;
-                carry(id, peer, ws, t, &status).await;
+                carry(id, peer, ws, rx, t, (until != 0).then_some(until), &status).await;
                 drop(held);
             });
             let mut r = hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
@@ -346,6 +407,110 @@ fn empty(code: u16) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>>
     let mut r = hyper::Response::new(http_body_util::Full::new(hyper::body::Bytes::new()));
     *r.status_mut() = hyper::StatusCode::from_u16(code).unwrap_or(hyper::StatusCode::BAD_REQUEST);
     r
+}
+
+/// 401 with the DPoP challenge (RFC 9449 §7.1), not to be cached.
+fn unauthorized(
+    error: Option<AuthError>,
+) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+    let mut r = empty(401);
+    let h = r.headers_mut();
+    if let Ok(v) =
+        hyper::header::HeaderValue::from_str(&crate::oidc::challenge(error.map(AuthError::as_str)))
+    {
+        h.insert("www-authenticate", v);
+    }
+    h.insert(
+        "cache-control",
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
+/// The handshake's `Authorization` and `DPoP` values, bounded as the tunnel carries them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Credentials {
+    authorization: Vec<String>,
+    dpop: Vec<String>,
+}
+
+impl Credentials {
+    /// `None`: more or longer values than the tunnel carries, or characters no token has.
+    fn from_request<B>(req: &hyper::Request<B>) -> Option<Self> {
+        let all = |n: &str| -> Option<Vec<String>> {
+            let v: Vec<String> = req
+                .headers()
+                .get_all(n)
+                .iter()
+                .map(|v| {
+                    let t = v.to_str().ok()?.trim();
+                    let ok = !t.is_empty()
+                        && t.len() <= MAX_VALUE
+                        && t.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
+                    ok.then(|| t.to_string())
+                })
+                .collect::<Option<_>>()?;
+            (v.len() <= MAX_VALUES).then_some(v)
+        };
+        Some(Self {
+            authorization: all("authorization")?,
+            dpop: all("dpop")?,
+        })
+    }
+}
+
+/// Announces a client connection to the front end with its credentials and waits for the
+/// answer.
+async fn open(
+    t: &Arc<Tunnel>,
+    id: u64,
+    peer: SocketAddr,
+    c: Credentials,
+    tx: mpsc::Sender<Vec<u8>>,
+) -> Verdict {
+    let (vtx, vrx) = oneshot::channel();
+    if let Ok(mut m) = t.pending.lock() {
+        m.insert(id, vtx);
+    }
+    if let Ok(mut m) = t.clients.lock() {
+        m.insert(id, tx);
+    }
+    let sent = t.out.send(Frame::Open { conn: id, peer }).await.is_ok()
+        && t.out
+            .send(Frame::Auth {
+                conn: id,
+                authorization: c.authorization,
+                dpop: c.dpop,
+            })
+            .await
+            .is_ok();
+    let v = if sent {
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, vrx).await {
+            Ok(Ok(v)) => v,
+            _ => Verdict::Gone,
+        }
+    } else {
+        Verdict::Gone
+    };
+    if !matches!(v, Verdict::Accept(_)) {
+        forget(t, id);
+    }
+    v
+}
+
+/// Drops a client the edge will not carry, and tells the front end.
+fn forget(t: &Arc<Tunnel>, id: u64) {
+    if let Ok(mut m) = t.pending.lock() {
+        m.remove(&id);
+    }
+    let known = t
+        .clients
+        .lock()
+        .map(|mut m| m.remove(&id).is_some())
+        .unwrap_or(false);
+    if known {
+        let _ = t.out.try_send(Frame::Close { conn: id });
+    }
 }
 
 /// The parts of a WebSocket opening handshake that are checked.
@@ -417,6 +582,7 @@ async fn tunnel(
     peer: SocketAddr,
     tls: TlsAcceptor,
     tunnels: Arc<Tunnels>,
+    site: Arc<Site>,
     status: StatusRef,
 ) {
     let _ = tcp.set_nodelay(true);
@@ -447,8 +613,15 @@ async fn tunnel(
     let t = Arc::new(Tunnel {
         out: out.clone(),
         clients: Mutex::new(HashMap::new()),
+        pending: Mutex::new(HashMap::new()),
     });
     tokio::spawn(writer(wr, rx));
+    // The URL the proofs of our clients name (the front end checks them for it).
+    let _ = out
+        .send(Frame::Site {
+            url: site.websocket_url.clone(),
+        })
+        .await;
     tunnels.add(t.clone());
     note(&status, |s| {
         s.edge_tunnels = s.edge_tunnels.saturating_add(1)
@@ -486,12 +659,28 @@ async fn tunnel(
                 if let Ok(mut m) = t.clients.lock() {
                     m.remove(&conn);
                 }
+                // A handshake still waiting: dropping its sender answers it (refused).
+                if let Ok(mut m) = t.pending.lock() {
+                    m.remove(&conn);
+                }
+            }
+            Frame::Accept { conn, until } => answer(&t, conn, Verdict::Accept(until)),
+            Frame::Refuse { conn, error } => answer(&t, conn, Verdict::Refuse(error)),
+            Frame::Announce { idp } => {
+                let idp = idp.map(|i| commscraft_srv_web::wellknown::Oidc {
+                    issuer: i.issuer,
+                    client_id: i.client_id,
+                    scope: i.scope,
+                });
+                if let Ok(mut s) = site.idp.write() {
+                    *s = idp;
+                }
             }
             Frame::Ping => {
                 let _ = out.try_send(Frame::Pong);
             }
             Frame::Pong => {}
-            Frame::Hello { .. } | Frame::Open { .. } => {
+            Frame::Hello { .. } | Frame::Open { .. } | Frame::Site { .. } | Frame::Auth { .. } => {
                 audit::warn(&format!(
                     "edge: tunnel from {peer} sent a frame only the edge sends; closed"
                 ));
@@ -503,31 +692,41 @@ async fn tunnel(
     note(&status, |s| {
         s.edge_tunnels = s.edge_tunnels.saturating_sub(1)
     });
-    // Dropping the senders closes the clients of this tunnel.
+    // Dropping the senders closes the clients of this tunnel and refuses waiting handshakes.
     if let Ok(mut m) = t.clients.lock() {
+        m.clear();
+    }
+    if let Ok(mut m) = t.pending.lock() {
         m.clear();
     }
     audit::info(&format!("edge: tunnel from front end {peer} down"));
 }
 
-/// One client on the edge after the handshake: SIP messages both ways through the tunnel.
+/// Hands the front end's answer to the waiting handshake.
+fn answer(t: &Tunnel, conn: u64, v: Verdict) {
+    let w = t.pending.lock().ok().and_then(|mut m| m.remove(&conn));
+    if let Some(w) = w {
+        let _ = w.send(v);
+    }
+}
+
+/// One client on the edge after the handshake: SIP messages both ways through the tunnel, until
+/// `until` (the token's end, Unix seconds) if it came with a token.
 async fn carry<S>(
     id: u64,
     peer: SocketAddr,
     ws: tokio_tungstenite::WebSocketStream<S>,
+    mut rx: mpsc::Receiver<Vec<u8>>,
     t: Arc<Tunnel>,
+    until: Option<u64>,
     status: &StatusRef,
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let limits = Limits::default();
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CLIENT_QUEUE);
-    if let Ok(mut m) = t.clients.lock() {
-        m.insert(id, tx);
-    }
-    if t.out.send(Frame::Open { conn: id, peer }).await.is_err() {
-        return;
-    }
+    let token_end = until.map(|u| {
+        tokio::time::Instant::now() + Duration::from_secs(u.saturating_sub(crate::server::now()))
+    });
     note(status, |s| {
         s.edge_clients = s.edge_clients.saturating_add(1)
     });
@@ -557,6 +756,15 @@ async fn carry<S>(
                 if sink.send(crate::ws::frame(data)).await.is_err() { break; }
             }
             _ = &mut idle => break,
+            _ = async {
+                match token_end {
+                    Some(e) => tokio::time::sleep_until(e).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                audit::info(&format!("edge: {peer}: access token expired; closing"));
+                break;
+            }
         }
     }
     let gone = t
@@ -625,6 +833,10 @@ pub struct LinkContext {
     /// The core's block list: a blocked client is refused at the edge as well.
     pub blocked: Arc<dyn Fn(IpAddr) -> bool + Send + Sync>,
     pub status: StatusRef,
+    /// Access tokens (SRV-SR-31): the verifier, shared with our own WebSocket listener.
+    pub oidc: Option<Arc<crate::oidc::Verifier>>,
+    /// The identity provider named to the edges' clients.
+    pub idp: Option<Idp>,
 }
 
 /// Starts one link per configured edge; each reconnects on its own.
@@ -722,8 +934,22 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
     if out.send(Frame::Hello { version: VERSION }).await.is_err() {
         return "closed".into();
     }
+    let idp = ctx.idp.clone().filter(|i| {
+        let fits = i.fits();
+        if !fits {
+            audit::warn("edge link: the identity provider settings do not fit the tunnel; the edge names none");
+        }
+        fits
+    });
+    if out.send(Frame::Announce { idp }).await.is_err() {
+        return "closed".into();
+    }
     let (ended_tx, mut ended) = mpsc::channel::<u64>(QUEUE);
     let mut clients: HashMap<u64, Entry> = HashMap::new();
+    // Connections announced by Open whose credentials (Auth) are still to come.
+    let mut opening: HashMap<u64, SocketAddr> = HashMap::new();
+    // The edge's WebSocket URL: the `htu` its clients' proofs name.
+    let mut site: Option<String> = None;
     let mut dec = Decoder::new(limits.max_message_len);
     let mut ping = tokio::time::interval(PING_EVERY);
     let mut heard = tokio::time::Instant::now();
@@ -738,9 +964,28 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                 heard = tokio::time::Instant::now();
                 match f {
                     Frame::Open { conn: e, peer } => {
-                        if clients.contains_key(&e) {
+                        if clients.contains_key(&e) || opening.contains_key(&e) {
                             break format!("connection {e} opened twice");
                         }
+                        if opening.len() >= MAX_OPENING {
+                            let _ = out.send(Frame::Close { conn: e }).await;
+                            continue;
+                        }
+                        opening.insert(e, peer);
+                    }
+                    Frame::Site { url } => {
+                        if site.is_some() {
+                            break "the edge named its URL twice".to_string();
+                        }
+                        if let Err(x) = commscraft_srv_web::wellknown::check_url(&url) {
+                            break format!("the edge named a bad URL: {x}");
+                        }
+                        site = Some(url);
+                    }
+                    Frame::Auth { conn: e, authorization, dpop } => {
+                        let Some(peer) = opening.remove(&e) else {
+                            break format!("credentials for connection {e} without Open");
+                        };
                         let permit = if (ctx.blocked)(peer.ip()) {
                             None
                         } else {
@@ -750,14 +995,28 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                             let _ = out.send(Frame::Close { conn: e }).await;
                             continue;
                         };
+                        let identity = match sign_in(ctx, site.as_deref(), peer, &authorization, &dpop) {
+                            Ok(i) => i,
+                            Err(error) => {
+                                let _ = out.send(Frame::Refuse { conn: e, error }).await;
+                                continue;
+                            }
+                        };
                         let conn = ctx.ids.fetch_add(1, Ordering::Relaxed);
                         let (tx, crx) = mpsc::channel::<ToConn>(QUEUE);
                         let queued = Arc::new(AtomicUsize::new(0));
                         if ctx.core.send(ToCore::Opened(conn, peer, tx, queued.clone())).await.is_err() {
                             break "core stopped".to_string();
                         }
+                        let until = identity.as_ref().map(|i| i.until);
+                        if let Some(i) = identity {
+                            if ctx.core.send(ToCore::Bound(conn, i.aor, i.until)).await.is_err() {
+                                break "core stopped".to_string();
+                            }
+                        }
                         clients.insert(e, Entry { conn, _permit: permit });
-                        tokio::spawn(forward(e, conn, peer, crx, queued, out.clone(), ctx.core.clone(), ended_tx.clone()));
+                        let _ = out.send(Frame::Accept { conn: e, until: until.unwrap_or(0) }).await;
+                        tokio::spawn(forward(e, conn, peer, until, crx, queued, out.clone(), ctx.core.clone(), ended_tx.clone()));
                     }
                     Frame::Data { conn: e, data } => {
                         // A connection that just ended may still have data under way.
@@ -778,13 +1037,17 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                         }
                     }
                     Frame::Close { conn: e } => {
+                        opening.remove(&e);
                         if let Some(entry) = clients.remove(&e) {
                             let _ = ctx.core.send(ToCore::Closed(entry.conn)).await;
                         }
                     }
                     Frame::Ping => { let _ = out.send(Frame::Pong).await; }
                     Frame::Pong => {}
-                    Frame::Hello { .. } => break "the edge sent a Hello".to_string(),
+                    Frame::Hello { .. }
+                    | Frame::Announce { .. }
+                    | Frame::Accept { .. }
+                    | Frame::Refuse { .. } => break "the edge sent a frame only a front end sends".to_string(),
                 }
             }
             Some(e) = ended.recv() => {
@@ -806,13 +1069,46 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
     why
 }
 
+/// Checks the credentials of a handshake at the edge (SRV-SR-31): `Ok(None)` without a token
+/// where none is needed (or without `[oidc]`), else the identity or the error to refuse with.
+fn sign_in(
+    ctx: &LinkContext,
+    site: Option<&str>,
+    peer: SocketAddr,
+    authorization: &[String],
+    dpop: &[String],
+) -> Result<Option<crate::oidc::Identity>, Option<AuthError>> {
+    let Some(v) = &ctx.oidc else {
+        return Ok(None);
+    };
+    let a: Vec<&str> = authorization.iter().map(String::as_str).collect();
+    let d: Vec<&str> = dpop.iter().map(String::as_str).collect();
+    // Without the edge's URL no proof can be checked: refuse tokens, fail closed.
+    let r = match site {
+        Some(url) => v.check_at(&a, &d, url, crate::server::now()),
+        None if a.is_empty() && d.is_empty() => v.check(&a, &d, crate::server::now()),
+        None => Err(crate::oidc::Refusal {
+            error: Some("invalid_token"),
+            reason: "the edge named no URL".into(),
+        }),
+    };
+    r.map_err(|r| {
+        audit::warn(&format!(
+            "{peer} (edge): WebSocket handshake: token refused ({})",
+            r.reason
+        ));
+        r.error.and_then(AuthError::from_name)
+    })
+}
+
 /// The core's output for one tunnelled connection, into the tunnel; with the 32 s first-success
-/// timer of every connection.
+/// timer of every connection, and the end of its token.
 #[allow(clippy::too_many_arguments)]
 async fn forward(
     e: u64,
     conn: ConnId,
     peer: SocketAddr,
+    until: Option<u64>,
     mut crx: mpsc::Receiver<ToConn>,
     queued: Arc<AtomicUsize>,
     out: mpsc::Sender<Frame>,
@@ -821,6 +1117,9 @@ async fn forward(
 ) {
     let mut succeeded = false;
     let deadline = tokio::time::Instant::now() + CONNECTION_TIMER;
+    let token_end = until.map(|u| {
+        tokio::time::Instant::now() + Duration::from_secs(u.saturating_sub(crate::server::now()))
+    });
     let mut core_closed = true;
     loop {
         tokio::select! {
@@ -838,6 +1137,16 @@ async fn forward(
             },
             _ = tokio::time::sleep_until(deadline), if !succeeded => {
                 audit::warn(&format!("{peer} (edge): no successful transaction within 32 s; closing"));
+                core_closed = false;
+                break;
+            }
+            _ = async {
+                match token_end {
+                    Some(t) => tokio::time::sleep_until(t).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                audit::info(&format!("{peer} (edge): access token expired; closing"));
                 core_closed = false;
                 break;
             }
