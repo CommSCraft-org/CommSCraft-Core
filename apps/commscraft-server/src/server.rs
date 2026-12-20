@@ -302,6 +302,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             ))),
             _ => None,
         },
+        oidc: Arc::default(),
     };
     let n = shared.reload().await.map_err(|e| format!("store: {e}"))?;
     audit::info(&format!(
@@ -397,8 +398,10 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             let url = cfg.websocket_url()?;
             let v = Arc::new(crate::oidc::Verifier::new(o, url.as_deref()));
             tokio::spawn(crate::oidc::refresh(v.clone(), o.clone()));
+            // The address book services take the same tokens (SRV-SR-20, SRV-SR-31).
+            let _ = shared.oidc.set(v.clone());
             audit::info(&format!(
-                "access tokens of {} accepted at the WebSocket",
+                "access tokens of {} accepted at the WebSocket and the address book services",
                 o.issuer
             ));
             Some(v)

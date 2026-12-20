@@ -216,12 +216,18 @@ pub fn is_service(req: &Request) -> bool {
 
 /// Method check, then the Negotiate token for the adapter to accept.
 pub fn begin(req: &Request) -> Result<Vec<u8>, Response> {
+    accepts(req)?;
+    crate::negotiate_token(req)
+}
+
+/// The request is one the service takes (method), before any authentication.
+pub fn accepts(req: &Request) -> Result<(), Response> {
     if req.method != "GET" {
         let mut r = Response::new(405, "text/plain", Vec::new());
         r.headers.push(("allow", "GET".into()));
         return Err(r);
     }
-    crate::negotiate_token(req)
+    Ok(())
 }
 
 /// Answers an authenticated request: the current full file by its name, else 404 (also for
