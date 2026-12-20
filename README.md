@@ -1,17 +1,25 @@
 # CommsCraft Server
 
-A server for the [CommSCraft](https://github.com/NelvinBHV/CommSCraft) client, built clean room from
-Microsoft Open Specifications, IETF RFCs and ITU-T Recommendations, in Rust.
+A server for the [CommSCraft](https://github.com/NelvinBHV/CommSCraft) client, in Rust. It is not
+a rebuild of Skype for Business Server: where current best practice or web technology is more
+secure and faster, the server uses it. The client keeps working with a real Skype for Business
+Server either way.
 
 | | |
 |---|---|
-| Status | Phase P0 (foundation) done, awaiting owner review; no network service yet |
-| Clients | CommSCraft only |
-| Goal | high protection needs under BSI IT-Grundschutz; highly available; 10 000–100 000 users |
-| Delivery (planned) | container images (Docker, Podman, OpenShift, Kubernetes); packages for RHEL and compatible, SLES, Debian, Ubuntu LTS; open to vulnerability scanners, SIEM-ready |
+| Status | registrar and authentication (Kerberos, TLS-DSK), presence, IM, address book (LDAP import, DLX), clustering over mutual TLS with PostgreSQL HA, conferences (focus, IM MCU, persistent chat), media relay (TURN over UDP) and an A/V MCU forwarding audio and video; container image and Helm chart. Not yet production-ready (operations guide, packages, media nodes and fail-over of media are still open) |
+| Clients | CommSCraft only (Linux now; Windows and macOS planned); Microsoft's SfB clients are no goal |
+| Goal | high protection needs under BSI IT-Grundschutz and the frameworks in `docs/security.md`; highly available; 10 000–100 000 users |
+| Delivery | container images (Docker, Podman, OpenShift, Kubernetes); packages for RHEL and compatible, SLES, Debian, Ubuntu LTS (planned); open to vulnerability scanners, SIEM-ready |
 | Licence | MIT or Apache-2.0 |
 
-Development is local only for now.
+## Building
+
+`cargo build --release` takes the client's crates from GitHub (pinned by tag in `Cargo.toml`, by
+commit in `Cargo.lock`). `tools/image.sh` builds the container image from `HEAD` with every Rust
+dependency vendored, so compiling runs offline. To build against a local client working tree,
+uncomment the `[patch]` section of an untracked `.cargo/config.toml` (do not commit the
+`Cargo.lock` it produces).
 
 ## Documents
 

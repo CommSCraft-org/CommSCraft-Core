@@ -1,6 +1,5 @@
-# CommsCraft server image (plan §6, owner decision: UBI micro). Built by tools/image.sh from a
-# context holding both source trees (the server uses crates of the client by path):
-#   CommsCraft-Server/   CommSCraft/CommSCraft_GITHUB/
+# CommsCraft server image (UBI micro). Built by tools/image.sh from a context holding the server
+# sources with every Rust dependency vendored (vendor/, .cargo/config.toml): compiling runs offline.
 # Runtime: the programs, CA certificates, krb5-libs and sqlite-libs from Red Hat (RPM database
 # kept for scanners), no shell and no package manager; runs as any UID with group 0
 # (OpenShift restricted-v2), read-only root file system.
@@ -15,9 +14,9 @@ RUN dnf -y --setopt=install_weak_deps=0 --nodocs install \
 # Dependency list embedded in the binaries, read by Trivy, Grype, Syft and others.
 RUN cargo install --locked cargo-auditable --version 0.7.8 --root /usr/local
 COPY . /src/
-WORKDIR /src/CommsCraft-Server
+WORKDIR /src
 ENV CARGO_TARGET_DIR=/build/target
-RUN cargo auditable build --release --locked \
+RUN cargo auditable build --release --locked --offline \
         -p commscraft-server -p commscraft-server-admin
 
 FROM ${MICRO} AS micro
@@ -41,7 +40,7 @@ ARG SERVER_REVISION=unknown
 ARG CLIENT_REVISION=unknown
 COPY --from=rootfs /rootfs/ /
 COPY --from=build /build/target/release/commscraft-server /build/target/release/commscraft-server-admin /usr/bin/
-COPY CommsCraft-Server/LICENSE-MIT CommsCraft-Server/LICENSE-APACHE /usr/share/licenses/commscraft-server/
+COPY LICENSE-MIT LICENSE-APACHE /usr/share/licenses/commscraft-server/
 LABEL org.opencontainers.image.title="CommsCraft server" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${SERVER_REVISION}" \
