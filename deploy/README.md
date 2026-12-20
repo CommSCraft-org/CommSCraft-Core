@@ -1,0 +1,321 @@
+# Deployment (single node, phase P1)
+
+Files in this folder:
+
+| File | Purpose |
+|---|---|
+| `commscraft-server.service` | systemd unit: unprivileged user `commscraft`, read-only system, only `CAP_NET_BIND_SERVICE` (Autodiscover on 443), syscall filter |
+| `config.example.toml` | configuration; check it with `commscraft-server --check-config FILE` |
+| `krb5.conf.example` | Kerberos with AES enctypes only (`docs/bsi/krypto-abgleich.md`) |
+| `check-tls.sh` | live check of the TLS profile (SRV-SR-01) |
+
+## Steps
+
+1. User and folders: system user and group `commscraft`; `/etc/commscraft-server` (0750 root:commscraft).
+2. Certificate: ECDSA P-384 (or RSA 3072+) key, `serverAuth`, SAN = `fqdn`; key 0600 owned by
+   `commscraft`, chain (server first) 0640.
+3. Kerberos: a service account in the directory with the SPN `sip/<fqdn>`, AES only
+   (Active Directory: `msDS-SupportedEncryptionTypes` = 24). Export a keytab with AES keys only to
+   `/etc/commscraft-server/server.keytab` (0600, `commscraft`); never copy it anywhere else.
+4. DNS: `_sipinternaltls._tcp.<domain>` SRV → `<fqdn>:5061` (the client's discovery); with
+   `[autodiscover]` also `lyncdiscoverinternal.<domain>` (and `lyncdiscover.<domain>`) → the
+   server; the certificate then names these hosts too (SAN).
+5. Store: SQLite (the system library; use SQLite 3.54.0 or later, CVE-2026-119375) in `/var/lib/commscraft-server` (the unit's state directory) or PostgreSQL
+   (a Unix socket, or TCP with TLS and `ca`). The schema is created and migrated at start.
+   Over TCP the server signs in with a client certificate (`certificate`, `private_key`;
+   pg_hba `hostssl commscraft commscraft <net> cert`, certificate CN = database user); on a
+   Unix socket with `peer`. A password in the connection string is refused.
+   For high availability run PostgreSQL with synchronous replication and automatic failover
+   (e.g. Patroni, or CloudNativePG on Kubernetes; `synchronous_mode` so that no confirmed
+   write is lost) and name every database host: `host=db1,db2,db3`. The server uses only the
+   writable primary (`target_session_attrs=read-write` is always set), notices a dead host
+   within seconds (connect timeout 5 s, TCP keep-alive after 10 s, TCP user timeout 15 s),
+   and after a failover connects anew and repeats the interrupted operation once (each is
+   idempotent or one transaction). A single virtual address or a proxy (HAProxy, PgBouncer
+   in session mode) in front of the cluster works as well. `tools/pg-ha.sh` starts a
+   throwaway primary and standby for the failover test; `cargo run --example pg-writes -p
+   commscraft-srv-store -- SECONDS` measures a failover of a real cluster through the store
+   (outages, and that no acknowledged write is lost).
+   Measured against a three-node Patroni 4.0 cluster (PostgreSQL 17, etcd over TLS,
+   synchronous mode, certificate authentication for replication and the server; one write
+   every 100 ms): planned switchover 1.7 s without writes, primary killed (Patroni restarted
+   it within the leader TTL) 7.0 s, primary cut off the network 30.8 s (the leader TTL of 30 s);
+   no acknowledged write lost in any case. Without `use_pg_rewind` a primary cut off while it
+   still wrote WAL cannot follow the new timeline and needs `patronictl reinit`; with
+   pg_rewind give it a rewind role with its own client certificate.
+6. Install the binary to `/usr/local/bin`, the unit to `/etc/systemd/system`, then
+   `systemctl enable --now commscraft-server`.
+7. Check: `check-tls.sh <fqdn> <ca.pem>`; sign in with the CommSCraft client using Kerberos.
+
+## TLS-DSK (optional)
+
+TLS-DSK signs in with a user certificate that the server's own certificate service issues
+(SRV-SR-18). Needs `[autodiscover]` (the service runs on that HTTPS listener) and `[tls_dsk]`:
+
+1. A user CA used for nothing else, e.g. ECDSA P-384, `cA=true`, `pathlen:0`, key usage
+   `keyCertSign` only; key 0600 owned by `commscraft`. Keep it off other hosts.
+2. The SPN `HTTP/<web_host>` on the same service account; the keytab holds the AES keys of
+   `sip/<fqdn>` and `HTTP/<web_host>`.
+3. `[tls_dsk] user_ca_certificate`, `user_ca_key`, `validity_days` (default 180).
+
+The SIP challenge then offers TLS-DSK first (`sts-uri` = `https://<web_host>:<port>/CertProv/CertProvisioningService.svc`)
+and Kerberos second. The client authenticates to the service with Kerberos (HTTP Negotiate; NTLM
+is refused), sends an RSA 3072 request (CommSCraft 1.7.8 or later; older clients send RSA 2048
+and are refused) and signs in with the certificate. A disabled or deleted user can no longer
+sign in with an issued certificate; there is no revocation list yet.
+
+## Address book import (optional)
+
+`[ldap]` reads people and mail-enabled groups from Microsoft AD or Samba AD into the store
+(SRV-SR-19); DLX and ABS answer from that copy. The server binds with Kerberos as its own
+account, so no password is configured:
+
+1. The account must be able to request tickets with the keytab key: on AD the UPN of the
+   service account is its principal (e.g. `ktpass … -mapop set` gives
+   `sip/<fqdn>@REALM`); on Samba AD `samba-tool domain exportkeytab --principal=<account>@REALM`.
+   Read access to users and groups is enough (Authenticated Users by default).
+2. The CA of the directory's LDAPS/StartTLS certificate as `ca` (only it is trusted; the
+   certificate must name the DC's DNS name in its subjectAltName).
+3. `[ldap] url, ca, principal, base`; without the SfB schema set `sip_attribute = "mail"` or
+   `sAMAccountName` with `sip_domain`. Only addresses in `server.domains` are taken.
+4. `commscraft-server --check-ldap /etc/commscraft-server/config.toml` (as `commscraft`, with
+   `KRB5_CLIENT_KTNAME` and `KRB5CCNAME=MEMORY:x` like the unit) prints counts only.
+
+The import runs at start and every `interval` seconds; a failed run keeps the last address book
+and is retried after at most 5 minutes. The DC may enforce LDAP channel binding: the bind sends
+`tls-server-end-point` (RFC 5929).
+
+### Meeting links
+
+With `[autodiscover]` set, meetings carry a join link
+`https://<web host>:<web port>/meet/<domain>/<user>/<id>` and the HTTPS listener answers it
+for clients (MS-CONFBAS §2.2.6, SRV-SR-23). Publish that listener under the web host the
+Autodiscover answers name; the link needs no further configuration.
+
+### Address book search (DLX) and address book files (ABS)
+
+With `[ldap]` and `[autodiscover]` set, the HTTPS listener serves MS-DLX at
+`/groupexpansion/service.svc` and the address book file of the last import at
+`/abs/handler/F-XXXX.lsabs`; in-band provisioning announces both (`dlxInternalUrl`,
+`dlxExternalUrl`, `dlxEnabled`, `absInternalServerUrl`, `absExternalServerUrl`). The file is
+rebuilt with each import and named by the import day; delta files are not written, clients
+take the full file. Clients authenticate with HTTP Negotiate and Kerberos only
+(SRV-SR-20), so the keytab also needs the key of `HTTP/<web host>` (the host name of the
+HTTPS listener) and the KDC must map that SPN to the server's account. CommSCraft uses Kerberos
+there when it signs in with `--kerberos` (version 1.7.9 or later); a client that offers only
+NTLM is refused.
+
+## NTLM test mode (insecure, not for production)
+
+NTLM is not in the BSI profile (MD4/MD5/RC4; the stored password is password-equivalent). For
+testing clients without a directory only, `[ntlm_test_mode]` turns on connectionless NTLMv2 for
+SIP (never for the certificate service). It needs `insecure = true`, and the server warns at every
+start. Each test user has a password file (one line, mode 0600, owned by `commscraft`; a looser
+file stops the start) and a principal that `[[users]]` or the store maps to a SIP address. NTLM
+is offered after TLS-DSK and Kerberos. Remove the section when the tests are done.
+
+## Persistent chat (optional)
+
+`[persistent_chat]` (see `config.example.toml`) serves chat rooms ([MS-XCCOSIP]) and announces
+the user's pool by provisioning. It needs `[store]` and a 256-bit key file of mode 0600 (32
+bytes, or 64 hex digits; 0640/0440 for a Kubernetes secret read through the fsGroup); a looser
+or missing file stops the start. In a cluster every node needs the same key. The key seals every chat
+(AES-256-GCM, SRV-SR-16) and is never stored in the database: keep it, apart from the
+database backups, for as long as chats are kept. Rooms are made by an administrator with the
+`chat` role:
+
+```
+commscraft-server-admin room-put $(uuidgen) example.org "Team" \
+    --managers sip:alice@example.org --members sip:bob@example.org,sip:carol@example.org
+commscraft-server-admin room-put $(uuidgen) example.org "Everybody" --open
+commscraft-server-admin rooms
+commscraft-server-admin room-delete <guid>                 # with its chats
+```
+
+`--auditorium` lets only managers and presenters write; `--disabled` closes a room without
+deleting it. Changes reach the running server within two seconds; members who lose access
+leave the room. In the client: the chat rooms view (CommSCraft: `/rooms`, `/room …`).
+
+## Media relay (optional)
+
+Clients behind NAT or firewalls send audio and video through the relay
+(`docs/architecture/media-relay.md`, SRV-SR-24/25).
+
+1. Make the shared secret on the node (it never leaves the nodes; the same file on every
+   front end and relay): `umask 077; openssl rand -hex 32 > /etc/commscraft-server/relay.key;
+   chown commscraft: /etc/commscraft-server/relay.key`.
+2. Add `[relay]` (see `config.example.toml`): `secret_file`, the relay's `address` (the one
+   clients reach) and `host`.
+3. Open UDP `udp_port` (3478) and the relay `ports` (default 49152–65535) towards the clients
+   in the firewall; keep management networks in `deny`.
+4. After the restart: `sudo -u commscraft commscraft-server --check-relay
+   /etc/commscraft-server/config.toml` must print `relay ok: …`.
+
+Kubernetes/OpenShift: `relay.enabled: true` in the Helm values and a secret with `relay.key`
+(`kubectl create secret generic commscraft-relay --from-file=relay.key`); each pod gets a
+NodePort service with its own UDP ports on the node's IP (`docs/architecture/media-relay.md`).
+Put the cluster's pod and service networks into `relay.deny`. Check a pod with
+`kubectl exec cc-0 -- commscraft-server --check-relay /etc/commscraft-server/config.toml --node cc-0`.
+
+Rotation: put the old secret into `previous_secret_file`, the new one into `secret_file`,
+restart; remove the old one after `lifetime_minutes`.
+
+## Conference audio (optional)
+
+The A/V MCU (SRV-SR-26) mixes the audio of a conference on the organizer's node. `[av]` with
+the node's media address turns it on; open the UDP port range of `[av].ports` (two ports per
+leg) or set `relay = true` so clients reach it through the node's relay (`[relay]` with
+`serve`). In Kubernetes the chart does the latter (`av.enabled`, needs `relay.enabled`):
+pod IPs are not reachable from outside, every leg takes two relay ports of its pod.
+Audit `conference-audio`; metrics `commscraft_av_legs`, `commscraft_av_joined`,
+`commscraft_av_ended`, `commscraft_av_media_failed`.
+
+**Node prerequisite for relays in Kubernetes.** A relay must send from the relay port it
+announced. CNIs that masquerade pod traffic with random source ports (flannel's
+`MASQUERADE --random-fully`, the k3s default) break that: a peer's answer goes to a port no
+connection belongs to, and media between two relays on different nodes (a client relayed on one
+node, the conference relayed on another) fails. On every node, before the CNI's rule, keep the
+relay ports' source port and the node's address:
+
+```sh
+iptables -t nat -I POSTROUTING 1 -s <pod CIDR> ! -d <pod CIDR> -p udp \
+  --sport <nodePortBase>:<last relay NodePort> -j SNAT --to-source <node IP>
+```
+
+The relay pods have no host network: this rule is the only node change, the network policy
+still applies to them.
+
+(persistent through the node's firewall configuration). Clients relayed on the conference's own
+node work without it (the relay hands over internally).
+
+## Cluster (several front-end nodes, P3 in progress)
+
+`[cluster]` (see `config.example.toml`) connects the nodes over mutual TLS with a CA of their
+own: TLS 1.3, node certificates with the node id as DNS name, valid for server and client
+authentication. A node dials every node with a greater id and accepts those with a smaller one;
+the id a peer claims must be named in its certificate. Heartbeats every `heartbeat` seconds; a
+node silent for `down_after` seconds, or whose connection ends, is down and its partitions move.
+`/v1/status` and `/metrics` show `cluster_nodes_up`, `cluster_partitions` (of 4096) and
+`cluster_epoch`. A user's new registration at a node other than the home node is answered with a signed
+301 naming the home node's `sip` address (like a home pool); `commscraft_redirects_total` counts
+them. Every node therefore needs its own SIP address, reachable by clients and named in its SIP
+certificate. If the home node is down, the partitions have moved and the user is served where
+they arrive. Requests between users at home on different nodes (IM, calls) cross the cluster link once:
+the sender's node forwards them to the callee's home node, which forks to the callee's
+endpoints; responses and in-dialog requests take the same way. Presence works across nodes
+too: a user's home node sends that user's presence data to every node with watchers of the
+user, whenever it changes. When a node comes back (or another drains), users registered on a
+node that is no longer their home are handed over: their endpoints get a deregister NOTIFY
+"deactivated" ([MS-SIPREGE] §2.2.1.13), sign in again and are redirected to the home node,
+`hand_over_per_second` users per second per node. On SIGTERM or SIGINT a cluster node drains
+first: it hands its partitions to the others, moves its users at that rate and stops once none
+is left, no other node is up, or after `drain_seconds` (a second signal stops at once). For a
+rolling update stop one node at a time and wait until it has exited; give the service manager
+at least `drain_seconds` plus a few seconds before it kills the process (systemd
+`TimeoutStopSec`, Kubernetes `terminationGracePeriodSeconds`). Open the cluster port only
+between the nodes.
+
+## Containers (Docker, Podman, Kubernetes, OpenShift)
+
+**Image.** `tools/image.sh [tag]` (as root, docker or podman) builds
+`deploy/container/Containerfile` from the committed sources of the server and the client
+(git archives, never working trees). Base: Red Hat UBI 10 micro, pinned by digest; the
+runtime holds the two programs, CA certificates, `krb5-libs` and `sqlite-libs` (Red Hat
+packages with their RPM database, so scanners such as Trivy, Grype or Clair see them), no
+shell and no package manager. The programs are built with `cargo auditable`: their Rust
+dependencies are embedded and found by the same scanners. The image runs as any UID in group
+0 (OpenShift `restricted-v2`) with a read-only root file system and no capabilities; the
+only writable place is `/var/lib/commscraft-server` (audit chain, Kerberos replay cache,
+SQLite). Ports inside are >= 1024: SIP 5061, cluster 5070, web services 8443, admin 9443,
+health 8444. Logs and audit events are JSON lines on stdout (hash-chained), ready for the
+platform's log collection.
+
+**Scanning.** Save the image (`docker save commscraft-server:0.1.0 -o image.tar`) and scan
+the archive, e.g. `grype docker-archive:image.tar` and `trivy image --input image.tar`; both
+see the Red Hat packages and the Rust dependencies of the two programs. `syft
+docker-archive:image.tar -o cyclonedx-json=sbom.cdx.json -o spdx-json=sbom.spdx.json` writes
+the SBOM. Use scanners whose vulnerability database is current (grype needs database schema 6,
+grype 0.87 or later).
+
+**Health.** `[health] listen` serves `GET /livez` and `GET /readyz` over HTTPS with the SIP
+certificate and without authentication; the answers say only live, ready or not ready (not
+ready until the SIP listener is up, and while draining).
+
+**Compose.** `deploy/container/compose.yaml` runs one node with PostgreSQL (Docker Compose or
+Podman Compose). Put `config.toml`, the SIP certificate and key, `krb5.conf` and
+`server.keytab` into `deploy/container/config/` (readable by group 0) and the database
+password into `deploy/container/secrets/db-password`; in `config.toml` use
+`[store] postgres = "host=/var/run/postgresql dbname=commscraft user=commscraft"`. The
+database has no network listener: only the server container shares its socket volume.
+
+**Helm.** `deploy/helm/commscraft-server` runs the front-end nodes as a StatefulSet: one pod
+per entry of `nodes`, the pod name is the node id (`--node $(POD_NAME)` picks it from the one
+configuration the chart generates). Each node gets its own SIP service (LoadBalancer or
+NodePort) for the address in its redirects; Autodiscover and the web services sit behind one
+service (OpenShift: passthrough route). Secrets are created beforehand: the SIP certificate
+(every node's SIP name in it), the cluster CA with one certificate and key per pod
+(`<pod name>.pem`, `.key`, the pod name as DNS name), the keytab with `krb5.conf`, the
+CA of the database, and for persistent chat the key (`secrets.chatKey`, file `chat.key`,
+mounted at `/etc/commscraft-server/chat`), and for the admin API the CA of the administrators'
+client certificates (`secrets.adminCa`, file `ca.pem`, mounted at
+`/etc/commscraft-server/admin`; listen on `127.0.0.1` and reach it with `kubectl
+port-forward`, no service exposes it). A stopping pod drains (SIGTERM) within
+`terminationGracePeriodSeconds` = `drain_seconds` + 30; a rolling update replaces one pod
+at a time. The cluster port is open only between the pods (NetworkPolicy); a
+PodDisruptionBudget keeps all but one node running, and a topology spread keeps two front ends
+off one Kubernetes node (`spread.whenUnsatisfiable`: `DoNotSchedule` needs as many nodes as
+front ends). The SIP services use `externalTrafficPolicy: Local` so that the server sees the
+client's address (lockout, audit): with NodePort, only the Kubernetes node that runs the pod
+answers, so a load balancer in front is the normal case. The state volume keeps the audit
+chain; on node-local storage (e.g. local-path) the pod cannot leave its node, so draining
+that node leaves it pending: use storage that follows the pod. On Kubernetes set
+`podSecurityContext.fsGroup` so that the state volume is writable; OpenShift assigns it.
+PostgreSQL comes from outside or from an operator (e.g. CloudNativePG; its `-rw` service as
+host).
+
+## Load generator (`commscraft-loadgen`, test labs only)
+
+Runs many endpoints – each the CommSCraft client's session engine on its own TLS connection –
+against one server: sign-in wave, presence watching and one change per endpoint, one IM per
+endpoint, sign-out; prints p50/p95/p99 latencies, lost notifications and error answers. Load
+users `<prefix><00001…>` sign in with NTLM test mode and one shared password file (generate a
+random one, mode 0600 on both sides, delete it with the test mode afterwards):
+
+    commscraft-loadgen --server HOST:5061 --ca root.pem --domain SIPDOMAIN --ntlm-domain NETBIOS \
+      --password-file load.pw --count 1000 --rate 100 --watch 50 --hold 30 --authorized
+
+Raise the open-files limit (`ulimit -n`) above the endpoint count. Results so far:
+`docs/capacity.md`.
+
+## Tool image: fuzzing and SBOM
+
+`docker build -t commscraft-server-fuzz tools/fuzz-image` (nightly, cargo-fuzz, cargo-cyclonedx).
+As root: `tools/fuzz.sh <developer account> [seconds] [targets]` runs every fuzz target
+(SRV-SR-05); `tools/sbom.sh <developer account>` writes `dist/commscraft-server.cdx.json`
+(SRV-SR-15).
+
+## Admin API and `commscraft-server-admin`
+
+The admin API listens on its own port (`[admin] listen`, management network only) and accepts only
+client certificates from `client_ca`; each certificate's SHA-256 fingerprint is mapped to a name
+and roles in the configuration. Example:
+
+```
+export COMMSCRAFT_ADMIN_URL=https://pool01.example.org:8443 COMMSCRAFT_ADMIN_CA=ca.pem \
+       COMMSCRAFT_ADMIN_CERT=admin.pem COMMSCRAFT_ADMIN_KEY=admin.key
+commscraft-server-admin status
+commscraft-server-admin user-put sip:bob@example.org bob@EXAMPLE.ORG
+commscraft-server-admin users
+commscraft-server-admin user-delete sip:bob@example.org
+commscraft-server-admin metrics        # OpenMetrics text
+# through an SSH tunnel: ssh -L 18443:127.0.0.1:8443 … and add --connect 127.0.0.1:18443
+```
+
+A change takes effect at the user's next authentication; existing security associations end
+when they expire. Every change and every refused request is in the audit log.
+
+The audit log is written as JSON lines to the journal (`journalctl -u commscraft-server -o cat`).
+
+Kerberos realm on the client: since CommSCraft 1.7.7 the principal is the user name in UPN form,
+else the user in the domain given as DNS name (domain field, `--domain`), else in the SIP domain.
+When the SIP domain differs from the Active Directory domain, users enter the AD DNS domain.

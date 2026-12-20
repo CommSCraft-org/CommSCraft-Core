@@ -1,0 +1,343 @@
+id	level	title_de	owner	phase	product_measure	grundschutzpp
+ORP.4.A1	B	Regelung für die Einrichtung und Löschung von Benutzenden und Benutzendengruppen	operator	-		
+ORP.4.A2	B	Einrichtung, Änderung und Entzug von Berechtigungen	operator	-		
+ORP.4.A3	B	Dokumentation der Benutzendenkennungen und Rechteprofile	operator	-		
+ORP.4.A4	B	Aufgabenverteilung und Funktionstrennung	operator	-		
+ORP.4.A5	B	Vergabe von Zutrittsberechtigungen	operator	-		
+ORP.4.A6	B	Vergabe von Zugangsberechtigungen	operator	-		
+ORP.4.A7	B	Vergabe von Zugriffsrechten	operator	-		
+ORP.4.A8	B	Regelung des Passwortgebrauchs	operator	-		
+ORP.4.A9	B	Identifikation und Authentisierung	product	P1	Kerberos/TLS-DSK; keine eigenen Kennwörter im BSI-Profil	
+ORP.4.A22	B	Regelung zur Passwortqualität	operator	-		
+ORP.4.A23	B	Regelung für passwortverarbeitende Anwendungen und IT-Systeme	operator	-		
+ORP.4.A10	S	Schutz von Benutzendenkennungen mit weitreichenden Berechtigungen	product	P1	Admin-Rollen getrennt, mTLS	
+ORP.4.A11	S	Zurücksetzen von Passwörtern	operator	-		
+ORP.4.A12	S	Entwicklung eines Authentisierungskonzeptes für IT-Systeme und Anwendungen	operator	-		
+ORP.4.A13	S	Geeignete Auswahl von Authentisierungsmechanismen	product	P1	Kerberos (AES), Zertifikat; NTLM nicht im BSI-Profil	
+ORP.4.A14	S	Kontrolle der Wirksamkeit der Benutzendentrennung am IT-System bzw. an der Anwendung	product	P1	Absenderprüfung je Anfrage; Tests	
+ORP.4.A15	S	Vorgehensweise und Konzeption der Prozesse beim Identitäts- und Berechtigungsmanagement	operator	-		
+ORP.4.A16	S	Richtlinien für die Zugriffs- und Zugangskontrolle	operator	-		
+ORP.4.A17	S	Geeignete Auswahl von Identitäts- und Berechtigungsmanagement-Systemen	operator	-		
+ORP.4.A18	S	Einsatz eines zentralen Authentisierungsdienstes	product	P1	AD/Kerberos als zentraler Dienst	
+ORP.4.A20	H	Notfallvorsorge für das Identitäts- und Berechtigungsmanagement-System	operator	-		
+ORP.4.A21	H	Mehr-Faktor-Authentisierung	shared	P1	MFA über Zertifikat/Smartcard (PKINIT) bzw. Client-Zertifikat für Admins	
+ORP.4.A24	H	Vier-Augen-Prinzip für administrative Tätigkeiten	product	P6	Vier-Augen-Freigabe für kritische Admin-Änderungen	
+CON.1.A1	B	Auswahl geeigneter kryptografischer Verfahren	shared	P0	Nur TR-02102-konforme Verfahren; Abweichungen in krypto-abgleich.md	BER.7.1,BER.7.8,KONF.2.2
+CON.1.A2	B	Datensicherung beim Einsatz kryptografischer Verfahren	operator	-		
+CON.1.A4	B	Geeignetes Schlüsselmanagement	shared	P1	Schlüsselverwaltung: Dateien 0600, HSM (PKCS#11) optional, Wechsel ohne Ausfall	
+CON.1.A5	S	Sicheres Löschen und Vernichten von kryptografischen Schlüsseln	product	P1	Schlüssel im Speicher nach Gebrauch überschreiben (zeroize)	
+CON.1.A10	S	Erstellung eines Kryptokonzepts	shared	P6	Kryptokonzept: Herstellerteil liefern	
+CON.1.A15	S	Reaktion auf praktische Schwächung eines Kryptoverfahrens	product	P1	Verfahren konfigurierbar, schwache abschaltbar	DET.5.1
+CON.1.A19	S	Erstellung eines Krypto-Katasters	shared	P6	Liste aller Krypto-Verfahren und Schlüssel des Produkts	
+CON.1.A11	H	Test von Hardware mit kryptografischen Funktionen	operator	-		
+CON.1.A16	H	Physische Absicherung von Hardware mit kryptografischen Funktionen	operator	-		
+CON.1.A17	H	Abstrahlsicherheit	operator	-		
+CON.1.A18	H	Kryptografische Ersatzhardware	operator	-		
+CON.1.A20	H	Manipulationserkennung für Hard- oder Software mit kryptografischen Funktionen	product	P6	Signierte Pakete, Integritätsprüfung	DET.4.9
+CON.2.A1	B	Umsetzung Standard-Datenschutzmodell	operator	-		
+CON.3.A1	B	Erhebung der Einflussfaktoren für Datensicherungen	operator	P6	Sicherungs- und Wiederherstellungsverfahren dokumentiert	
+CON.3.A2	B	Festlegung der Verfahrensweisen für die Datensicherung	operator	-		
+CON.3.A4	B	Erstellung von Datensicherungsplänen	operator	-		
+CON.3.A5	B	Regelmäßige Datensicherung	operator	-		
+CON.3.A12	B	Sichere Aufbewahrung der Speichermedien für die Datensicherungen	operator	-		
+CON.3.A14	B	Schutz von Datensicherungen	operator	-		
+CON.3.A15	B	Regelmäßiges Testen der Datensicherungen	operator	-		
+CON.3.A6	S	Entwicklung eines Datensicherungskonzepts	operator	-		
+CON.3.A7	S	Beschaffung eines geeigneten Datensicherungssystems	operator	-		
+CON.3.A9	S	Voraussetzungen für die Online-Datensicherung	operator	-		
+CON.3.A13	H	Einsatz kryptografischer Verfahren bei der Datensicherung	operator	-		
+CON.8.A2	B	Auswahl eines Vorgehensmodells	product	P6		DEV.1.1
+CON.8.A3	B	Auswahl einer Entwicklungsumgebung	product	P6		
+CON.8.A5	B	Sicheres Systemdesign	product	P6		DEV.2.1,DEV.3.4
+CON.8.A6	B	Verwendung von externen Bibliotheken aus vertrauenswürdigen Quellen	product	P6		DEV.4.2,DEV.4.4
+CON.8.A7	B	Durchführung von entwicklungsbegleitenden Software-Tests	product	P6		ARCH.2.2.8,ARCH.7.3,TEST.3.1.10,TEST.3.1.4,TEST.3.1.5,TEST.3.1.7,TEST.3.1.9,TEST.4.1.2
+CON.8.A8	B	Bereitstellung von Patches, Updates und Änderungen	product	P6		DET.5.10
+CON.8.A10	B	Versionsverwaltung des Quellcodes	product	P6		DEV.4.10,TEST.2.1
+CON.8.A20	B	Überprüfung von externen Komponenten	product	P6		DEV.4.4
+CON.8.A1	S	Definition von Rollen und Zuständigkeiten	product	P6		
+CON.8.A11	S	Erstellung einer Richtlinie für die Software-Entwicklung	product	P6		
+CON.8.A12	S	Ausführliche Dokumentation	product	P6		ARCH.1.1.1,DEV.2.2,DEV.4.3
+CON.8.A14	S	Schulung des Entwicklungsteams zur Informationssicherheit	product	P6		
+CON.8.A16	S	Geeignete Steuerung der Software-Entwicklung	product	P6		
+CON.8.A21	S	Bedrohungsmodellierung	product	P6		DET.5.8,DEV.2.1
+CON.8.A22	S	Sicherer Software-Entwurf	product	P6		DEV.2.1,DEV.2.2
+CON.8.A17	H	Auswahl vertrauenswürdiger Entwicklungswerkzeuge	product	P6		
+CON.8.A18	H	Regelmäßige Sicherheitsaudits für die Entwicklungsumgebung	product	P6		
+CON.8.A19	H	Regelmäßige Integritätsprüfung der Entwicklungsumgebung	product	P6		
+CON.10.A1	B	Authentisierung bei Webanwendungen	product	P6		KONF.11.1
+CON.10.A2	B	Zugriffskontrolle bei Webanwendungen	product	P6		
+CON.10.A3	B	Sicheres Session-Management	product	P6		
+CON.10.A4	B	Kontrolliertes Einbinden von Inhalten bei Webanwendungen	product	P6		
+CON.10.A5	B	Upload-Funktionen	product	P6		
+CON.10.A6	B	Schutz vor unerlaubter automatisierter Nutzung von Webanwendungen	product	P6		DET.4.6
+CON.10.A7	B	Schutz vertraulicher Daten	product	P6		ASST.4.2
+CON.10.A8	B	Umfassende Eingabevalidierung und Ausgabekodierung	product	P6		DEV.2.6.1,DEV.2.6.2,KONF.12.1.7
+CON.10.A9	B	Schutz vor SQL-Injection	product	P6		
+CON.10.A10	B	Restriktive Herausgabe sicherheitsrelevanter Informationen	product	P6		
+CON.10.A11	S	Softwarearchitektur einer Webanwendung	product	P6		DEV.2.2,TEST.2.2.3
+CON.10.A12	S	Verifikation essenzieller Änderungen	product	P6		
+CON.10.A13	S	Fehlerbehandlung	product	P6		DET.3.1.3
+CON.10.A14	S	Sichere HTTP-Konfiguration bei Webanwendungen	product	P6		
+CON.10.A15	S	Verhinderung von Cross-Site-Request-Forgery	product	P6		
+CON.10.A16	S	Mehr-Faktor-Authentisierung	product	P6		
+CON.10.A17	H	Verhinderung der Blockade von Ressourcen	product	P6		ARCH.9.5
+CON.10.A18	H	Kryptografische Absicherung vertraulicher Daten	product	P6		
+OPS.1.1.3.A1	B	Konzept für das Patch- und Änderungsmanagement	operator	-		DET.5.10,DET.5.10.3,TEST.2.2,TEST.3.1,TEST.4.1,TEST.4.1.3,TEST.4.3,TEST.5.1,TEST.5.4,TEST.5.5,VRB.1.2
+OPS.1.1.3.A2	B	Festlegung der Zuständigkeiten	operator	-		
+OPS.1.1.3.A3	B	Konfiguration von Autoupdate-Mechanismen	operator	-		
+OPS.1.1.3.A15	B	Regelmäßige Aktualisierung von IT-Systemen und Software	operator	-		DET.5.10,DET.5.10.3,DET.5.12
+OPS.1.1.3.A5	S	Umgang mit Änderungsanforderungen	operator	-		
+OPS.1.1.3.A6	S	Abstimmung von Änderungsanforderungen	operator	-		TEST.5.1
+OPS.1.1.3.A7	S	Integration des Änderungsmanagements in die Geschäftsprozesse	operator	-		TEST.2.2
+OPS.1.1.3.A8	S	Sicherer Einsatz von Werkzeugen für das Patch- und Änderungsmanagement	operator	-		
+OPS.1.1.3.A9	S	Test- und Abnahmeverfahren für neue Hardware	operator	-		ARCH.2.2.8,TEST.3.1.5,TEST.4.1.3,TEST.4.2
+OPS.1.1.3.A10	S	Sicherstellung der Integrität und Authentizität von Softwarepaketen	operator	-		DET.5.10.1,DET.5.10.2,DEV.4.4,TEST.3.1.3
+OPS.1.1.3.A11	S	Kontinuierliche Dokumentation der Informationsverarbeitung	operator	-		TEST.2.2.2,VRB.1.2
+OPS.1.1.3.A12	H	Einsatz von Werkzeugen beim Änderungsmanagement	operator	-		
+OPS.1.1.3.A13	H	Erfolgsmessung von Änderungsanforderungen	operator	-		DET.5.10.3,TEST.3.1.1
+OPS.1.1.3.A14	H	Synchronisierung innerhalb des Änderungsmanagements	operator	-		DET.5.10.3
+OPS.1.1.5.A1	B	Erstellung einer Sicherheitsrichtlinie für die Protokollierung	operator	-		DET.3.1.1,DET.3.1.5,UMS.1.1,UMS.6.1,VRB.1.1,VRB.2.1
+OPS.1.1.5.A3	B	Konfiguration der Protokollierung auf System- und Netzebene	product	P1	Protokollierung einstellbar, strukturiert (journald/syslog)	DET.3.1,DET.3.2.3,DET.3.2.5,DET.4.1
+OPS.1.1.5.A4	B	Zeitsynchronisation der IT-Systeme	shared	P1	Zeitstempel UTC; Server warnt bei fehlender Zeitsynchronisation	
+OPS.1.1.5.A5	B	Einhaltung rechtlicher Rahmenbedingungen	operator	-		DET.3.7
+OPS.1.1.5.A6	S	Aufbau einer zentralen Protokollierungsinfrastruktur	operator	-		DET.3.2.3
+OPS.1.1.5.A8	S	Archivierung von Protokollierungsdaten	operator	-		
+OPS.1.1.5.A9	S	Bereitstellung von Protokollierungsdaten für die Auswertung	operator	-		DET.3.5,DET.3.7
+OPS.1.1.5.A10	S	Zugriffsschutz für Protokollierungsdaten	product	P1	Logs ohne Geheimnisse und Inhalte; Audit-Log verkettet	DET.3.7
+OPS.1.1.5.A11	H	Steigerung des Protokollierungsumfangs	product	P1	Ausführliche Sicherheitsereignisse zuschaltbar	DET.3.1.4,DET.3.1.5,DET.3.2.6,DET.3.3
+OPS.1.1.5.A12	H	Verschlüsselung der Protokollierungsdaten	shared	P1	Übertragung an Sammler nur über TLS	
+OPS.1.1.5.A13	H	Hochverfügbare Protokollierungsinfrastruktur	operator	-		
+OPS.1.1.6.A1	B	Planung der Software-Tests	operator	-		TEST.3.1.4
+OPS.1.1.6.A2	B	Durchführung von funktionalen Software-Tests	operator	-		
+OPS.1.1.6.A3	B	Auswertung der Testergebnisse	operator	-		
+OPS.1.1.6.A4	B	Freigabe der Software	operator	-		TEST.4.1.1,TEST.4.1.3,TEST.4.2
+OPS.1.1.6.A5	B	Durchführung von Software-Tests für nicht funktionale Anforderungen	operator	-		TEST.3.1,TEST.3.1.1
+OPS.1.1.6.A11	B	Verwendung von anonymisierten oder pseudonymisierten Testdaten	operator	-		TEST.3.1.4
+OPS.1.1.6.A6	S	Geordnete Einweisung der Software-Testenden	operator	-		
+OPS.1.1.6.A7	S	Personalauswahl der Software-Testenden	operator	-		
+OPS.1.1.6.A10	S	Erstellung eines Abnahmeplans	operator	-		
+OPS.1.1.6.A12	S	Durchführung von Regressionstests	operator	-		TEST.3.1.1,TEST.5.4
+OPS.1.1.6.A13	S	Trennung der Testumgebung von der Produktivumgebung	operator	-		ARCH.2.2.8,ARCH.7.3,TEST.3.1.5,TEST.4.1.2
+OPS.1.1.6.A15	S	Überprüfung der Installation und zugehörigen Dokumentation	operator	-		
+OPS.1.1.6.A14	H	Durchführung von Penetrationstests	operator	-		DET.5.4,TEST.3.1.11
+OPS.1.1.6.A16	H	Sicherheitsüberprüfung der Testenden	operator	-		
+DER.1.A1	B	Erstellung einer Sicherheitsrichtlinie für die Detektion von sicherheitsrelevanten Ereignissen	operator	-		DET.1.1,DET.1.1.3,DET.1.2,VRB.1.2
+DER.1.A2	B	Einhaltung rechtlicher Bedingungen bei der Auswertung von Protokollierungsdaten	operator	-		
+DER.1.A3	B	Festlegung von Meldewegen für sicherheitsrelevante Ereignisse	operator	-		DET.2.1
+DER.1.A4	B	Sensibilisierung der Mitarbeitenden	operator	-		
+DER.1.A5	B	Einsatz von mitgelieferten Systemfunktionen zur Detektion	product	P1	Mitgelieferte Erkennung: Anmeldefehler, Lastspitzen, Protokollfehler	DET.3.1,DET.3.1.3
+DER.1.A6	S	Kontinuierliche Überwachung und Auswertung von Protokollierungsdaten	operator	-		DET.2.3,DET.4.1
+DER.1.A7	S	Schulung von Zuständigen	operator	-		
+DER.1.A9	S	Einsatz zusätzlicher Detektionssysteme	operator	-		DET.4.11,DET.4.11.2,DET.4.11.3
+DER.1.A10	S	Einsatz von TLS-/SSL-Proxies	operator	-		ARCH.5.1.8
+DER.1.A12	S	Auswertung von Informationen aus externen Quellen	operator	-		DET.5.8,DET.5.8.1
+DER.1.A13	S	Regelmäßige Audits der Detektionssysteme	operator	-		DET.3.1.4
+DER.1.A14	H	Auswertung der Protokollierungsdaten durch spezialisiertes Personal	operator	-		DET.4.1
+DER.1.A15	H	Zentrale Detektion und Echtzeitüberprüfung von Ereignismeldungen	shared	P1	Strukturierte Ereignisse für SIEM	DET.3.2.6,DET.6.1.1,DET.6.1.2
+DER.1.A16	H	Einsatz von Detektionssystemen nach Schutzbedarfsanforderungen	operator	-		
+DER.1.A17	H	Automatische Reaktion auf sicherheitsrelevante Ereignisse	operator	-		DET.4.2,DET.6.1.2
+DER.1.A18	H	Durchführung regelmäßiger Integritätskontrollen	product	P6	Integritätsprüfung der Programmdateien	
+DER.4.A1	S	Erstellung eines Notfallhandbuchs	operator	P6	Notfallhandbuch-Teil des Herstellers	TEST.4.4
+DER.4.A2	S	Integration von Notfallmanagement und Informationssicherheitsmanagement	operator	-		
+DER.4.A3	H	Festlegung des Geltungsbereichs und der Notfallmanagementstrategie	operator	-		
+DER.4.A5	H	Aufbau einer geeigneten Organisationsstruktur für das Notfallmanagement	operator	-		
+DER.4.A6	H	Bereitstellung angemessener Ressourcen für das Notfallmanagement	operator	-		
+DER.4.A7	H	Erstellung eines Notfallkonzepts	operator	-		
+DER.4.A8	H	Integration der Mitarbeitenden in den Notfallmanagement-Prozess	operator	-		
+DER.4.A9	H	Integration von Notfallmanagement in organisationsweite Abläufe und Prozesse	operator	-		
+DER.4.A10	H	Tests und Notfallübungen	operator	-		
+DER.4.A12	H	Dokumentation im Notfallmanagement-Prozess	operator	-		NOT.1.1.1
+DER.4.A13	H	Überprüfung und Steuerung des Notfallmanagement-Systems	operator	-		NOT.1.2
+DER.4.A14	H	Regelmäßige Überprüfung und Verbesserung der Notfallmaßnahmen	operator	-		UMS.6.1,VRB.2.1
+DER.4.A15	H	Bewertung der Leistungsfähigkeit des Notfallmanagementsystems	operator	-		VRB.2.1,VRB.3.1
+DER.4.A16	H	Notfallvorsorge- und Notfallreaktionsplanung für ausgelagerte Komponenten	operator	-		
+APP.3.1.A1	B	Authentisierung	product	P1	Web-Dienste nur nach Authentisierung (Web Ticket/Kerberos)	BER.3.10,BER.3.11,KONF.11.1,KONF.11.1.2
+APP.3.1.A4	B	Kontrolliertes Einbinden von Dateien und Inhalten	product	P2	Keine Fremdinhalte; ABS-Dateien nur aus eigener Erzeugung	KONF.6.11
+APP.3.1.A7	B	Schutz vor unerlaubter automatisierter Nutzung	product	P1	Ratenbegrenzung je Quelle und Konto	
+APP.3.1.A14	B	Schutz vertraulicher Daten	product	P1	Keine vertraulichen Daten in URLs oder Caches	DEV.3.4,KONF.11.8,KONF.6.9
+APP.3.1.A8	S	Systemarchitektur	product	P0	Architekturdoku	DEV.2.1,DEV.2.2
+APP.3.1.A9	S	Beschaffung von Webanwendungen und Webservices	operator	-		
+APP.3.1.A11	S	Sichere Anbindung von Hintergrundsystemen	product	P1	Datenbank über TLS mit Zertifikat	ARCH.6.2,KONF.11.1.2
+APP.3.1.A12	S	Sichere Konfiguration	product	P1	Sichere Voreinstellungen	KONF.10.4
+APP.3.1.A21	S	Sichere HTTP-Konfiguration bei Webanwendungen	product	P1	Strikte HTTP-Header, nur HTTPS	KONF.12.1.10,KONF.12.1.2,KONF.12.1.5
+APP.3.1.A22	S	Penetrationstest und Revision	operator	P6	Pentest durch den Betreiber; Hersteller unterstützt	
+APP.3.1.A20	H	Einsatz von Web Application Firewalls	operator	-		
+APP.3.2.A1	B	Sichere Konfiguration eines Webservers	operator	-		ARCH.7.1,KONF.2.1,KONF.2.4,KONF.6.8
+APP.3.2.A2	B	Schutz der Webserver-Dateien	operator	-		KONF.6.10,KONF.6.8,KONF.6.9
+APP.3.2.A3	B	Absicherung von Datei-Uploads und -Downloads	operator	-		
+APP.3.2.A4	B	Protokollierung von Ereignissen	operator	-		DET.3.1.3,DET.3.1.4,DET.3.2.1,DET.3.2.4,DET.3.3
+APP.3.2.A5	B	Authentisierung	operator	-		
+APP.3.2.A7	B	Rechtliche Rahmenbedingungen für Webangebote	operator	-		GC.3.1
+APP.3.2.A11	B	Verschlüsselung über TLS	operator	-		ARCH.6.2
+APP.3.2.A8	S	Planung des Einsatzes eines Webservers	operator	-		
+APP.3.2.A9	S	Festlegung einer Sicherheitsrichtlinie für den Webserver	operator	-		
+APP.3.2.A10	S	Auswahl eines geeigneten Webhosters	operator	-		
+APP.3.2.A12	S	Geeigneter Umgang mit Fehlern und Fehlermeldungen	operator	-		DEV.3.2
+APP.3.2.A13	S	Zugriffskontrolle für Webcrawler	operator	-		
+APP.3.2.A14	S	Integritätsprüfungen und Schutz vor Schadsoftware	operator	-		
+APP.3.2.A16	S	Penetrationstest und Revision	operator	-		
+APP.3.2.A20	S	Benennung von Anzusprechenden	operator	-		DET.2.1.2,DET.5.9,DET.5.9.1,REA.1.1,REA.1.1.2,REA.2.6.3
+APP.3.2.A15	H	Redundanz	operator	-		ARCH.8.3
+APP.3.2.A18	H	Schutz vor Denial-of-Service-Angriffen	operator	-		ARCH.5.1.3,ARCH.5.1.4,ARCH.9.5,DET.4.13,DET.4.14
+APP.4.3.A1	B	Erstellung einer Sicherheitsrichtlinie für Datenbanksysteme	operator	-		GC.5.1.3,KONF.1.2,UMS.1.1,UMS.6.1,VRB.1.2
+APP.4.3.A3	B	Basishärtung des Datenbankmanagementsystems	operator	-		KONF.10.5
+APP.4.3.A4	B	Geregeltes Anlegen neuer Datenbanken	operator	-		
+APP.4.3.A9	B	Datensicherung eines Datenbanksystems	operator	-		
+APP.4.3.A11	S	Ausreichende Dimensionierung der Hardware	operator	-		ARCH.9.3
+APP.4.3.A12	S	Einheitlicher Konfigurationsstandard von Datenbankmanagementsystemen	operator	-		
+APP.4.3.A13	S	Restriktive Handhabung von Datenbank-Links	operator	-		
+APP.4.3.A16	S	Verschlüsselung der Datenbankanbindung	product	P1	Datenbankverbindung nur TLS	
+APP.4.3.A17	S	Datenübernahme oder Migration	operator	-		
+APP.4.3.A18	S	Überwachung des Datenbankmanagementsystems	operator	-		
+APP.4.3.A19	S	Schutz vor schädlichen Datenbank-Skripten	product	P1	Nur vorbereitete Anweisungen, keine dynamischen Skripte	
+APP.4.3.A20	S	Regelmäßige Audits	operator	-		DET.4.6,DET.5.3.3,DET.5.6
+APP.4.3.A21	H	Einsatz von Datenbank Security Tools	operator	-		
+APP.4.3.A22	H	Notfallvorsorge	operator	-		TEST.4.4
+APP.4.3.A23	H	Archivierung	operator	-		
+APP.4.3.A24	H	Datenverschlüsselung in der Datenbank	shared	P2	Geheimnisse anwendungsseitig verschlüsselt; Festplattenverschlüsselung Betreiber	
+APP.4.3.A25	H	Sicherheitsprüfungen von Datenbanksystemen	operator	-		
+APP.5.4.A1	B	Planung von UCC	operator	P6	Herstellerdoku: Dienste, Datenflüsse, Abhängigkeiten, Netztrennung	
+APP.5.4.A2	B	Berücksichtigung von UCC in der Netzplanung	shared	P6	Bandbreiten- und Portangaben je Dienst in der Betriebsdoku	
+APP.5.4.A3	B	Initiales und regelmäßiges Testen der UCC-Dienste	shared	P6	Mitgelieferte Selbsttests (synthetische Anmeldung, IM, Präsenz, Konferenz)	
+APP.5.4.A4	B	Deaktivierung nicht benötigter Funktionen und Dienste	product	P1	Jeder Dienst einzeln abschaltbar, Voreinstellung minimal; Gesprächsprotokolle nur minimal	DET.3.5
+APP.5.4.A5	B	Rollen- und Berechtigungskonzept für UCC	shared	P1	Rollen für Benutzer, Konferenz (Organisator/Referent/Teilnehmer) und Administration	
+APP.5.4.A6	B	Verschlüsselung von UCC-Daten	product	P1	TLS auf allen Strecken, SRTP für Medien, Ruhedaten verschlüsselt; Status an Client	
+APP.5.4.A7	B	Regelungen für eine sichere Benutzung der UCC-Dienste	shared	P4	Lobby, nur Eingeladene, Moderationsrechte, Aufzeichnungsregeln	
+APP.5.4.A8	S	Einsatz eines Session Border Controller am Provider-Übergang	operator	-	Kein SIP-Trunk im Umfang	
+APP.5.4.A9	S	Sichere Konfiguration von UCC	product	P1	Sichere Voreinstellungen; Ruhedaten verschlüsselt; nur interne Benutzer; Präsenz einschränkbar; Malware-Prüfschnittstelle für Dateien (offen)	
+APP.5.4.A10	S	Absicherung und Einschränkung von Auswertungen von Inhalten	product	P1	Keine Inhaltsauswertung im Server	
+APP.5.4.A11	H	Sicherstellung der Verfügbarkeit von Kommunikationsdiensten	product	P3	Cluster, Redundanz, Monitoring; Call Admission Control (MS-TURNBWM) in P7	ARCH.8.2,DET.4.14
+APP.5.4.A12	H	Einbindung von UCC in die Notfallplanung	shared	P6	Notfallhandbuch: Wiederanlauf-Reihenfolge	
+APP.5.4.A13	H	Sichere Administration von SIP-Trunks	operator	-	Kein SIP-Trunk im Umfang	ARCH.4.2
+APP.5.4.A14	H	Ende-zu-Ende-Verschlüsselung	product	offen	Zielkonflikt: SfB-Profil kennt keine Ende-zu-Ende-Verschlüsselung (siehe zielkonflikte.md)	
+APP.5.4.A15	H	Einschränkung von KI-Funktionen	product	P1	Keine KI-Funktionen im Server	
+APP.5.4.A16	H	Einsatz eines SBC an weiteren Netzübergängen	operator	-	Netzübergänge des Betreibers	
+APP.5.4.A17	H	Einschränkung der Benutzung von UCC-Diensten	shared	P1	Dienste einschränkbar, MFA über Kerberos/PKINIT bzw. Zertifikat (TLS-DSK), Metadaten minimal, Admin sieht keine Inhalte	
+APP.5.4.A18	H	Einbindung von UCC in ein Sicherheitsmonitoring	product	P1	Sicherheitsereignisse strukturiert für SIEM, MCUs eingeschlossen	
+APP.6.A1	B	Planung des Software-Einsatzes	operator	-		UMS.3.1
+APP.6.A2	B	Erstellung eines Anforderungskatalogs für Software	operator	-		
+APP.6.A3	B	Sichere Beschaffung von Software	operator	-		BES.3.3,BES.4.3,DET.5.10.1,DEV.4.4,DEV.5.3
+APP.6.A4	B	Regelung für die Installation und Konfiguration von Software	operator	-		DET.5.10.2,TEST.3.1.3
+APP.6.A5	B	Sichere Installation von Software	operator	-		KONF.7.9
+APP.6.A6	S	Berücksichtigung empfohlener Sicherheitsanforderungen	product	P6	Herstellerdoku mit Sicherheitsempfehlungen	DEV.2.1
+APP.6.A7	S	Auswahl und Bewertung potentieller Software	operator	-		
+APP.6.A8	S	Regelung zur Verfügbarkeit der Installationsdateien	product	P6	Signierte, reproduzierbare Pakete	TEST.3.1.3
+APP.6.A9	S	Inventarisierung von Software	operator	-		
+APP.6.A10	S	Erstellung einer Sicherheitsrichtlinie für den Einsatz der Software	operator	-		
+APP.6.A11	S	Verwendung von Plug-ins und Erweiterungen	operator	-		
+APP.6.A12	S	Geregelte Außerbetriebnahme von Software	operator	-		TEST.5.1
+APP.6.A13	S	Deinstallation von Software	operator	-		
+APP.6.A14	H	Nutzung zertifizierter Software	shared	offen	Zertifizierung des Produkts (z. B. BSZ/CC) – Entscheidung offen	
+SYS.1.1.A1	B	Zugriffsschutz und Nutzung	operator	-		
+SYS.1.1.A2	B	Authentisierung an Servern	shared	P1	Admin-Zugang nur mTLS	
+SYS.1.1.A5	B	Schutz von Schnittstellen	operator	-		
+SYS.1.1.A6	B	Deaktivierung nicht benötigter Dienste	product	P1	Nur benötigte Ports	
+SYS.1.1.A9	B	Einsatz von Virenschutz-Programmen auf Servern	operator	-		
+SYS.1.1.A10	B	Protokollierung	operator	-		DET.3.1,DET.3.1.2,DET.3.1.3,DET.3.2.1,DET.3.2.3,DET.3.2.4,DET.3.2.5,DET.3.3,DET.4.4,DET.4.5
+SYS.1.1.A11	S	Festlegung einer Sicherheitsrichtlinie für Server	operator	-		
+SYS.1.1.A12	S	Planung des Server-Einsatzes	operator	-		
+SYS.1.1.A13	S	Beschaffung von Servern	operator	-		
+SYS.1.1.A15	S	Unterbrechungsfreie und stabile Stromversorgung	operator	-		ARCH.8.3
+SYS.1.1.A16	S	Sichere Installation und Grundkonfiguration von Servern	operator	-		ARCH.7.1,DEV.4.9
+SYS.1.1.A19	S	Einrichtung lokaler Paketfilter	operator	-		
+SYS.1.1.A21	S	Betriebsdokumentation für Server	operator	-		
+SYS.1.1.A22	S	Einbindung in die Notfallplanung	operator	-		
+SYS.1.1.A23	S	Systemüberwachung und Monitoring von Servern	operator	-		DET.4.13,DET.4.14,DET.4.16,DET.4.17
+SYS.1.1.A24	S	Sicherheitsprüfungen für Server	operator	-		DET.5.3.2,DET.5.4
+SYS.1.1.A25	S	Geregelte Außerbetriebnahme eines Servers	operator	-		ARCH.8.3,ARCH.9.4
+SYS.1.1.A35	S	Erstellung und Pflege eines Betriebshandbuchs	operator	-		
+SYS.1.1.A37	S	Kapselung von sicherheitskritischen Anwendungen und Betriebssystemkomponenten	operator	-		
+SYS.1.1.A39	S	Zentrale Verwaltung der Sicherheitsrichtlinien von Servern	operator	-		
+SYS.1.1.A27	H	Hostbasierte Angriffserkennung	operator	-		DET.4.10,DET.4.2,DET.4.9
+SYS.1.1.A28	H	Steigerung der Verfügbarkeit durch Redundanz	operator	-		ARCH.8.1,ARCH.8.3,ARCH.9.2,ARCH.9.4
+SYS.1.1.A30	H	Ein Dienst pro Server	operator	-		ARCH.7.1
+SYS.1.1.A31	H	Einsatz von Ausführungskontrolle	operator	-		
+SYS.1.1.A33	H	Aktive Verwaltung der Wurzelzertifikate	operator	-		
+SYS.1.1.A34	H	Festplattenverschlüsselung	operator	-		
+SYS.1.1.A36	H	Absicherung des Bootvorgangs	operator	-		
+SYS.1.1.A38	H	Härtung des Host-Systems mittels Read-Only-Dateisystem	operator	-		
+SYS.1.3.A2	B	Sorgfältige Vergabe von IDs	operator	-		
+SYS.1.3.A3	B	Kein automatisches Einbinden von Wechsellaufwerken	operator	-		
+SYS.1.3.A4	B	Schutz vor Ausnutzung von Schwachstellen in Anwendungen	operator	-		
+SYS.1.3.A5	B	Sichere Installation von Software-Paketen	operator	-		
+SYS.1.3.A6	S	Verwaltung von Benutzenden und Gruppen	operator	-		
+SYS.1.3.A8	S	Verschlüsselter Zugriff über Secure Shell	operator	-		
+SYS.1.3.A10	S	Verhinderung der Ausbreitung bei der Ausnutzung von Schwachstellen	product	P1	Ohne root, systemd-Härtung, seccomp	
+SYS.1.3.A14	H	Verhinderung des Ausspähens von Informationen über das System und über Benutzende	operator	-		
+SYS.1.3.A16	H	Zusätzliche Verhinderung der Ausbreitung bei der Ausnutzung von Schwachstellen	operator	-		
+SYS.1.3.A17	H	Zusätzlicher Schutz des Kernels	operator	-		
+SYS.1.5.A2	B	Sicherer Einsatz virtueller IT-Systeme	operator	-		
+SYS.1.5.A3	B	Sichere Konfiguration virtueller IT-Systeme	operator	-		
+SYS.1.5.A4	B	Sichere Konfiguration eines Netzes für virtuelle Infrastrukturen	operator	-		ARCH.2.3,ARCH.5.1
+SYS.1.5.A5	B	Schutz der Administrationsschnittstellen	operator	-		ARCH.2.2.7,ARCH.5.1.6
+SYS.1.5.A6	B	Protokollierung in der virtuellen Infrastruktur	operator	-		
+SYS.1.5.A7	B	Zeitsynchronisation in virtuellen IT-Systemen	operator	-		
+SYS.1.5.A8	S	Planung einer virtuellen Infrastruktur	operator	-		
+SYS.1.5.A9	S	Netzplanung für virtuelle Infrastrukturen	operator	-		ARCH.2.1,ARCH.2.2,ARCH.2.2.1,ARCH.2.2.10,ARCH.2.2.3,ARCH.2.2.7,ARCH.2.2.8,ARCH.2.3
+SYS.1.5.A10	S	Einführung von Verwaltungsprozessen für virtuelle IT-Systeme	operator	-		ARCH.7.3
+SYS.1.5.A11	S	Administration der Virtualisierungsinfrastruktur über ein gesondertes Managementnetz	operator	-		ARCH.2.2.7
+SYS.1.5.A12	S	Rechte- und Rollenkonzept für die Administration einer virtuellen Infrastruktur	operator	-		
+SYS.1.5.A13	S	Auswahl geeigneter Hardware für Virtualisierungsumgebungen	operator	-		
+SYS.1.5.A14	S	Einheitliche Konfigurationsstandards für virtuelle IT-Systeme	operator	-		
+SYS.1.5.A15	S	Betrieb von Gast-Betriebssystemen mit unterschiedlichem Schutzbedarf	operator	-		ARCH.2.2
+SYS.1.5.A16	S	Kapselung der virtuellen Maschinen	operator	-		
+SYS.1.5.A17	S	Überwachung des Betriebszustands und der Konfiguration der virtuellen Infrastruktur	operator	-		DET.4.13,DET.4.15
+SYS.1.5.A19	S	Regelmäßige Audits der Virtualisierungsinfrastruktur	operator	-		
+SYS.1.5.A20	H	Verwendung von hochverfügbaren Architekturen	operator	-		
+SYS.1.5.A21	H	Sichere Konfiguration virtueller IT-Systeme bei erhöhtem Schutzbedarf	operator	-		
+SYS.1.5.A22	H	Härtung des Virtualisierungsservers	operator	-		
+SYS.1.5.A23	H	Rechte-Einschränkung der virtuellen Maschinen	operator	-		
+SYS.1.5.A24	H	Deaktivierung von Snapshots virtueller IT-Systeme	operator	-		
+SYS.1.5.A25	H	Minimale Nutzung von Konsolenzugriffen auf virtuelle IT-Systeme	operator	-		
+SYS.1.5.A26	H	Einsatz einer PKI	operator	-		
+SYS.1.5.A27	H	Einsatz zertifizierter Virtualisierungssoftware	operator	-		
+SYS.1.5.A28	H	Verschlüsselung von virtuellen IT-Systemen	operator	-		
+NET.1.1.A1	B	Sicherheitsrichtlinie für das Netz	operator	-		ARCH.1.1,ARCH.2.6
+NET.1.1.A2	B	Dokumentation des Netzes	operator	-		ARCH.1.1,ARCH.1.1.1,ARCH.2.4,ARCH.2.5,VRB.1.2
+NET.1.1.A3	B	Anforderungsspezifikation für das Netz	operator	-		ARCH.1.1
+NET.1.1.A4	B	Netztrennung in Zonen	operator	-		ARCH.2.1,ARCH.2.2,ARCH.2.2.11,ARCH.2.2.6,ARCH.2.3,ARCH.4.1.2,ARCH.5.1.11
+NET.1.1.A5	B	Client-Server-Segmentierung	operator	-		ARCH.2.1,ARCH.2.2,ARCH.2.2.2,ARCH.2.2.3
+NET.1.1.A6	B	Endgeräte-Segmentierung im internen Netz	operator	-		ARCH.2.1
+NET.1.1.A7	B	Absicherung von schützenswerten Informationen	operator	-		
+NET.1.1.A8	B	Grundlegende Absicherung des Internetzugangs	operator	-		ARCH.5.1.2,ARCH.5.1.4,ARCH.5.2
+NET.1.1.A9	B	Grundlegende Absicherung der Kommunikation mit nicht vertrauenswürdigen Netzen	operator	-		
+NET.1.1.A10	B	DMZ-Segmentierung für Zugriffe aus dem Internet	operator	-		ARCH.2.2,ARCH.2.2.6
+NET.1.1.A11	B	Absicherung eingehender Kommunikation vom Internet in das interne Netz	operator	-		ARCH.5.1.6
+NET.1.1.A12	B	Absicherung ausgehender interner Kommunikation zum Internet	operator	-		ARCH.5.1.8
+NET.1.1.A13	B	Netzplanung	operator	-		ARCH.1.1,ARCH.2.5,UMS.2.1
+NET.1.1.A14	B	Umsetzung der Netzplanung	operator	-		UMS.1.1
+NET.1.1.A15	B	Regelmäßiger Soll-Ist-Vergleich	operator	-		ARCH.2.6,UMS.1.1
+NET.1.1.A16	S	Spezifikation der Netzarchitektur	operator	-		ARCH.1.1,ARCH.2.4,ARCH.8.1
+NET.1.1.A17	S	Spezifikation des Netzdesigns	operator	-		ARCH.1.1,ARCH.2.4,ARCH.8.1
+NET.1.1.A18	S	P-A-P-Struktur für die Internet-Anbindung	operator	-		ARCH.2.2.1,ARCH.5.1.11
+NET.1.1.A19	S	Separierung der Infrastrukturdienste	operator	-		ARCH.2.1,ARCH.2.2.3,ARCH.5.1
+NET.1.1.A20	S	Zuweisung dedizierter Subnetze für IPv4/IPv6-Endgerätegruppen	operator	-		ARCH.2.2.9
+NET.1.1.A21	S	Separierung des Management-Bereichs	operator	-		ARCH.2.2.7,ARCH.5.1.6
+NET.1.1.A22	S	Spezifikation des Segmentierungskonzepts	operator	-		ARCH.2.1,ARCH.2.2,ARCH.2.2.2,ARCH.2.4
+NET.1.1.A23	S	Trennung von Netzsegmenten	operator	-		ARCH.2.1,ARCH.2.2,ARCH.2.2.11
+NET.1.1.A24	S	Sichere logische Trennung mittels VLAN	operator	-		ARCH.2.2
+NET.1.1.A25	S	Fein- und Umsetzungsplanung von Netzarchitektur und -design	operator	-		ARCH.1.1,ARCH.2.4,ARCH.2.5
+NET.1.1.A26	S	Spezifikation von Betriebsprozessen für das Netz	operator	-		
+NET.1.1.A27	S	Einbindung der Netzarchitektur in die Notfallplanung	operator	-		
+NET.1.1.A28	H	Hochverfügbare Netz- und Sicherheitskomponenten	operator	-		ARCH.8.3
+NET.1.1.A29	H	Hochverfügbare Realisierung von Netzanbindungen	operator	-		ARCH.8.1,ARCH.8.2,ARCH.8.3
+NET.1.1.A30	H	Schutz vor Distributed-Denial-of-Service	operator	-		ARCH.9.5
+NET.1.1.A31	H	Physische Trennung von Netzsegmenten	operator	-		ARCH.2.1,ARCH.2.2.11
+NET.1.1.A32	H	Physische Trennung von Management-Netzsegmenten	operator	-		ARCH.2.2.11
+NET.1.1.A33	H	Mikrosegmentierung des Netzes	operator	-		ARCH.2.1
+NET.1.1.A34	H	Einsatz kryptografischer Verfahren auf Netzebene	operator	-		ARCH.2.1,ARCH.3.4,ARCH.6.2
+NET.1.1.A35	H	Einsatz von netzbasiertem DLP	operator	-		DET.4.5
+NET.1.1.A36	H	Trennung mittels VLAN bei sehr hohem Schutzbedarf	operator	-		
+NET.4.2.A1	B	Planung des VoIP-Einsatzes	operator	-		ARCH.2.2.4,ARCH.9.1
+NET.4.2.A3	B	Sichere Administration und Konfiguration von VoIP-Endgeräten	operator	-		
+NET.4.2.A4	B	Einschränkung der Erreichbarkeit über VoIP	operator	-		ARCH.2.2.1,ARCH.2.2.4
+NET.4.2.A5	B	Sichere Konfiguration der VoIP-Middleware	shared	P1	Sichere Voreinstellungen der Middleware (Server)	
+NET.4.2.A7	S	Erstellung einer Sicherheitsrichtlinie für VoIP	operator	-		
+NET.4.2.A8	S	Verschlüsselung von VoIP	product	P1	SIP über TLS, SRTP	
+NET.4.2.A9	S	Geeignete Auswahl von VoIP-Komponenten	shared	P6	Herstellerdoku für die Auswahl	
+NET.4.2.A11	S	Sicherer Umgang mit VoIP-Endgeräten	operator	-		
+NET.4.2.A12	S	Sichere Außerbetriebnahme von VoIP-Komponenten	operator	-		
+NET.4.2.A13	S	Anforderungen an eine Firewall für den Einsatz von VoIP	shared	P6	Port- und Protokollliste für die Firewall	
+NET.4.2.A14	H	Verschlüsselung der Signalisierung	product	P1	Signalisierung nur TLS	
+NET.4.2.A15	H	Sicherer Medientransport mit SRTP	product	P5	SRTP nach MS-SRTP (TR-02102-1 C.1)	
+NET.4.2.A16	H	Trennung des Daten- und VoIP-Netzes	operator	-		ARCH.2.2.4

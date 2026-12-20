@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = ["apps/commscraft-server", "apps/commscraft-server-admin", "apps/commscraft-loadgen", "crates/srv-auth", "crates/srv-registrar", "crates/srv-core", "crates/srv-gssapi", "crates/srv-provisioning", "crates/srv-audit", "crates/srv-store", "crates/srv-web", "crates/srv-certprov", "crates/srv-tlsdsk", "crates/srv-ntlm", "crates/srv-proxy", "crates/srv-presence", "crates/srv-ldap", "crates/srv-cluster", "crates/srv-conf", "crates/srv-relay", "crates/srv-avmcu"]
+
+# The CommSCraft client's crates (MIT OR Apache-2.0), pinned to a client release. Local
+# development against a client working tree: a [patch] in the untracked .cargo/config.toml.
+[workspace.dependencies]
+commscraft-abs = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-avedgea = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-call-media = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-conf = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-discovery = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-dlx = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-h264uc = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-media = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-ntlm = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-ocauthws = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-presence = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-provisioning = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-register = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-rtp = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-sdp = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-session = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-sip-identity = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-sip-msg = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-sipae = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-stun = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-tlsdsk = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-turn = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-xccos = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-xml = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"

@@ -1,0 +1,59 @@
+# CommsCraft server image (plan §6, owner decision: UBI micro). Built by tools/image.sh from a
+# context holding both source trees (the server uses crates of the client by path):
+#   CommsCraft-Server/   CommSCraft/CommSCraft_GITHUB/
+# Runtime: the programs, CA certificates, krb5-libs and sqlite-libs from Red Hat (RPM database
+# kept for scanners), no shell and no package manager; runs as any UID with group 0
+# (OpenShift restricted-v2), read-only root file system.
+ARG UBI=registry.access.redhat.com/ubi10/ubi@sha256:0edef6e6b251ed736c36d5d323c8032feddda439a6159a68ff5e6400e04394b8
+ARG MICRO=registry.access.redhat.com/ubi10/ubi-micro@sha256:ac15ee06158c6e68d17dafba8725ffd865d06fa7f809e3ff62d87342d16709c5
+
+FROM ${UBI} AS build
+# Rust from Red Hat; clang for the GSSAPI bindings (bindgen).
+RUN dnf -y --setopt=install_weak_deps=0 --nodocs install \
+        rust cargo gcc clang krb5-devel sqlite-devel pkgconf-pkg-config \
+    && dnf clean all
+# Dependency list embedded in the binaries, read by Trivy, Grype, Syft and others.
+RUN cargo install --locked cargo-auditable --version 0.7.8 --root /usr/local
+COPY . /src/
+WORKDIR /src/CommsCraft-Server
+ENV CARGO_TARGET_DIR=/build/target
+RUN cargo auditable build --release --locked \
+        -p commscraft-server -p commscraft-server-admin
+
+FROM ${MICRO} AS micro
+
+FROM ${UBI} AS rootfs
+COPY --from=micro / /rootfs
+RUN dnf -y --installroot=/rootfs --releasever=10 --setopt=install_weak_deps=0 --nodocs \
+        install krb5-libs sqlite-libs libgcc ca-certificates \
+    && dnf --installroot=/rootfs clean all \
+    && rm -rf /rootfs/var/cache/* /rootfs/var/log/dnf* \
+    # No shell at run time; rpm records the removal, so scanners see what is there.
+    && rpm --root=/rootfs -e --nodeps --noscripts bash \
+    # State (audit chain, SQLite) for any UID in group 0.
+    && mkdir -p /rootfs/var/lib/commscraft-server /rootfs/etc/commscraft-server \
+    && chgrp 0 /rootfs/var/lib/commscraft-server \
+    && chmod 0770 /rootfs/var/lib/commscraft-server
+
+FROM scratch
+ARG VERSION=0.0.0
+ARG SERVER_REVISION=unknown
+ARG CLIENT_REVISION=unknown
+COPY --from=rootfs /rootfs/ /
+COPY --from=build /build/target/release/commscraft-server /build/target/release/commscraft-server-admin /usr/bin/
+COPY CommsCraft-Server/LICENSE-MIT CommsCraft-Server/LICENSE-APACHE /usr/share/licenses/commscraft-server/
+LABEL org.opencontainers.image.title="CommsCraft server" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${SERVER_REVISION}" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.base.name="registry.access.redhat.com/ubi10/ubi-micro" \
+      io.github.commscraft.client-revision="${CLIENT_REVISION}" \
+      name="commscraft-server" version="${VERSION}"
+# The audit chain and the Kerberos replay cache need the only writable place (read-only root).
+ENV STATE_DIRECTORY=/var/lib/commscraft-server \
+    KRB5RCACHEDIR=/var/lib/commscraft-server
+# SIP over TLS, cluster link, Autodiscover/web services, admin API, health probes; all >= 1024.
+EXPOSE 5061 5070 8443 9443 8444
+USER 1001:0
+ENTRYPOINT ["/usr/bin/commscraft-server"]
+CMD ["/etc/commscraft-server/config.toml"]

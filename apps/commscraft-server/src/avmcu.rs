@@ -1,0 +1,756 @@
+//! The A/V MCU's media on this node (SRV-SR-26): per leg the CommSCraft client's call media
+//! (`commscraft-call-media`: host candidates, ICE as the controlled agent, SRTP, G.722/G.711,
+//! H.264 UC video) and one mixer and one video switch for all conferences
+//! (`commscraft-srv-avmcu`), on a thread of its own. Video: the dominant speaker's access units
+//! are forwarded to the others unchanged, packetized anew per leg ([MS-CONFAV] §2.2.1.1.2).
+//!
+//! The SDP answer is made on the caller's thread (it binds two UDP sockets and returns at
+//! once); the leg then moves to the media thread. A leg whose media fails (no ICE pair,
+//! consent lost, RTCP BYE) is reported to the core, which ends its dialog.
+
+use commscraft_call_media::{CallMedia, Event};
+use commscraft_media::VideoEvent;
+use commscraft_rtp::feedback;
+use commscraft_sdp as sdp;
+use commscraft_srv_avmcu::video::{Action, VideoSwitch, Want};
+use commscraft_srv_avmcu::{energy, frame_at, Mixer, FRAME_MS};
+use commscraft_srv_conf::AvMedia;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The CNAME of our RTCP (RFC 3550 §6.5.1: unique per source; the MCU is one).
+const CNAME: &str = "commscraft-avmcu";
+/// How often every leg's sockets are read between frames.
+const POLL: Duration = Duration::from_millis(2);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+enum Cmd {
+    Join {
+        leg: u64,
+        conference: String,
+        media: Box<CallMedia>,
+        /// The video stream and whether the client sends video.
+        video: Option<(Box<CallMedia>, bool)>,
+    },
+    Update(u64, Box<sdp::Negotiated>),
+    Heard(u64, bool),
+    Leave(u64),
+}
+
+/// Relayed candidates on this node's own relay: tokens issued here with the relay's key, one
+/// identity per leg (the relay's per-user limit counts legs apart).
+pub struct OwnRelay {
+    /// Where the relay listens, seen from this process (loopback when it binds all addresses).
+    pub server: std::net::SocketAddr,
+    pub keys: std::sync::Arc<commscraft_srv_relay::token::Keys>,
+    /// Token lifetime; the allocations end with it.
+    pub minutes: u32,
+}
+
+/// How long a join may wait for the relayed candidates (the relay is local: milliseconds).
+const GATHER_WAIT: Duration = Duration::from_millis(1000);
+
+/// The media side the conferencing calls (`AvMedia`).
+pub struct Av {
+    address: IpAddr,
+    ports: Option<(u16, u16)>,
+    relay: Option<OwnRelay>,
+    tx: mpsc::Sender<Cmd>,
+    /// Our SDP parameters per leg (for answers to re-INVITEs: same key, same candidates).
+    locals: HashMap<u64, sdp::Local>,
+    videos: HashMap<u64, sdp::video::VideoLocal>,
+}
+
+/// What the MCU sends: VGA at 30 fps, one base layer (what the CommSCraft client sends; the
+/// sources' pictures are forwarded as they are).
+fn layout() -> Option<commscraft_h264uc::StreamLayout> {
+    commscraft_h264uc::StreamLayout::full(vec![commscraft_h264uc::LayerDescription {
+        coded_width: 640,
+        coded_height: 480,
+        display_width: 640,
+        display_height: 480,
+        bitrate: 600_000,
+        fps_idx: commscraft_h264uc::fps_index(300)?,
+        layer_type: 0,
+        prid: 0,
+        constrained_baseline: true,
+    }])
+    .ok()
+}
+
+/// What the MCU asks a sending client for ([MS-RTP] §2.2.12.2, p. 32): H.264 UC up to VGA,
+/// 15 or 30 fps, constrained baseline, 500 … 600 kbit/s – as the CommSCraft client asks.
+fn wanted() -> feedback::VsrEntry {
+    feedback::VsrEntry {
+        payload_type: sdp::video::H264UC_PT,
+        ucconfig_mode: 1,
+        flags: feedback::FLAG_CONSTRAINED_BASELINE,
+        aspect_ratios: feedback::ASPECT_4_3 | feedback::ASPECT_16_9,
+        max_width: 640,
+        max_height: 480,
+        min_bitrate: 100_000,
+        bitrate_per_level: 100_000,
+        bitrate_histogram: [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        frame_rates: feedback::FPS_15 | feedback::FPS_30,
+        must_instances: 1,
+        max_pixels: 640 * 480,
+        ..Default::default()
+    }
+}
+
+/// A random SSRC range for the MCU's video to one leg ([MS-SDPEXT] x-ssrc-range).
+fn ssrc_range() -> (u32, u32) {
+    let mut r = [0u8; 4];
+    commscraft_call_media::os_random(&mut r);
+    let start = 1 + u32::from_be_bytes(r) % (sdp::video::SSRC_RANGE_MAX - 200);
+    (start, start + sdp::video::VIDEO_SSRC_RANGE - 1)
+}
+
+/// The 90 kHz RTP clock of the MCU's video (wraps).
+fn video_clock(now_ms: u64) -> u32 {
+    (now_ms.wrapping_mul(90) & u64::from(u32::MAX)) as u32
+}
+
+impl Av {
+    /// Starts the media thread; `failed` gets the legs whose media failed.
+    pub fn start(
+        address: IpAddr,
+        ports: Option<(u16, u16)>,
+        relay: Option<OwnRelay>,
+        failed: impl Fn(u64) + Send + 'static,
+    ) -> Result<Self, String> {
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("avmcu".into())
+            .spawn(move || media_thread(rx, failed))
+            .map_err(|e| format!("avmcu: thread: {e}"))?;
+        Ok(Self {
+            address,
+            ports,
+            relay,
+            tx,
+            locals: HashMap::new(),
+            videos: HashMap::new(),
+        })
+    }
+}
+
+impl AvMedia for Av {
+    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
+        let now = now_ms();
+        // One relay identity per stream (the relay's per-user limit counts them apart).
+        let relay_for = |stream: &str| {
+            self.relay.as_ref().and_then(|r| {
+                let expires = (now / 1000).saturating_add(u64::from(r.minutes) * 60);
+                let t = r.keys.issue(&format!("avmcu-leg-{leg}{stream}"), expires)?;
+                Some(commscraft_call_media::Relay {
+                    server: r.server,
+                    tcp_server: None,
+                    username: t.username.into_bytes(),
+                    password: zeroize::Zeroizing::new(t.password.as_bytes().to_vec()),
+                    ipv4_only: true,
+                })
+            })
+        };
+        let relay = relay_for("");
+        let (mut media, first) = match self.ports {
+            Some(p) => CallMedia::prepare_in(self.address, relay.as_ref(), p, now),
+            None => CallMedia::prepare(self.address, relay.as_ref(), now),
+        }
+        .map_err(|_| 503u16)?;
+        drop(relay);
+        // Video only when offered; without sockets for it the leg gets audio alone.
+        let mut video = if sdp::video::offered_video(offer) {
+            let relay = relay_for("-v");
+            match self.ports {
+                Some(p) => CallMedia::prepare_video_in(self.address, relay.as_ref(), p, now),
+                None => CallMedia::prepare_video(self.address, relay.as_ref(), now),
+            }
+            .ok()
+        } else {
+            None
+        };
+        let video_first = video.as_mut().map(|(_, f)| std::mem::take(f));
+        if !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty()) {
+            // The relayed candidates belong in the answer: wait (bounded) for the local relay.
+            // The relay runs on the same tokio runtime, possibly with one worker (a pod's CPU
+            // limit): the wait must not hold that worker, or the relay never answers in time.
+            media.send_initial(first);
+            if let (Some((v, _)), Some(f)) = (video.as_mut(), video_first) {
+                v.send_initial(f);
+            }
+            let mut wait = || {
+                let until = Instant::now() + GATHER_WAIT;
+                loop {
+                    let now = now_ms();
+                    let audio_done = media.gathered(now);
+                    let video_done = video.as_mut().is_none_or(|(v, _)| v.gathered(now));
+                    if (audio_done && video_done) || Instant::now() >= until {
+                        break;
+                    }
+                    media.poll(now);
+                    if let Some((v, _)) = video.as_mut() {
+                        v.poll(now);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let multi = tokio::runtime::Handle::try_current()
+                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+            if multi {
+                tokio::task::block_in_place(wait);
+            } else {
+                wait();
+            }
+        }
+        let mut local = media.local_description();
+        let key = local.key.clone().ok_or(503u16)?;
+        let range = ssrc_range();
+        let mut vlocal = video.as_ref().map(|(v, _)| sdp::video::VideoLocal {
+            // H.264 UC only until the MCU chooses the conference's common codec.
+            codecs: Vec::new(),
+            media: sdp::Local {
+                key: Some(v.key().clone()),
+                ..v.local_description()
+            },
+            ssrc_range: range,
+        });
+        let vkey = vlocal.as_ref().and_then(|v| v.media.key.clone());
+        // SRV-SR-26: encrypted media only (SRTP; [MS-SDPEXT] §3.1.5.8).
+        let (body, n, nv) = sdp::video::answer_with_video(
+            offer,
+            &local,
+            key,
+            vlocal.as_ref().zip(vkey),
+            sdp::Encryption::Required,
+        )
+        .map_err(|_| 488u16)?;
+        if n.remote_key.is_none() || nv.as_ref().is_some_and(|v| v.remote_key.is_none()) {
+            return Err(488);
+        }
+        media.start(&n, false, CNAME, now).map_err(|_| 488u16)?;
+        if let (Some(k), Some(tag)) = (local.key.as_mut(), n.remote_key.as_ref().map(|r| r.tag)) {
+            k.tag = tag;
+        }
+        let video = match (video, nv) {
+            (Some((mut v, _)), Some(nv)) => {
+                let layout = layout().ok_or(503u16)?;
+                v.start_video(&nv, range, layout, false, CNAME, now)
+                    .map_err(|_| 488u16)?;
+                if let (Some(vl), Some(tag)) =
+                    (vlocal.as_mut(), nv.remote_key.as_ref().map(|r| r.tag))
+                {
+                    if let Some(k) = vl.media.key.as_mut() {
+                        k.tag = tag;
+                    }
+                }
+                let sends = matches!(
+                    nv.direction,
+                    sdp::Direction::SendRecv | sdp::Direction::SendOnly
+                );
+                Some((Box::new(v), sends))
+            }
+            _ => {
+                vlocal = None;
+                None
+            }
+        };
+        self.locals.insert(leg, local);
+        if let Some(v) = vlocal {
+            self.videos.insert(leg, v);
+        }
+        self.tx
+            .send(Cmd::Join {
+                leg,
+                conference: conference.to_string(),
+                media: Box::new(media),
+                video,
+            })
+            .map_err(|_| 503u16)?;
+        Ok(body)
+    }
+
+    fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<String, u16> {
+        let local = self.locals.get(&leg).ok_or(481u16)?;
+        let key = local.key.clone().ok_or(488u16)?;
+        // The video line stays as answered at the join (same key, same candidates).
+        let video = self
+            .videos
+            .get(&leg)
+            .and_then(|v| v.media.key.clone().map(|k| (v, k)));
+        let (body, n, _) =
+            sdp::video::answer_with_video(offer, local, key, video, sdp::Encryption::Required)
+                .map_err(|_| 488u16)?;
+        // The peer keeps encrypting ([MS-SDPEXT] SD-13 in the client's evidence).
+        if n.remote_key.is_none() {
+            return Err(488);
+        }
+        self.tx
+            .send(Cmd::Update(leg, Box::new(n)))
+            .map_err(|_| 503u16)?;
+        Ok(body)
+    }
+
+    fn leave(&mut self, leg: u64) {
+        self.locals.remove(&leg);
+        self.videos.remove(&leg);
+        let _ = self.tx.send(Cmd::Leave(leg));
+    }
+
+    fn set_heard(&mut self, leg: u64, heard: bool) {
+        let _ = self.tx.send(Cmd::Heard(leg, heard));
+    }
+}
+
+struct Leg {
+    media: Box<CallMedia>,
+    video: Option<Box<CallMedia>>,
+    /// Its audio is mixed (not muted): only then it can become the dominant speaker.
+    heard: bool,
+}
+
+/// Key frame requests of the video switch to the sources.
+fn key_frames(legs: &mut HashMap<u64, Leg>, actions: Vec<Action>, now: u64) {
+    for Action::KeyFrame(src) in actions {
+        if let Some(v) = legs.get_mut(&src).and_then(|l| l.video.as_mut()) {
+            v.request_key_frame(now);
+        }
+    }
+}
+
+fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
+    let mut legs: HashMap<u64, Leg> = HashMap::new();
+    let mut mixer = Mixer::default();
+    let mut switch = VideoSwitch::default();
+    let frame = Duration::from_millis(u64::from(FRAME_MS));
+    let mut next_frame = Instant::now() + frame;
+    loop {
+        // Idle: wait for the first leg without spinning.
+        let first = if legs.is_empty() {
+            match rx.recv() {
+                Ok(c) => Some(c),
+                Err(_) => return,
+            }
+        } else {
+            None
+        };
+        for c in first.into_iter().chain(rx.try_iter()) {
+            match c {
+                Cmd::Join {
+                    leg,
+                    conference,
+                    media,
+                    video,
+                } => {
+                    mixer.add(leg, &conference, media.sample_rate());
+                    let now = now_ms();
+                    let video = video.map(|(mut v, sends)| {
+                        // Ask a sender for its video (as a CommSCraft client asks its peer).
+                        if sends {
+                            v.request_video(feedback::SOURCE_ANY, wanted(), now);
+                        }
+                        let a = switch.add(leg, &conference, sends);
+                        (v, a)
+                    });
+                    let (video, actions) = match video {
+                        Some((v, a)) => (Some(v), a),
+                        None => (None, Vec::new()),
+                    };
+                    legs.insert(
+                        leg,
+                        Leg {
+                            media,
+                            video,
+                            heard: true,
+                        },
+                    );
+                    key_frames(&mut legs, actions, now);
+                    next_frame = next_frame.max(Instant::now());
+                }
+                Cmd::Update(leg, n) => {
+                    if let Some(l) = legs.get_mut(&leg) {
+                        l.media.update(&n);
+                    }
+                }
+                Cmd::Heard(leg, heard) => {
+                    mixer.set_heard(leg, heard);
+                    if let Some(l) = legs.get_mut(&leg) {
+                        l.heard = heard;
+                    }
+                }
+                Cmd::Leave(leg) => {
+                    if let Some(mut l) = legs.remove(&leg) {
+                        l.media.stop(now_ms());
+                        if let Some(v) = l.video.as_mut() {
+                            v.stop(now_ms());
+                        }
+                    }
+                    mixer.remove(leg);
+                    let a = switch.remove(leg);
+                    key_frames(&mut legs, a, now_ms());
+                }
+            }
+        }
+        let now = now_ms();
+        let mut gone = Vec::new();
+        let mut video_gone = Vec::new();
+        let mut units = Vec::new();
+        let mut lost = Vec::new();
+        let mut asks = Vec::new();
+        for (&id, l) in legs.iter_mut() {
+            for e in l.media.poll(now) {
+                if matches!(e, Event::Failed(_) | Event::PeerBye) {
+                    gone.push(id);
+                }
+            }
+            let Some(v) = l.video.as_mut() else {
+                continue;
+            };
+            for e in v.poll(now) {
+                match e {
+                    Event::Video(VideoEvent::AccessUnit { data, idr }) => {
+                        units.push((id, data, idr))
+                    }
+                    Event::Video(VideoEvent::KeyFrameRequested) => lost.push(id),
+                    Event::Video(VideoEvent::SourceRequested { msi, .. }) => asks.push((id, msi)),
+                    // The video alone failed or ended: the leg keeps its audio.
+                    Event::Failed(_) | Event::PeerBye | Event::Video(VideoEvent::Bye) => {
+                        video_gone.push(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Source requests: the MSI from the roster names a leg's video.
+        for (id, msi) in asks {
+            let want = match msi {
+                feedback::SOURCE_ANY => Want::Any,
+                feedback::SOURCE_NONE => Want::Nothing,
+                m => legs
+                    .keys()
+                    .find(|&&l| commscraft_srv_conf::media_source_ids(l).1 == m)
+                    .map_or(Want::Any, |&l| Want::Leg(l)),
+            };
+            let a = switch.request(id, want);
+            key_frames(&mut legs, a, now);
+        }
+        // The dominant speaker's pictures to those who see it.
+        let ts = video_clock(now);
+        for (from, data, idr) in units {
+            for to in switch.forward(from, idr) {
+                if let Some(v) = legs.get_mut(&to).and_then(|l| l.video.as_mut()) {
+                    v.send_access_unit(&data, ts, now);
+                }
+            }
+        }
+        let sources: Vec<Action> = lost
+            .into_iter()
+            .filter_map(|r| switch.key_frame_for(r).map(Action::KeyFrame))
+            .collect();
+        key_frames(&mut legs, sources, now);
+        for id in video_gone {
+            if let Some(mut v) = legs.get_mut(&id).and_then(|l| l.video.take()) {
+                v.stop(now);
+            }
+            let a = switch.remove(id);
+            key_frames(&mut legs, a, now);
+        }
+        for id in gone {
+            if let Some(mut l) = legs.remove(&id) {
+                l.media.stop(now);
+                if let Some(v) = l.video.as_mut() {
+                    v.stop(now);
+                }
+            }
+            mixer.remove(id);
+            let a = switch.remove(id);
+            key_frames(&mut legs, a, now);
+            failed(id);
+        }
+        if Instant::now() >= next_frame {
+            next_frame += frame;
+            // Behind by more than a frame (the thread was starved): skip, do not burst.
+            if Instant::now() > next_frame {
+                next_frame = Instant::now() + frame;
+            }
+            for (&id, l) in legs.iter_mut() {
+                let pcm = l.media.playout();
+                switch.audio(id, if l.heard { energy(&pcm) } else { 0 });
+                mixer.push(id, &pcm);
+            }
+            let a = switch.tick();
+            key_frames(&mut legs, a, now);
+            for (id, pcm) in mixer.mix() {
+                if let Some(l) = legs.get_mut(&id) {
+                    let rate = l.media.sample_rate();
+                    if pcm.len() == frame_at(rate) && pcm.len() == l.media.frame_samples() {
+                        l.media.send_frame(&pcm, now);
+                    }
+                }
+            }
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn energy(pcm: &[i16]) -> f64 {
+        pcm.iter().map(|&s| f64::from(s).powi(2)).sum()
+    }
+
+    /// A client leg as the CommSCraft client makes it: offer, the MCU's answer, ICE controlling.
+    fn client(av: &mut Av, leg: u64, ip: IpAddr) -> CallMedia {
+        let now = now_ms();
+        let (mut c, _) = CallMedia::prepare(ip, None, now).unwrap();
+        let local = c.local_description();
+        let offer = sdp::offer(&local, sdp::Encryption::Required);
+        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let n = sdp::answer_to_offer(
+            answer.as_bytes(),
+            local.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap();
+        assert!(n.remote_key.is_some(), "SRTP only");
+        c.start(&n, true, "client@test", now).unwrap();
+        c
+    }
+
+    /// Two clients over loopback: ICE completes, A's tone reaches B through the mixer, A does
+    /// not hear itself; a client that hangs up (RTCP BYE) is reported as failed.
+    #[test]
+    fn two_clients_hear_each_other_through_the_mixer() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let failed = Arc::new(Mutex::new(Vec::new()));
+        let f = failed.clone();
+        let mut av = Av::start(ip, None, None, move |leg| f.lock().unwrap().push(leg)).unwrap();
+        let mut a = client(&mut av, 1, ip);
+        let mut b = client(&mut av, 2, ip);
+        // A plain RTP offer is refused (SRV-SR-26).
+        let (c, _) = CallMedia::prepare(ip, None, now_ms()).unwrap();
+        let plain = sdp::offer(&c.local_description(), sdp::Encryption::Off);
+        assert_eq!(av.join(3, "conf", plain.as_bytes()), Err(488));
+
+        let tone: Vec<i16> = (0..320)
+            .map(|i| {
+                (8000.0 * (2.0 * std::f64::consts::PI * 1020.0 * f64::from(i) / 16000.0).sin())
+                    as i16
+            })
+            .collect();
+        let silence = vec![0i16; 320];
+        let (mut at_b, mut at_a) = (0f64, 0f64);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        while now_ms() < deadline && at_b < 1e9 {
+            let now = now_ms();
+            a.poll(now);
+            b.poll(now);
+            if Instant::now() >= next {
+                next += Duration::from_millis(20);
+                a.send_frame(&tone, now);
+                b.send_frame(&silence, now);
+                at_b += energy(&b.playout());
+                at_a += energy(&a.playout());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(at_b > 1e9, "A's audio reached B: {at_b}");
+        assert!(
+            at_a < at_b / 100.0,
+            "A does not hear itself: {at_a} vs {at_b}"
+        );
+
+        b.stop(now_ms());
+        let deadline = now_ms() + 5_000;
+        while now_ms() < deadline && failed.lock().unwrap().is_empty() {
+            a.poll(now_ms());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*failed.lock().unwrap(), vec![2]);
+        av.leave(1);
+        a.stop(now_ms());
+    }
+
+    /// With `relay = true` the answer carries a relayed candidate from this node's relay (a
+    /// token issued here, the allocation over loopback), and the host candidates stay in the
+    /// configured port range.
+    /// One worker as in a pod with one CPU: the join runs on it, as on the core task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_answer_offers_the_own_relay_and_the_port_range() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let free = |n| {
+            let s = std::net::UdpSocket::bind((ip, 0)).unwrap();
+            let p = s.local_addr().unwrap().port();
+            drop(s);
+            p.saturating_add(n)
+        };
+        let udp = free(0);
+        assert!(udp != 0);
+        let secret = [7u8; 32];
+        let keys = commscraft_srv_relay::token::Keys::new(&[&secret]).unwrap();
+        let turn = commscraft_srv_relay::turn::Turn::new(
+            commscraft_srv_relay::turn::Config::default(),
+            keys,
+            [1u8; 32],
+        );
+        // One base for all ranges (ephemeral ports are random; the ranges must not overlap).
+        let base = free(0).clamp(20_000, 60_000);
+        let relay_ports = (base + 100, base + 199);
+        let at = crate::relay::At {
+            bind: "0.0.0.0".parse().unwrap(),
+            announce: "192.0.2.61".parse().unwrap(),
+            announce6: None,
+            udp_port: udp,
+            ports: relay_ports,
+        };
+        let status = Arc::new(Mutex::new(commscraft_srv_web::admin::Status::default()));
+        tokio::spawn(crate::relay::run(turn, at, status));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let own = OwnRelay {
+            server: std::net::SocketAddr::new(ip, udp),
+            keys: Arc::new(commscraft_srv_relay::token::Keys::new(&[&secret]).unwrap()),
+            minutes: 60,
+        };
+        let range = (base + 10, base + 19);
+        // On the only worker, as the core task does (no spawn_blocking): the relay task needs
+        // that worker to answer.
+        let answer = tokio::spawn(async move {
+            let mut av = Av::start(ip, Some(range), Some(own), |_| {}).unwrap();
+            let (c, _) = CallMedia::prepare(ip, None, now_ms()).unwrap();
+            let offer = sdp::offer(&c.local_description(), sdp::Encryption::Required);
+            let answer = av.join(1, "conf", offer.as_bytes()).unwrap();
+            av.leave(1);
+            answer
+        })
+        .await
+        .unwrap();
+        let relayed: Vec<&str> = answer.lines().filter(|l| l.contains("typ relay")).collect();
+        assert!(!relayed.is_empty(), "{answer}");
+        assert!(relayed.iter().all(|l| l.contains("192.0.2.61")), "{answer}");
+        let host_ports: Vec<u16> = answer
+            .lines()
+            .filter(|l| l.contains("typ host") && l.contains("UDP"))
+            .filter_map(|l| l.split_whitespace().nth(5)?.parse().ok())
+            .collect();
+        assert!(!host_ports.is_empty(), "{answer}");
+        assert!(
+            host_ports.iter().all(|p| (range.0..=range.1).contains(p)),
+            "{host_ports:?} in {range:?}"
+        );
+    }
+
+    /// A client with audio and video as the CommSCraft client joins (`/confvideo`): one offer
+    /// with both lines, the MCU's answer, ICE controlling on both streams.
+    fn video_client(av: &mut Av, leg: u64, ip: IpAddr) -> (CallMedia, CallMedia) {
+        let now = now_ms();
+        let (mut a, _) = CallMedia::prepare(ip, None, now).unwrap();
+        let (mut v, _) = CallMedia::prepare_video(ip, None, now).unwrap();
+        let local = a.local_description();
+        let range = ssrc_range();
+        let vlocal = sdp::video::VideoLocal {
+            codecs: Vec::new(),
+            media: sdp::Local {
+                key: Some(v.key().clone()),
+                ..v.local_description()
+            },
+            ssrc_range: range,
+        };
+        let offer =
+            sdp::video::offer_with_video(&local, &vlocal, sdp::Encryption::Required).unwrap();
+        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let n = sdp::answer_to_offer(
+            answer.as_bytes(),
+            local.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap();
+        let nv = sdp::video::video_answer_to_offer(
+            answer.as_bytes(),
+            vlocal.media.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap()
+        .expect("the MCU takes video");
+        assert!(nv.remote_key.is_some(), "SRTP only");
+        a.start(&n, true, "client@test", now).unwrap();
+        v.start_video(&nv, range, layout().unwrap(), true, "client@test", now)
+            .unwrap();
+        (a, v)
+    }
+
+    /// [MS-CONFAV] §2.2.1.1.2: two clients with video; the first sender is shown to the other
+    /// until someone speaks, its pictures arrive from its key frame on, and the MCU asks it for
+    /// video (VSR) and a key frame. A client without video gets audio alone.
+    #[test]
+    fn video_of_one_client_reaches_the_other_through_the_mcu() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, |_| {}).unwrap();
+        let (mut aa, mut av_a) = video_client(&mut av, 1, ip);
+        let (mut ab, mut av_b) = video_client(&mut av, 2, ip);
+        // Audio only: no video line in the answer.
+        let mut c = client(&mut av, 3, ip);
+        // An IDR access unit (SPS, PPS, IDR slice; Annex B) and an ordinary one.
+        let idr: Vec<u8> = [
+            &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
+            &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
+            &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0][..],
+        ]
+        .concat();
+        let (mut got_idr, mut asked) = (false, false);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        let mut ts = 0u32;
+        while now_ms() < deadline && !(got_idr && asked) {
+            let now = now_ms();
+            aa.poll(now);
+            ab.poll(now);
+            c.poll(now);
+            for e in av_a.poll(now) {
+                if matches!(
+                    e,
+                    Event::Video(
+                        VideoEvent::KeyFrameRequested | VideoEvent::SourceRequested { .. }
+                    )
+                ) {
+                    asked = true;
+                }
+            }
+            for e in av_b.poll(now) {
+                if let Event::Video(VideoEvent::AccessUnit { idr: true, data }) = e {
+                    assert!(
+                        data.windows(5).any(|w| w == [0, 0, 1, 0x65, 0x88]),
+                        "{data:?}"
+                    );
+                    got_idr = true;
+                }
+            }
+            if Instant::now() >= next {
+                next += Duration::from_millis(33);
+                ts = ts.wrapping_add(3000);
+                av_a.send_access_unit(&idr, ts, now);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(asked, "the MCU asked A for video");
+        assert!(got_idr, "A's key frame reached B");
+        for l in 1..=3 {
+            av.leave(l);
+        }
+        for m in [&mut aa, &mut ab, &mut av_a, &mut av_b, &mut c] {
+            m.stop(now_ms());
+        }
+    }
+}

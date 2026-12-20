@@ -1,0 +1,954 @@
+//! The admin API (JSON over HTTPS with mutual TLS).
+//!
+//! Administrators are identified by the SHA-256 fingerprint of their client certificate, which
+//! the TLS adapter has already verified against the admin CA; each has a name and roles
+//! (plan §3.4: read, users, conferences, system – P1 uses read and users). Every change and every
+//! refused request is returned as an [`AdminAudit`] for the audit log (OPS.1.1.5, ORP.4).
+//! No endpoint returns message content (SRV-SR-11).
+//!
+//! | Method | Path | Role |
+//! |---|---|---|
+//! | GET | `/v1/status` | read |
+//! | GET | `/metrics` | read (OpenMetrics) |
+//! | GET | `/v1/users` | read |
+//! | PUT | `/v1/users/<sip>` body `{"principal": "…", "enabled": true}` | users |
+//! | GET | `/v1/rooms` | read |
+//! | PUT | `/v1/rooms/<guid>` body `{"domain": "…", "name": "…", …}` (see [`PutRoom`]) | chat |
+//! | DELETE | `/v1/rooms/<guid>` (with its chats) | chat |
+//! | DELETE | `/v1/users/<sip>` | users |
+
+use crate::{percent_decode, Request, Response};
+use commscraft_srv_auth::normalise_aor;
+use commscraft_srv_store::{check_room, check_user, Room, Store, User};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Read,
+    Users,
+    System,
+    /// Persistent chat rooms and their users.
+    Chat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Admin {
+    pub name: String,
+    /// Lower-case hex SHA-256 of the client certificate (DER).
+    pub fingerprint: String,
+    pub roles: Vec<Role>,
+}
+
+/// Counters since start (monotonic).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Counters {
+    pub sign_ins: u64,
+    pub rejected: u64,
+    pub blocked: u64,
+    pub registrations: u64,
+    pub unregistrations: u64,
+    /// New registrations sent to the user's home node (cluster).
+    pub redirects: u64,
+    /// Conferences created and ended, requests to conferences refused.
+    pub conferences_created: u64,
+    pub conferences_ended: u64,
+    pub conference_refusals: u64,
+    /// Presenter control commands that took effect.
+    pub conference_controls: u64,
+    /// Meetings scheduled, changed, deleted or expired at the focus factory.
+    pub meeting_changes: u64,
+    /// Meeting changes or loads the store refused or failed (or that found its queue full).
+    pub meeting_store_errors: u64,
+    /// Persistent chat requests refused (not a member, another user's name, limits).
+    pub chat_refusals: u64,
+    /// Conference audio legs joined at the A/V MCU.
+    pub av_joined: u64,
+    /// Conference audio legs ended by the client.
+    pub av_ended: u64,
+    /// Conference audio legs whose media failed (no ICE pair, consent lost).
+    pub av_media_failed: u64,
+    /// Mute changes at the A/V MCU (a user muted or unmuted, audience rules).
+    pub av_mute_changes: u64,
+    /// Rooms created, changed or deleted by an administrator or changed by a manager.
+    pub room_changes: u64,
+    /// Chats or room loads the store refused or failed; chats that did not open.
+    pub chat_store_errors: u64,
+    /// Relay token requests answered with tokens (SRV-SR-24).
+    pub relay_tokens: u64,
+    /// Relay token requests refused by policy (SRV-SR-24).
+    pub relay_refusals: u64,
+}
+
+/// A snapshot of the running server.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Status {
+    pub version: String,
+    pub uptime_seconds: u64,
+    pub connections: u64,
+    pub registered_endpoints: u64,
+    pub security_associations: u64,
+    pub store: String,
+    pub schema_version: i64,
+    pub counters: Counters,
+    /// Cluster nodes up, this one included (1 without a cluster).
+    pub cluster_nodes_up: u64,
+    /// Partitions this node is home for (of 4096).
+    pub cluster_partitions: u64,
+    /// Version of the partition map (changes when nodes come, go or drain).
+    pub cluster_epoch: u64,
+    /// Conferences at home on this node and their participants.
+    pub conferences: u64,
+    pub conference_participants: u64,
+    /// Persistent chat rooms and the endpoints joined to them on this node.
+    pub chat_rooms: u64,
+    /// TURN allocations on this node's relay; requests it refused, peers it refused by policy
+    /// and packets it dropped (malformed, unauthenticated, over the bandwidth cap).
+    pub relay_allocations: u64,
+    /// A/V MCU legs (conference audio) on this node.
+    pub av_legs: u64,
+    pub relay_refused: u64,
+    pub relay_peers_denied: u64,
+    pub relay_dropped: u64,
+    /// Changes of the rooms other nodes announced (the meetings task reads the rooms again).
+    #[serde(skip)]
+    pub rooms_changed_elsewhere: u64,
+    pub chat_endpoints: u64,
+    /// The SIP listener is up.
+    pub ready: bool,
+    /// The node drains before it stops (it takes no new users).
+    pub draining: bool,
+}
+
+/// What the audit log records about an admin request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdminAudit {
+    UserPut {
+        admin: String,
+        sip: String,
+        principal: String,
+        enabled: bool,
+    },
+    UserDeleted {
+        admin: String,
+        sip: String,
+    },
+    RoomPut {
+        admin: String,
+        guid: String,
+        domain: String,
+        users: usize,
+    },
+    RoomDeleted {
+        admin: String,
+        guid: String,
+    },
+    /// A request without the needed role or by an unknown certificate.
+    Denied {
+        admin: Option<String>,
+        method: String,
+        path: String,
+    },
+}
+
+pub struct Context<'a> {
+    pub admins: &'a [Admin],
+    /// SIP domains served (lower case); users must be in one of them.
+    pub domains: &'a [String],
+    pub store: &'a Store,
+    pub status: Status,
+    pub now: u64,
+}
+
+pub struct Outcome {
+    pub response: Response,
+    pub audit: Option<AdminAudit>,
+    /// The users changed: the directory has to be reloaded.
+    pub reload: bool,
+    /// The rooms changed: the core has to load them again.
+    pub rooms: bool,
+}
+
+impl Outcome {
+    fn plain(response: Response) -> Self {
+        Self {
+            response,
+            audit: None,
+            reload: false,
+            rooms: false,
+        }
+    }
+}
+
+/// A room as the administrator sends it (`PUT /v1/rooms/<guid>`). Users are SIP addresses of
+/// the served domains; `behavior` is `NORMAL` or `AUDITORIUM` ([MS-XCCOSIP] 20240820
+/// §2.2.2.1.7.1, p. 18); an open room lets every user of its domain in.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutRoom {
+    domain: String,
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "normal")]
+    behavior: String,
+    #[serde(default)]
+    open: bool,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    members: Vec<String>,
+    #[serde(default)]
+    managers: Vec<String>,
+    #[serde(default)]
+    presenters: Vec<String>,
+}
+
+fn normal() -> String {
+    "NORMAL".into()
+}
+
+const ROOMS: &str = "/v1/rooms";
+
+fn room_json(r: &Room) -> serde_json::Value {
+    serde_json::json!({
+        "guid": r.guid, "domain": r.domain, "name": r.name, "description": r.description,
+        "behavior": r.behavior, "open": r.open, "disabled": r.disabled,
+        "members": r.members, "managers": r.managers, "presenters": r.presenters,
+        "updated": r.updated, "last_chat_id": r.last_chat_id,
+    })
+}
+
+/// Normalised users of the served domains, sorted, without duplicates; `None` if one is not.
+fn users_of(list: &[String], domains: &[String]) -> Option<Vec<String>> {
+    let mut out = list
+        .iter()
+        .map(|u| normalise_aor(u).filter(|a| in_domains(a, domains)))
+        .collect::<Option<Vec<String>>>()?;
+    out.sort();
+    out.dedup();
+    Some(out)
+}
+
+async fn rooms(method: &str, path: &str, body: &[u8], admin: &str, cx: &Context<'_>) -> Outcome {
+    if method == "GET" {
+        return match cx.store.rooms().await {
+            Ok(rooms) => {
+                let list: Vec<serde_json::Value> = rooms.iter().map(room_json).collect();
+                Outcome::plain(Response::json(200, &serde_json::json!({ "rooms": list })))
+            }
+            Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+        };
+    }
+    let guid = path
+        .strip_prefix("/v1/rooms/")
+        .and_then(percent_decode)
+        .map(|g| g.to_ascii_lowercase())
+        .filter(|g| commscraft_srv_store::chat::guid_ok(g));
+    let Some(guid) = guid else {
+        return Outcome::plain(Response::error(400, "not a room GUID (8-4-4-4-12)"));
+    };
+    if method == "DELETE" {
+        return match cx.store.delete_room(&guid).await {
+            Ok(true) => Outcome {
+                response: Response::new(204, "text/plain", Vec::new()),
+                audit: Some(AdminAudit::RoomDeleted {
+                    admin: admin.to_string(),
+                    guid,
+                }),
+                reload: false,
+                rooms: true,
+            },
+            Ok(false) => Outcome::plain(Response::error(404, "no such room")),
+            Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+        };
+    }
+    let Ok(b) = serde_json::from_slice::<PutRoom>(body) else {
+        return Outcome::plain(Response::error(
+            400,
+            "body must be {\"domain\", \"name\", \"description\", \"behavior\", \"open\", \"disabled\", \"members\", \"managers\", \"presenters\"}",
+        ));
+    };
+    let domain = b.domain.to_ascii_lowercase();
+    if !cx.domains.contains(&domain) {
+        return Outcome::plain(Response::error(400, "not a domain of this server"));
+    }
+    let (Some(members), Some(managers), Some(presenters)) = (
+        users_of(&b.members, cx.domains),
+        users_of(&b.managers, cx.domains),
+        users_of(&b.presenters, cx.domains),
+    ) else {
+        return Outcome::plain(Response::error(400, "not a SIP address of this server"));
+    };
+    let room = Room {
+        guid: guid.clone(),
+        domain: domain.clone(),
+        name: b.name.trim().to_string(),
+        description: b.description,
+        behavior: b.behavior.to_ascii_uppercase(),
+        open: b.open,
+        disabled: b.disabled,
+        created: cx.now,
+        updated: cx.now,
+        members,
+        managers,
+        presenters,
+        last_chat_id: 0,
+    };
+    if check_room(&room).is_err() {
+        return Outcome::plain(Response::error(400, "invalid room"));
+    }
+    let users = room.members.len() + room.managers.len() + room.presenters.len();
+    match cx.store.put_room(&room).await {
+        Ok(true) => Outcome {
+            response: Response::json(200, &room_json(&room)),
+            audit: Some(AdminAudit::RoomPut {
+                admin: admin.to_string(),
+                guid,
+                domain,
+                users,
+            }),
+            reload: false,
+            rooms: true,
+        },
+        Ok(false) => Outcome::plain(Response::error(409, "the name is taken in the domain")),
+        Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutUser {
+    principal: String,
+    #[serde(default = "yes")]
+    enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// OpenMetrics text ([OpenMetrics 1.0]; content type
+/// `application/openmetrics-text; version=1.0.0`).
+pub fn metrics(s: &Status) -> String {
+    let mut out = String::new();
+    let mut metric = |name: &str, kind: &str, help: &str, value: u64| {
+        let sample = if kind == "counter" {
+            format!("{name}_total")
+        } else {
+            name.to_string()
+        };
+        out.push_str(&format!(
+            "# TYPE {name} {kind}\n# HELP {name} {help}\n{sample} {value}\n"
+        ));
+    };
+    metric(
+        "commscraft_uptime_seconds",
+        "gauge",
+        "Seconds since start.",
+        s.uptime_seconds,
+    );
+    metric(
+        "commscraft_connections",
+        "gauge",
+        "Open SIP connections.",
+        s.connections,
+    );
+    metric(
+        "commscraft_registered_endpoints",
+        "gauge",
+        "Registered endpoints.",
+        s.registered_endpoints,
+    );
+    metric(
+        "commscraft_security_associations",
+        "gauge",
+        "MS-SIPAE security associations.",
+        s.security_associations,
+    );
+    metric(
+        "commscraft_cluster_nodes_up",
+        "gauge",
+        "Cluster nodes up, this one included.",
+        s.cluster_nodes_up,
+    );
+    metric(
+        "commscraft_cluster_partitions",
+        "gauge",
+        "Partitions this node is home for.",
+        s.cluster_partitions,
+    );
+    metric(
+        "commscraft_cluster_epoch",
+        "gauge",
+        "Version of the partition map.",
+        s.cluster_epoch,
+    );
+    metric(
+        "commscraft_conferences",
+        "gauge",
+        "Conferences at home on this node.",
+        s.conferences,
+    );
+    metric(
+        "commscraft_conference_participants",
+        "gauge",
+        "Users in the conferences of this node.",
+        s.conference_participants,
+    );
+    let c = &s.counters;
+    metric(
+        "commscraft_sign_ins",
+        "counter",
+        "Successful sign-ins.",
+        c.sign_ins,
+    );
+    metric(
+        "commscraft_rejected",
+        "counter",
+        "Rejected authentication attempts.",
+        c.rejected,
+    );
+    metric(
+        "commscraft_blocked",
+        "counter",
+        "Blocks after failed attempts.",
+        c.blocked,
+    );
+    metric(
+        "commscraft_registrations",
+        "counter",
+        "Registrations added or refreshed.",
+        c.registrations,
+    );
+    metric(
+        "commscraft_unregistrations",
+        "counter",
+        "Registrations ended.",
+        c.unregistrations,
+    );
+    metric(
+        "commscraft_redirects",
+        "counter",
+        "New registrations sent to the home node.",
+        c.redirects,
+    );
+    metric(
+        "commscraft_conferences_created",
+        "counter",
+        "Conferences created.",
+        c.conferences_created,
+    );
+    metric(
+        "commscraft_conferences_ended",
+        "counter",
+        "Conferences ended.",
+        c.conferences_ended,
+    );
+    metric(
+        "commscraft_conference_refusals",
+        "counter",
+        "Requests to conferences refused.",
+        c.conference_refusals,
+    );
+    metric(
+        "commscraft_conference_controls",
+        "counter",
+        "Presenter control commands that took effect.",
+        c.conference_controls,
+    );
+    metric(
+        "commscraft_meeting_changes",
+        "counter",
+        "Meetings scheduled, changed, deleted or expired.",
+        c.meeting_changes,
+    );
+    metric(
+        "commscraft_meeting_store_errors",
+        "counter",
+        "Meeting changes or loads the store refused or failed.",
+        c.meeting_store_errors,
+    );
+    metric(
+        "commscraft_relay_tokens",
+        "counter",
+        "Relay token requests answered with tokens.",
+        c.relay_tokens,
+    );
+    metric(
+        "commscraft_relay_refusals",
+        "counter",
+        "Relay token requests refused by policy.",
+        c.relay_refusals,
+    );
+    metric(
+        "commscraft_chat_refusals",
+        "counter",
+        "Persistent chat requests refused.",
+        c.chat_refusals,
+    );
+    metric(
+        "commscraft_av_joined",
+        "counter",
+        "Conference audio legs joined at the A/V MCU.",
+        c.av_joined,
+    );
+    metric(
+        "commscraft_av_ended",
+        "counter",
+        "Conference audio legs ended by the client.",
+        c.av_ended,
+    );
+    metric(
+        "commscraft_av_media_failed",
+        "counter",
+        "Conference audio legs whose media failed.",
+        c.av_media_failed,
+    );
+    metric(
+        "commscraft_av_mute_changes",
+        "counter",
+        "Mute changes at the A/V MCU.",
+        c.av_mute_changes,
+    );
+    metric(
+        "commscraft_room_changes",
+        "counter",
+        "Persistent chat rooms changed by an administrator.",
+        c.room_changes,
+    );
+    metric(
+        "commscraft_chat_store_errors",
+        "counter",
+        "Chats or room loads the store refused or failed.",
+        c.chat_store_errors,
+    );
+    metric(
+        "commscraft_av_legs",
+        "gauge",
+        "Conference audio legs on this node's A/V MCU.",
+        s.av_legs,
+    );
+    metric(
+        "commscraft_relay_allocations",
+        "gauge",
+        "TURN allocations on this node's relay.",
+        s.relay_allocations,
+    );
+    metric(
+        "commscraft_relay_auth_refused",
+        "counter",
+        "TURN requests refused (authentication, limits).",
+        s.relay_refused,
+    );
+    metric(
+        "commscraft_relay_peers_denied",
+        "counter",
+        "TURN sends to peers refused by policy.",
+        s.relay_peers_denied,
+    );
+    metric(
+        "commscraft_relay_dropped",
+        "counter",
+        "TURN packets dropped (malformed, unauthenticated, over the bandwidth cap).",
+        s.relay_dropped,
+    );
+    metric(
+        "commscraft_chat_rooms",
+        "gauge",
+        "Persistent chat rooms.",
+        s.chat_rooms,
+    );
+    metric(
+        "commscraft_chat_endpoints",
+        "gauge",
+        "Endpoints joined to persistent chat rooms on this node.",
+        s.chat_endpoints,
+    );
+    out.push_str("# EOF\n");
+    out
+}
+
+const USERS: &str = "/v1/users";
+
+/// Handles one admin request. `fingerprint` is the verified client certificate's.
+pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outcome {
+    let admin = cx
+        .admins
+        .iter()
+        .find(|a| a.fingerprint.eq_ignore_ascii_case(fingerprint));
+    let method = req.method.to_ascii_uppercase();
+    let need = match (method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/status" | "/metrics" | USERS | ROOMS) => Some(Role::Read),
+        ("PUT" | "DELETE", p) if p.starts_with("/v1/users/") => Some(Role::Users),
+        ("PUT" | "DELETE", p) if p.starts_with("/v1/rooms/") => Some(Role::Chat),
+        _ => None,
+    };
+    let Some(need) = need else {
+        return Outcome::plain(Response::error(404, "not found"));
+    };
+    let Some(admin) = admin.filter(|a| a.roles.contains(&need)) else {
+        return Outcome {
+            response: Response::error(403, "forbidden"),
+            audit: Some(AdminAudit::Denied {
+                admin: admin.map(|a| a.name.clone()),
+                method,
+                path: req.path.chars().take(200).collect(),
+            }),
+            reload: false,
+            rooms: false,
+        };
+    };
+    match (method.as_str(), req.path.as_str()) {
+        ("GET", "/v1/status") => Outcome::plain(Response::json(200, &serde_json::json!(cx.status))),
+        ("GET", "/metrics") => Outcome::plain(Response::new(
+            200,
+            "application/openmetrics-text; version=1.0.0; charset=utf-8",
+            metrics(&cx.status),
+        )),
+        (m, p) if p == ROOMS || p.starts_with("/v1/rooms/") => {
+            rooms(m, p, &req.body, &admin.name, cx).await
+        }
+        ("GET", USERS) => match cx.store.users().await {
+            Ok(users) => {
+                let list: Vec<serde_json::Value> = users
+                    .iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "sip": u.sip, "principal": u.principal,
+                            "enabled": u.enabled, "updated": u.updated,
+                        })
+                    })
+                    .collect();
+                Outcome::plain(Response::json(200, &serde_json::json!({ "users": list })))
+            }
+            Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+        },
+        (m, p) => {
+            let raw = p.strip_prefix("/v1/users/").unwrap_or("");
+            let Some(sip) = percent_decode(raw)
+                .and_then(|s| normalise_aor(&s))
+                .filter(|s| in_domains(s, cx.domains))
+            else {
+                return Outcome::plain(Response::error(400, "not a SIP address of this server"));
+            };
+            if m == "DELETE" {
+                return match cx.store.delete_user(&sip).await {
+                    Ok(true) => Outcome {
+                        response: Response::new(204, "text/plain", Vec::new()),
+                        audit: Some(AdminAudit::UserDeleted {
+                            admin: admin.name.clone(),
+                            sip,
+                        }),
+                        reload: true,
+                        rooms: false,
+                    },
+                    Ok(false) => Outcome::plain(Response::error(404, "no such user")),
+                    Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+                };
+            }
+            let Ok(body) = serde_json::from_slice::<PutUser>(&req.body) else {
+                return Outcome::plain(Response::error(
+                    400,
+                    "body must be {\"principal\": \"name@REALM\", \"enabled\": true}",
+                ));
+            };
+            let user = User {
+                sip: sip.clone(),
+                principal: body.principal,
+                enabled: body.enabled,
+                updated: cx.now,
+            };
+            if check_user(&user).is_err() {
+                return Outcome::plain(Response::error(400, "invalid principal"));
+            }
+            match cx.store.put_user(&user).await {
+                Ok(()) => Outcome {
+                    response: Response::json(
+                        200,
+                        &serde_json::json!({
+                            "sip": user.sip, "principal": user.principal, "enabled": user.enabled,
+                        }),
+                    ),
+                    audit: Some(AdminAudit::UserPut {
+                        admin: admin.name.clone(),
+                        sip,
+                        principal: user.principal,
+                        enabled: user.enabled,
+                    }),
+                    reload: true,
+                    rooms: false,
+                },
+                Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+            }
+        }
+    }
+}
+
+fn in_domains(aor: &str, domains: &[String]) -> bool {
+    aor.rsplit_once('@')
+        .is_some_and(|(_, d)| domains.iter().any(|x| x == d))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use std::path::Path;
+
+    fn admins() -> Vec<Admin> {
+        vec![
+            Admin {
+                name: "reader".into(),
+                fingerprint: "aa".repeat(32),
+                roles: vec![Role::Read],
+            },
+            Admin {
+                name: "operator".into(),
+                fingerprint: "bb".repeat(32),
+                roles: vec![Role::Read, Role::Users],
+            },
+            Admin {
+                name: "chatadmin".into(),
+                fingerprint: "dd".repeat(32),
+                roles: vec![Role::Read, Role::Chat],
+            },
+        ]
+    }
+
+    fn req(method: &str, path: &str, body: &str) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            body: body.as_bytes().to_vec(),
+            ..Request::default()
+        }
+    }
+
+    fn run<T>(f: impl std::future::Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(f)
+    }
+
+    fn body(o: &Outcome) -> serde_json::Value {
+        serde_json::from_slice(&o.response.body).unwrap()
+    }
+
+    #[test]
+    fn roles_decide_and_refusals_are_audited() {
+        run(async {
+            let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+            let admins = admins();
+            let domains = vec!["example.org".to_string()];
+            let cx = Context {
+                admins: &admins,
+                domains: &domains,
+                store: &store,
+                status: Status::default(),
+                now: 1,
+            };
+            let put = req(
+                "PUT",
+                "/v1/users/sip:alice@example.org",
+                r#"{"principal":"alice@EXAMPLE.ORG"}"#,
+            );
+            // Reader may read but not change.
+            let o = handle(&put, &"aa".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 403);
+            assert!(
+                matches!(o.audit, Some(AdminAudit::Denied { admin: Some(ref n), .. }) if n == "reader")
+            );
+            assert!(!o.reload);
+            // Unknown certificate: refused, audited without a name.
+            let o = handle(&req("GET", "/v1/users", ""), &"cc".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 403);
+            assert!(matches!(
+                o.audit,
+                Some(AdminAudit::Denied { admin: None, .. })
+            ));
+            // Operator changes; the change is audited and asks for a reload.
+            let o = handle(&put, &"bb".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 200);
+            assert!(o.reload);
+            assert_eq!(
+                o.audit,
+                Some(AdminAudit::UserPut {
+                    admin: "operator".into(),
+                    sip: "sip:alice@example.org".into(),
+                    principal: "alice@EXAMPLE.ORG".into(),
+                    enabled: true,
+                })
+            );
+            let o = handle(&req("GET", "/v1/users", ""), &"aa".repeat(32), &cx).await;
+            assert_eq!(body(&o)["users"][0]["principal"], "alice@EXAMPLE.ORG");
+            // Percent-encoded path, then delete twice.
+            let del = req("DELETE", "/v1/users/sip%3Aalice%40example.org", "");
+            let o = handle(&del, &"bb".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 204);
+            assert!(matches!(o.audit, Some(AdminAudit::UserDeleted { .. })));
+            let o = handle(&del, &"bb".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 404);
+        });
+    }
+
+    #[test]
+    fn bad_input_is_refused() {
+        run(async {
+            let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+            let admins = admins();
+            let domains = vec!["example.org".to_string()];
+            let cx = Context {
+                admins: &admins,
+                domains: &domains,
+                store: &store,
+                status: Status::default(),
+                now: 1,
+            };
+            let op = "bb".repeat(32);
+            for (path, body) in [
+                ("/v1/users/sip:alice@other.org", r#"{"principal":"a@R"}"#),
+                ("/v1/users/alice", r#"{"principal":"a@R"}"#),
+                ("/v1/users/sip:alice@example.org", r#"{"principal":"a"}"#),
+                (
+                    "/v1/users/sip:alice@example.org",
+                    r#"{"principal":"a@R","admin":true}"#,
+                ),
+                ("/v1/users/sip:alice@example.org", "not json"),
+                ("/v1/users/%zz", r#"{"principal":"a@R"}"#),
+            ] {
+                let o = handle(&req("PUT", path, body), &op, &cx).await;
+                assert_eq!(o.response.status, 400, "{path} {body}");
+                assert!(!o.reload);
+            }
+            assert_eq!(
+                handle(&req("GET", "/v1/other", ""), &op, &cx)
+                    .await
+                    .response
+                    .status,
+                404
+            );
+            assert_eq!(
+                handle(&req("POST", "/v1/users", ""), &op, &cx)
+                    .await
+                    .response
+                    .status,
+                404
+            );
+            assert!(store.users().await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn rooms_need_the_chat_role_and_are_checked() {
+        run(async {
+            let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+            let admins = admins();
+            let domains = vec!["example.org".to_string()];
+            let cx = Context {
+                admins: &admins,
+                domains: &domains,
+                store: &store,
+                status: Status::default(),
+                now: 1_800_000_000,
+            };
+            let path = "/v1/rooms/AAAAAAAA-bbbb-cccc-dddd-eeeeeeeeeeee";
+            let put = r#"{"domain":"Example.org","name":" Team ","managers":["sip:Alice@example.org"],
+                "members":["sip:bob@example.org","sip:bob@example.org"],"behavior":"auditorium"}"#;
+            // The user administrator may not touch rooms.
+            let o = handle(&req("PUT", path, put), &"bb".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 403);
+            let chat = "dd".repeat(32);
+            let o = handle(&req("PUT", path, put), &chat, &cx).await;
+            assert_eq!(
+                o.response.status,
+                200,
+                "{:?}",
+                String::from_utf8_lossy(&o.response.body)
+            );
+            assert!(o.rooms && !o.reload);
+            assert_eq!(
+                o.audit,
+                Some(AdminAudit::RoomPut {
+                    admin: "chatadmin".into(),
+                    guid: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+                    domain: "example.org".into(),
+                    users: 2,
+                })
+            );
+            let o = handle(&req("GET", "/v1/rooms", ""), &"aa".repeat(32), &cx).await;
+            let r = &body(&o)["rooms"][0];
+            assert_eq!(r["name"], "Team");
+            assert_eq!(r["behavior"], "AUDITORIUM");
+            assert_eq!(r["members"], serde_json::json!(["sip:bob@example.org"]));
+            assert_eq!(r["managers"], serde_json::json!(["sip:alice@example.org"]));
+            // The same name in the domain under another GUID.
+            let other = "/v1/rooms/11111111-2222-3333-4444-555555555555";
+            let o = handle(
+                &req("PUT", other, r#"{"domain":"example.org","name":"team"}"#),
+                &chat,
+                &cx,
+            )
+            .await;
+            assert_eq!(o.response.status, 409);
+            for (p, b) in [
+                ("/v1/rooms/x", r#"{"domain":"example.org","name":"A"}"#),
+                (other, r#"{"domain":"other.org","name":"A"}"#),
+                (
+                    other,
+                    r#"{"domain":"example.org","name":"A","members":["sip:x@other.org"]}"#,
+                ),
+                (
+                    other,
+                    r#"{"domain":"example.org","name":"A","behavior":"stage"}"#,
+                ),
+                (other, r#"{"domain":"example.org","name":""}"#),
+                (other, r#"{"domain":"example.org","name":"A","owner":"x"}"#),
+            ] {
+                let o = handle(&req("PUT", p, b), &chat, &cx).await;
+                assert_eq!(o.response.status, 400, "{p} {b}");
+                assert!(!o.rooms);
+            }
+            let o = handle(&req("DELETE", path, ""), &chat, &cx).await;
+            assert_eq!(o.response.status, 204);
+            assert!(matches!(o.audit, Some(AdminAudit::RoomDeleted { .. })) && o.rooms);
+            let o = handle(&req("DELETE", path, ""), &chat, &cx).await;
+            assert_eq!(o.response.status, 404);
+        });
+    }
+
+    #[test]
+    fn status_and_metrics_carry_no_identities() {
+        run(async {
+            let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+            let admins = admins();
+            let domains = vec!["example.org".to_string()];
+            let status = Status {
+                version: "0.1.0".into(),
+                connections: 3,
+                counters: Counters {
+                    sign_ins: 7,
+                    ..Counters::default()
+                },
+                ..Status::default()
+            };
+            let cx = Context {
+                admins: &admins,
+                domains: &domains,
+                store: &store,
+                status,
+                now: 1,
+            };
+            let o = handle(&req("GET", "/metrics", ""), &"aa".repeat(32), &cx).await;
+            let text = String::from_utf8(o.response.body).unwrap();
+            assert!(text.contains("commscraft_sign_ins_total 7\n"));
+            assert!(text.contains("commscraft_connections 3\n"));
+            assert!(text.contains("commscraft_cluster_nodes_up 0\n"));
+            assert!(text.ends_with("# EOF\n"));
+            assert!(!text.contains('@'));
+            let o = handle(&req("GET", "/v1/status", ""), &"aa".repeat(32), &cx).await;
+            assert_eq!(body(&o)["counters"]["sign_ins"], 7);
+        });
+    }
+}

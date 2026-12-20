@@ -1,0 +1,634 @@
+//! Storage of the CommsCraft Server behind one interface: SQLite for development and small
+//! installations, PostgreSQL for production (plan §5; Kompendium APP.4.3 for the database
+//! operation). The data model is our own (`docs/architecture/data-model.md`), not Microsoft's.
+//!
+//! Phase P1 stores the SIP users: which Kerberos principal may use which SIP address; P2 the
+//! address book; P4 the scheduled and static meetings of the focus factory and the persistent
+//! chat rooms with their sealed chats.
+//!
+//! Security by design: only parameterised statements (no SQL built from input); every value is
+//! checked for length and characters before it is stored; a TCP connection to PostgreSQL is
+//! always TLS with a verified server certificate (SRV-SR-01) – only a local Unix socket goes
+//! without TLS; migrations run in one transaction and a newer schema than known stops the start.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+/// The schema, one step per version. Never change a released step; add a new one.
+const MIGRATIONS: &[&str] = &[
+    "CREATE TABLE sip_users (
+        sip TEXT PRIMARY KEY,
+        principal TEXT NOT NULL,
+        enabled BOOLEAN NOT NULL,
+        updated BIGINT NOT NULL
+    );
+    CREATE INDEX sip_users_principal ON sip_users (principal);",
+    // 2: the address book imported from the directory (DLX and ABS read it).
+    "CREATE TABLE ab_people (
+        id TEXT PRIMARY KEY,
+        dn TEXT NOT NULL,
+        principal TEXT,
+        sip TEXT,
+        display_name TEXT,
+        given_name TEXT,
+        surname TEXT,
+        mail TEXT,
+        title TEXT,
+        department TEXT,
+        company TEXT,
+        office TEXT,
+        phone TEXT,
+        mobile TEXT,
+        enabled BOOLEAN NOT NULL
+    );
+    CREATE TABLE ab_groups (
+        id TEXT PRIMARY KEY,
+        dn TEXT NOT NULL,
+        name TEXT NOT NULL,
+        mail TEXT,
+        sip TEXT
+    );
+    CREATE TABLE ab_members (
+        group_id TEXT NOT NULL REFERENCES ab_groups (id) ON DELETE CASCADE,
+        member_dn TEXT NOT NULL,
+        PRIMARY KEY (group_id, member_dn)
+    );
+    CREATE TABLE ab_meta (imported BIGINT NOT NULL);",
+    // 3: scheduled and static meetings of the focus factory (P4; [MS-CONFPRO] §3.2.1).
+    "CREATE TABLE meetings (
+        organizer TEXT NOT NULL,
+        conference_key TEXT NOT NULL,
+        conference_id TEXT NOT NULL,
+        uri_id TEXT NOT NULL,
+        is_static BOOLEAN NOT NULL,
+        version BIGINT NOT NULL,
+        created BIGINT NOT NULL,
+        updated BIGINT NOT NULL,
+        activated BIGINT,
+        expiry BIGINT,
+        subject TEXT,
+        admission TEXT NOT NULL,
+        autopromote BIGINT NOT NULL,
+        locked BOOLEAN NOT NULL,
+        roaming TEXT,
+        notification TEXT,
+        PRIMARY KEY (organizer, conference_key),
+        UNIQUE (organizer, uri_id)
+    );
+    CREATE TABLE meeting_users (
+        organizer TEXT NOT NULL,
+        conference_key TEXT NOT NULL,
+        position BIGINT NOT NULL,
+        aor TEXT NOT NULL,
+        presenter BOOLEAN NOT NULL,
+        PRIMARY KEY (organizer, conference_key, position),
+        FOREIGN KEY (organizer, conference_key) REFERENCES meetings (organizer, conference_key)
+            ON DELETE CASCADE
+    );
+    CREATE TABLE meeting_views (
+        organizer TEXT NOT NULL,
+        conference_key TEXT NOT NULL,
+        position BIGINT NOT NULL,
+        mcu TEXT NOT NULL,
+        settings TEXT,
+        PRIMARY KEY (organizer, conference_key, position),
+        FOREIGN KEY (organizer, conference_key) REFERENCES meetings (organizer, conference_key)
+            ON DELETE CASCADE
+    );",
+    // 4: persistent chat rooms and their sealed chats (P4; [MS-XCCOSIP]; SRV-SR-16).
+    "CREATE TABLE chat_rooms (
+        guid TEXT PRIMARY KEY,
+        domain TEXT NOT NULL,
+        name TEXT NOT NULL,
+        name_key TEXT NOT NULL,
+        description TEXT NOT NULL,
+        behavior TEXT NOT NULL,
+        is_open BOOLEAN NOT NULL,
+        disabled BOOLEAN NOT NULL,
+        created BIGINT NOT NULL,
+        updated BIGINT NOT NULL,
+        UNIQUE (domain, name_key)
+    );
+    CREATE TABLE chat_room_users (
+        guid TEXT NOT NULL REFERENCES chat_rooms (guid) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        aor TEXT NOT NULL,
+        PRIMARY KEY (guid, role, aor)
+    );
+    CREATE TABLE chat_messages (
+        guid TEXT NOT NULL REFERENCES chat_rooms (guid) ON DELETE CASCADE,
+        chat_id BIGINT NOT NULL,
+        at BIGINT NOT NULL,
+        nonce BYTEA NOT NULL,
+        sealed BYTEA NOT NULL,
+        PRIMARY KEY (guid, chat_id)
+    );
+    CREATE INDEX chat_messages_at ON chat_messages (at);",
+];
+
+/// The schema version this program needs.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+const MAX_SIP: usize = 256;
+const MAX_PRINCIPAL: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct User {
+    /// Normalised SIP address, `sip:user@domain` in lower case.
+    pub sip: String,
+    /// Kerberos principal, `name@REALM`.
+    pub principal: String,
+    pub enabled: bool,
+    /// Unix time of the last change.
+    pub updated: u64,
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Invalid(&'static str),
+    /// The database holds a newer schema than this program knows.
+    NewerSchema(i64),
+    Sqlite(rusqlite::Error),
+    Postgres(tokio_postgres::Error),
+    Tls(String),
+    Poisoned,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Invalid(w) => write!(f, "invalid value: {w}"),
+            Error::NewerSchema(v) => write!(
+                f,
+                "the database has schema version {v}, this program knows {SCHEMA_VERSION}"
+            ),
+            Error::Sqlite(e) => write!(f, "sqlite: {e}"),
+            Error::Postgres(e) => write!(f, "postgresql: {e}"),
+            Error::Tls(e) => write!(f, "postgresql tls: {e}"),
+            Error::Poisoned => f.write_str("store lock poisoned"),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Sqlite(e)
+    }
+}
+
+impl From<tokio_postgres::Error> for Error {
+    fn from(e: tokio_postgres::Error) -> Self {
+        Error::Postgres(e)
+    }
+}
+
+pub mod address_book;
+pub use address_book::{check_address_book, AddressBook, Group, Person, MAX_GROUP_MEMBERS};
+pub mod meetings;
+pub use meetings::{check_meeting, Meeting};
+pub mod chat;
+pub use chat::{check_room, Chat, ChatKey, Room};
+
+fn plain(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_graphic() && !b"<>\"'\\;,".contains(&b))
+}
+
+/// A normalised SIP address: `sip:user@domain`, lower case, no separators.
+pub fn sip_ok(sip: &str) -> bool {
+    sip.len() <= MAX_SIP
+        && sip.starts_with("sip:")
+        && sip.matches('@').count() == 1
+        && !sip.ends_with('@')
+        && !sip.starts_with("sip:@")
+        && plain(sip)
+        && sip == sip.to_ascii_lowercase()
+}
+
+/// Checks a user before it is stored.
+pub fn check_user(u: &User) -> Result<(), Error> {
+    if !sip_ok(&u.sip) {
+        return Err(Error::Invalid("sip"));
+    }
+    let mut parts = u.principal.split('@');
+    let principal_ok = u.principal.len() <= MAX_PRINCIPAL
+        && matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty())
+        && plain(&u.principal)
+        // The `sip:` namespace belongs to TLS-DSK certificate principals.
+        && !u.principal.to_ascii_lowercase().starts_with("sip:");
+    if !principal_ok {
+        return Err(Error::Invalid("principal"));
+    }
+    if i64::try_from(u.updated).is_err() {
+        return Err(Error::Invalid("updated"));
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+enum Backend {
+    Sqlite(Arc<Mutex<rusqlite::Connection>>),
+    Postgres(Arc<Pg>),
+}
+
+/// One PostgreSQL connection per node behind a lock (transactions need it exclusively),
+/// rebuilt on demand: after a failover it reaches the new primary.
+struct Pg {
+    cfg: tokio_postgres::Config,
+    /// `None`: Unix socket (no TLS).
+    tls: Option<tokio_postgres_rustls::MakeRustlsConnect>,
+    client: tokio::sync::Mutex<Option<tokio_postgres::Client>>,
+}
+
+/// Connection guard: the live client.
+type PgClient<'a> = tokio::sync::MappedMutexGuard<'a, tokio_postgres::Client>;
+
+/// Bounds for reaching and watching a database host (HA: a dead primary must be noticed
+/// within seconds, then the next host is tried).
+const PG_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PG_KEEPALIVE_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+const PG_TCP_USER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+impl Pg {
+    async fn connect(&self) -> Result<tokio_postgres::Client, Error> {
+        Ok(match &self.tls {
+            None => {
+                let (client, conn) = self.cfg.connect(tokio_postgres::NoTls).await?;
+                tokio::spawn(conn);
+                client
+            }
+            Some(tls) => {
+                let (client, conn) = self.cfg.connect(tls.clone()).await?;
+                tokio::spawn(conn);
+                client
+            }
+        })
+    }
+
+    /// The client, connected anew if there is none or it was closed.
+    async fn client(&self) -> Result<PgClient<'_>, Error> {
+        let mut guard = self.client.lock().await;
+        if guard.as_ref().is_none_or(tokio_postgres::Client::is_closed) {
+            *guard = None;
+            *guard = Some(self.connect().await?);
+        }
+        tokio::sync::MutexGuard::try_map(guard, Option::as_mut)
+            .map_err(|_| Error::Invalid("postgresql connection"))
+    }
+
+    /// Drops the client after an error that means "this is no (longer the) primary": the
+    /// connection is gone, the server shuts down, or it accepts only reads (a demoted primary).
+    async fn lost(&self, e: &Error) -> bool {
+        let Error::Postgres(e) = e else {
+            return false;
+        };
+        use tokio_postgres::error::SqlState;
+        let failover = e.is_closed()
+            || e.code().is_some_and(|c| {
+                [
+                    SqlState::READ_ONLY_SQL_TRANSACTION,
+                    SqlState::ADMIN_SHUTDOWN,
+                    SqlState::CRASH_SHUTDOWN,
+                    SqlState::CANNOT_CONNECT_NOW,
+                ]
+                .contains(c)
+                    || c.code().starts_with("08")
+            });
+        if failover {
+            *self.client.lock().await = None;
+        }
+        failover
+    }
+}
+
+/// The store; cheap to clone.
+#[derive(Clone)]
+pub struct Store {
+    backend: Backend,
+}
+
+fn to_u64(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
+}
+
+fn to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn version_of(index: usize) -> i64 {
+    i64::try_from(index).unwrap_or(i64::MAX).saturating_add(1)
+}
+
+impl Store {
+    /// Opens (or creates) an SQLite database and brings its schema up to date. `:memory:` gives
+    /// a database for tests.
+    pub fn open_sqlite(path: &Path) -> Result<Self, Error> {
+        let conn = rusqlite::Connection::open(path)?;
+        // WAL for concurrent readers (the result row is the new mode); deleted content is
+        // overwritten (APP.4.3: no residues).
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA foreign_keys = ON;")?;
+        let store = Self {
+            backend: Backend::Sqlite(Arc::new(Mutex::new(conn))),
+        };
+        store.migrate_sqlite()?;
+        Ok(store)
+    }
+
+    fn sqlite(&self) -> Result<std::sync::MutexGuard<'_, rusqlite::Connection>, Error> {
+        match &self.backend {
+            Backend::Sqlite(c) => c.lock().map_err(|_| Error::Poisoned),
+            Backend::Postgres(_) => Err(Error::Invalid("backend")),
+        }
+    }
+
+    fn migrate_sqlite(&self) -> Result<(), Error> {
+        let mut c = self.sqlite()?;
+        let tx = c.transaction()?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")?;
+        let current: i64 = tx.query_row(
+            "SELECT coalesce(max(version), 0) FROM schema_version",
+            [],
+            |r| r.get(0),
+        )?;
+        if current > SCHEMA_VERSION {
+            return Err(Error::NewerSchema(current));
+        }
+        for (i, step) in MIGRATIONS.iter().enumerate() {
+            let v = version_of(i);
+            if v > current {
+                tx.execute_batch(step)?;
+                tx.execute("INSERT INTO schema_version (version) VALUES (?1)", [v])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Connects to PostgreSQL. `conninfo` is a libpq-style string (`host=… dbname=… user=…`).
+    /// A Unix-socket host needs no TLS; every TCP host needs `tls.ca` (PEM) and is verified.
+    /// The server signs in with its client certificate (`tls.client`, pg_hba `cert`) or, on a
+    /// Unix socket, as its system user (`peer`); a password in the string is refused, so
+    /// that none is stored in the configuration.
+    pub async fn connect_postgres(conninfo: &str, tls: PgTls<'_>) -> Result<Self, Error> {
+        let mut cfg: tokio_postgres::Config = conninfo.parse()?;
+        if cfg.get_password().is_some() {
+            return Err(Error::Invalid(
+                "no password in the connection string: use a client certificate (TCP) or a Unix socket",
+            ));
+        }
+        let hosts = cfg.get_hosts();
+        let local = !hosts.is_empty()
+            && hosts
+                .iter()
+                .all(|h| matches!(h, tokio_postgres::config::Host::Unix(_)));
+        // HA: several hosts may be named (`host=db1,db2,db3`); only the writable primary is
+        // used, whatever the string says.
+        cfg.target_session_attrs(tokio_postgres::config::TargetSessionAttrs::ReadWrite);
+        if cfg.get_connect_timeout().is_none() {
+            cfg.connect_timeout(PG_CONNECT_TIMEOUT);
+        }
+        cfg.keepalives(true);
+        cfg.keepalives_idle(PG_KEEPALIVE_IDLE);
+        cfg.tcp_user_timeout(PG_TCP_USER_TIMEOUT);
+        let tls = if local {
+            None
+        } else {
+            let ca = tls.ca.ok_or(Error::Tls(
+                "a TCP connection needs store.ca (TLS is required)".into(),
+            ))?;
+            cfg.ssl_mode(tokio_postgres::config::SslMode::Require);
+            Some(tokio_postgres_rustls::MakeRustlsConnect::new(client_tls(
+                ca, tls.client,
+            )?))
+        };
+        let pg = Pg {
+            cfg,
+            tls,
+            client: tokio::sync::Mutex::new(None),
+        };
+        let first = pg.connect().await?;
+        *pg.client.lock().await = Some(first);
+        let store = Self {
+            backend: Backend::Postgres(Arc::new(pg)),
+        };
+        store.retry(|| store.migrate_postgres()).await?;
+        Ok(store)
+    }
+
+    /// The PostgreSQL client (reconnecting if needed).
+    async fn pg(&self) -> Result<PgClient<'_>, Error> {
+        match &self.backend {
+            Backend::Postgres(p) => p.client().await,
+            Backend::Sqlite(_) => Err(Error::Invalid("backend")),
+        }
+    }
+
+    /// Runs `f` once more on a fresh connection when it failed because the primary went away
+    /// (failover). Safe here: every operation is idempotent or one whole transaction.
+    async fn retry<T, F, Fut>(&self, f: F) -> Result<T, Error>
+    where
+        F: Fn() -> Fut,
+        Fut: std::future::Future<Output = Result<T, Error>>,
+    {
+        match f().await {
+            Err(e) => match &self.backend {
+                Backend::Postgres(p) if p.lost(&e).await => f().await,
+                _ => Err(e),
+            },
+            ok => ok,
+        }
+    }
+
+    async fn migrate_postgres(&self) -> Result<(), Error> {
+        let c = self.pg().await?;
+        c.batch_execute("CREATE TABLE IF NOT EXISTS schema_version (version BIGINT NOT NULL)")
+            .await?;
+        // One migration at a time across nodes (P3): a transaction-level advisory lock.
+        c.batch_execute("BEGIN; SELECT pg_advisory_xact_lock(4711);")
+            .await?;
+        let result = async {
+            let current: i64 = c
+                .query_one("SELECT coalesce(max(version), 0) FROM schema_version", &[])
+                .await?
+                .get(0);
+            if current > SCHEMA_VERSION {
+                return Err(Error::NewerSchema(current));
+            }
+            for (i, step) in MIGRATIONS.iter().enumerate() {
+                let v = version_of(i);
+                if v > current {
+                    c.batch_execute(step).await?;
+                    c.execute("INSERT INTO schema_version (version) VALUES ($1)", &[&v])
+                        .await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => Ok(c.batch_execute("COMMIT").await?),
+            Err(e) => {
+                let _ = c.batch_execute("ROLLBACK").await;
+                Err(e)
+            }
+        }
+    }
+
+    /// `sqlite` or `postgresql`.
+    pub fn kind(&self) -> &'static str {
+        match self.backend {
+            Backend::Sqlite(_) => "sqlite",
+            Backend::Postgres(_) => "postgresql",
+        }
+    }
+
+    pub async fn schema_version(&self) -> Result<i64, Error> {
+        let sql = "SELECT coalesce(max(version), 0) FROM schema_version";
+        match &self.backend {
+            Backend::Sqlite(_) => Ok(self.sqlite()?.query_row(sql, [], |r| r.get(0))?),
+            Backend::Postgres(_) => {
+                self.retry(|| async { Ok(self.pg().await?.query_one(sql, &[]).await?.get(0)) })
+                    .await
+            }
+        }
+    }
+
+    pub async fn users(&self) -> Result<Vec<User>, Error> {
+        let sql = "SELECT sip, principal, enabled, updated FROM sip_users ORDER BY sip";
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let c = self.sqlite()?;
+                let mut st = c.prepare(sql)?;
+                let rows = st.query_map([], |r| {
+                    Ok(User {
+                        sip: r.get(0)?,
+                        principal: r.get(1)?,
+                        enabled: r.get(2)?,
+                        updated: to_u64(r.get(3)?),
+                    })
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            }
+            Backend::Postgres(_) => Ok(self
+                .retry(|| async { Ok(self.pg().await?.query(sql, &[]).await?) })
+                .await?
+                .iter()
+                .map(|r| User {
+                    sip: r.get(0),
+                    principal: r.get(1),
+                    enabled: r.get(2),
+                    updated: to_u64(r.get(3)),
+                })
+                .collect()),
+        }
+    }
+
+    /// Adds or replaces the user with this SIP address.
+    pub async fn put_user(&self, u: &User) -> Result<(), Error> {
+        check_user(u)?;
+        let updated = to_i64(u.updated);
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                self.sqlite()?.execute(
+                    "INSERT INTO sip_users (sip, principal, enabled, updated) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT (sip) DO UPDATE SET principal = excluded.principal,
+                     enabled = excluded.enabled, updated = excluded.updated",
+                    rusqlite::params![u.sip, u.principal, u.enabled, updated],
+                )?;
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    Ok(self.pg().await?.execute(
+                        "INSERT INTO sip_users (sip, principal, enabled, updated) VALUES ($1, $2, $3, $4)
+                         ON CONFLICT (sip) DO UPDATE SET principal = excluded.principal,
+                         enabled = excluded.enabled, updated = excluded.updated",
+                        &[&u.sip, &u.principal, &u.enabled, &updated],
+                    )
+                    .await?)
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes a user; `false` if there was none.
+    pub async fn delete_user(&self, sip: &str) -> Result<bool, Error> {
+        if sip.len() > MAX_SIP {
+            return Err(Error::Invalid("sip"));
+        }
+        Ok(match &self.backend {
+            Backend::Sqlite(_) => {
+                self.sqlite()?
+                    .execute("DELETE FROM sip_users WHERE sip = ?1", [sip])?
+                    > 0
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    Ok(self
+                        .pg()
+                        .await?
+                        .execute("DELETE FROM sip_users WHERE sip = $1", &[&sip])
+                        .await?)
+                })
+                .await?
+                    > 0
+            }
+        })
+    }
+}
+
+/// TLS for PostgreSQL over TCP.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PgTls<'a> {
+    /// PEM: the CA that issued the database server's certificate (only this one is trusted).
+    pub ca: Option<&'a Path>,
+    /// PEM: the server's client certificate chain and its private key, for certificate
+    /// authentication (pg_hba `cert`; the certificate's CN is the database user).
+    pub client: Option<(&'a Path, &'a Path)>,
+}
+
+/// rustls client configuration for PostgreSQL: the server's BSI provider, the given CA only,
+/// and the client certificate if one is given.
+fn client_tls(ca: &Path, client: Option<(&Path, &Path)>) -> Result<rustls::ClientConfig, Error> {
+    use rustls::pki_types::pem::PemObject;
+    let pem = std::fs::read(ca).map_err(|e| Error::Tls(format!("{}: {e}", ca.display())))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(&pem) {
+        let cert = cert.map_err(|e| Error::Tls(format!("{}: {e:?}", ca.display())))?;
+        roots
+            .add(cert)
+            .map_err(|e| Error::Tls(format!("{}: {e}", ca.display())))?;
+    }
+    if roots.is_empty() {
+        return Err(Error::Tls(format!("{}: no certificate", ca.display())));
+    }
+    // Same provider choice as the SIP listener (TR-02102-2 suites; see the app's tls.rs).
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| Error::Tls(e.to_string()))
+        .map(|b| b.with_root_certificates(roots))?;
+    match client {
+        None => Ok(builder.with_no_client_auth()),
+        Some((cert, key)) => {
+            let chain: Vec<_> = rustls::pki_types::CertificateDer::pem_file_iter(cert)
+                .map_err(|e| Error::Tls(format!("{}: {e:?}", cert.display())))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| Error::Tls(format!("{}: {e:?}", cert.display())))?;
+            if chain.is_empty() {
+                return Err(Error::Tls(format!("{}: no certificate", cert.display())));
+            }
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_file(key)
+                .map_err(|e| Error::Tls(format!("{}: {e:?}", key.display())))?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| Error::Tls(e.to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

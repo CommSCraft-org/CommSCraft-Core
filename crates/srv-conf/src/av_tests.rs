@@ -1,0 +1,451 @@
+//! The A/V MCU's signalling ([MS-CONFAV]) with the CommSCraft client's conference parser and a
+//! media side that records what it is asked.
+
+use super::*;
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct Log {
+    joined: Vec<(u64, String, Vec<u8>)>,
+    reoffered: Vec<u64>,
+    left: Vec<u64>,
+    heard: Vec<(u64, bool)>,
+}
+
+struct FakeAv(Arc<Mutex<Log>>, Option<u16>);
+
+impl Log {
+    fn heard(&self, leg: u64) -> Option<bool> {
+        self.heard
+            .iter()
+            .rev()
+            .find(|(l, _)| *l == leg)
+            .map(|(_, h)| *h)
+    }
+}
+
+impl AvMedia for FakeAv {
+    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
+        if let Some(code) = self.1 {
+            return Err(code);
+        }
+        self.0
+            .lock()
+            .unwrap()
+            .joined
+            .push((leg, conference.to_string(), offer.to_vec()));
+        // Video taken when offered (as the MCU does).
+        let video = if String::from_utf8_lossy(offer).contains("m=video 5002") {
+            "m=video 4002 RTP/SAVP 122\r\n"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "v=0\r\nm=audio 4000 RTP/SAVP 9\r\na=x-leg:{leg}\r\n{video}"
+        ))
+    }
+    fn reoffer(&mut self, leg: u64, _: &[u8]) -> Result<String, u16> {
+        self.0.lock().unwrap().reoffered.push(leg);
+        Ok("v=0\r\nm=audio 4000 RTP/SAVP 9\r\na=x-again\r\n".into())
+    }
+    fn leave(&mut self, leg: u64) {
+        self.0.lock().unwrap().left.push(leg);
+    }
+    fn set_heard(&mut self, leg: u64, heard: bool) {
+        self.0.lock().unwrap().heard.push((leg, heard));
+    }
+}
+
+fn av_engine(fail: Option<u16>) -> (Conferencing, Arc<Mutex<Log>>) {
+    let mut e = Conferencing::new(Config {
+        fqdn: "cs01.example.test".into(),
+        domains: vec!["example.test".into()],
+        av: true,
+        max_av_legs: 2,
+        ..Config::default()
+    });
+    let log = Arc::new(Mutex::new(Log::default()));
+    e.set_av_media(Box::new(FakeAv(log.clone(), fail)));
+    let body = client::add_conference(
+        1,
+        ALICE,
+        FACTORY,
+        ID,
+        &[client::McuType::Chat, client::McuType::AudioVideo],
+    )
+    .unwrap()
+    .replace(">32768<", ">0<");
+    assert_eq!(
+        c3p_answer(&create(&mut e, body)).code,
+        client::Code::Success
+    );
+    (e, log)
+}
+
+fn av(e: &Conferencing) -> String {
+    format!(
+        "sip:alice@example.test;gruu;opaque=app:conf:audio-video:id:{}",
+        uri_id(e)
+    )
+}
+
+/// The client's offer form: multipart/alternative, the ICE-19 SDP last (MS-SIPRE §3.15.4.1).
+fn av_invite(e: &Conferencing, aor: &str, call_id: &str, tag: Option<&str>) -> Message {
+    let mut m = request("INVITE", &av(e), aor, call_id, tag);
+    m.push_header("Content-Type", "multipart/alternative;boundary=\"b1\"");
+    m.body = b"--b1\r\nContent-Type: application/sdp\r\nContent-Transfer-Encoding: 7bit\r\nContent-ID: <audio-ice19@commscraft>\r\n\r\nv=0\r\nm=audio 5000 RTP/SAVP 9 0\r\n\r\n--b1--\r\n".to_vec();
+    m
+}
+
+fn invite_av(
+    e: &mut Conferencing,
+    aor: &str,
+    call_id: &str,
+    tag: Option<&str>,
+    epid: &str,
+) -> Vec<Out> {
+    let m = av_invite(e, aor, call_id, tag);
+    send_av(e, &m, aor, epid)
+}
+
+fn send_av(e: &mut Conferencing, m: &Message, aor: &str, epid: &str) -> Vec<Out> {
+    let t = e.target(&av(e)).unwrap();
+    e.on_request(&t, m, &who(aor, epid), NOW, &mut Lcg(11))
+}
+
+#[test]
+fn the_av_mcu_is_announced_and_joined_with_an_invite() {
+    let (mut e, log) = av_engine(None);
+    // Offered only where the node runs it.
+    assert!(e.mcu_types().contains(&AV));
+    assert!(!engine().mcu_types().contains(&AV));
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let mut roster = client::Roster::default();
+    roster
+        .apply(&roster_of(&mut e, ALICE, "e1", "sa"), &focus(&e))
+        .unwrap();
+    // CA-01: the A/V MCU URI from conf-uris.
+    assert_eq!(roster.av_uri.as_deref(), Some(av(&e).as_str()));
+    let out = invite_av(&mut e, ALICE, "ca", None, "e1");
+    let ok = reply_of(&out);
+    assert_eq!(ok.status_code(), Some(200));
+    assert_eq!(ok.single("Content-Type").unwrap(), Some("application/sdp"));
+    assert!(String::from_utf8_lossy(&ok.body).contains("a=x-leg:1"));
+    // The media got the ICE-19 SDP out of the multipart body.
+    {
+        let l = log.lock().unwrap();
+        assert_eq!(l.joined.len(), 1);
+        assert_eq!(l.joined[0].1, uri_id(&e));
+        assert!(l.joined[0].2.starts_with(b"v=0\r\nm=audio 5000"));
+    }
+    // The roster names the user's audio (CA-12): the client finds its own audio keys.
+    let ab = to_tag(ok);
+    let full = roster_of(&mut e, ALICE, "e1", "sa2");
+    let mut r2 = client::Roster::default();
+    r2.apply(&full, &focus(&e)).unwrap();
+    let keys = r2
+        .own_audio(ALICE, "sip:alice@example.test;opaque=user:epid:x;gruu")
+        .unwrap();
+    assert_eq!(keys.media_id, "1");
+    assert!(full.contains("main-audio") && full.contains("supports-audio>true"));
+    // Re-INVITE: the new offer to the media, 200 with its answer.
+    let out = invite_av(&mut e, ALICE, "ca", Some(&ab), "e1");
+    assert_eq!(status(&out), 200);
+    assert!(String::from_utf8_lossy(&reply_of(&out).body).contains("a=x-again"));
+    // BYE: the leg ends, the endpoint leaves the roster.
+    let bye = request("BYE", &av(&e), ALICE, "ca", Some(&ab));
+    assert_eq!(status(&send_av(&mut e, &bye, ALICE, "e1")), 200);
+    assert_eq!(log.lock().unwrap().left, vec![1]);
+    assert!(!roster_of(&mut e, ALICE, "e1", "sa3").contains("audio-video\" msci:endpoint-uri"));
+}
+
+#[test]
+fn only_admitted_members_from_their_own_endpoint_get_audio() {
+    let (mut e, log) = av_engine(None);
+    // Not in the conference: 404 (§3.2.7.1.2), audited.
+    let out = invite_av(&mut e, BOB, "cb", None, "e2");
+    assert_eq!(status(&out), 404);
+    assert!(out
+        .iter()
+        .any(|o| matches!(o, Out::Audit(Audit::Refused { .. }))));
+    // In the conference, but from another endpoint: 404.
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    assert_eq!(status(&invite_av(&mut e, BOB, "cb", None, "e9")), 404);
+    // No audio line: 488 (§3.2.7.1.2.1).
+    let mut m = av_invite(&e, BOB, "cb", None);
+    m.body = b"--b1\r\nContent-Type: application/sdp\r\n\r\nv=0\r\nm=video 5000 RTP/AVP 34\r\n--b1--\r\n".to_vec();
+    assert_eq!(status(&send_av(&mut e, &m, BOB, "e2")), 488);
+    assert!(log.lock().unwrap().joined.is_empty());
+    // The legs in all are bounded (503), a foreign dialog gets 481.
+    assert_eq!(status(&invite_av(&mut e, BOB, "cb", None, "e2")), 200);
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, CAROL, "e3", "fc");
+    assert_eq!(status(&invite_av(&mut e, ALICE, "ca", None, "e1")), 200);
+    assert_eq!(status(&invite_av(&mut e, CAROL, "cc", None, "e3")), 503);
+    let bye = request("BYE", &av(&e), CAROL, "cc", Some("nope"));
+    assert_eq!(status(&send_av(&mut e, &bye, CAROL, "e3")), 481);
+    // Joining again from the same endpoint replaces the leg.
+    assert_eq!(status(&invite_av(&mut e, BOB, "cb2", None, "e2")), 200);
+    assert_eq!(log.lock().unwrap().left, vec![1]);
+}
+
+#[test]
+fn the_audio_ends_with_the_conference_the_user_and_failed_media() {
+    let (mut e, log) = av_engine(None);
+    let ta = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    assert_eq!(status(&invite_av(&mut e, BOB, "cb", None, "e2")), 200);
+    // Failed media: a BYE to the client, the leg released.
+    let out = e.av_failed(1, NOW, &mut Lcg(3));
+    assert!(sends_to(&out, BOB)
+        .iter()
+        .any(|m| m.method() == Some("BYE")));
+    assert_eq!(log.lock().unwrap().left, vec![1]);
+    assert!(e.av_failed(1, NOW, &mut Lcg(3)).is_empty());
+    // The endpoint signs out: its leg goes without a BYE.
+    assert_eq!(status(&invite_av(&mut e, BOB, "cb2", None, "e2")), 200);
+    let _ = e.endpoint_gone(BOB, "e2", NOW, &mut Lcg(4));
+    assert_eq!(log.lock().unwrap().left, vec![1, 2]);
+    // The conference ends: BYE on the A/V dialog too.
+    assert_eq!(status(&invite_av(&mut e, ALICE, "ca", None, "e1")), 200);
+    let end = client::end_conference(3, ALICE, &focus(&e)).unwrap();
+    let out = info(&mut e, ALICE, "fa", &ta, end);
+    assert_eq!(
+        sends_to(&out, ALICE)
+            .iter()
+            .filter(|m| m.method() == Some("BYE"))
+            .count(),
+        2
+    );
+    assert_eq!(log.lock().unwrap().left, vec![1, 2, 3]);
+}
+
+#[test]
+fn without_the_av_mcu_audio_is_not_available() {
+    // A node without it refuses the MCU type (the client retries with fewer types).
+    let mut e = engine();
+    let body = client::add_conference(
+        1,
+        ALICE,
+        FACTORY,
+        ID,
+        &[client::McuType::Chat, client::McuType::AudioVideo],
+    )
+    .unwrap();
+    assert_eq!(
+        c3p_answer(&create(&mut e, body)).reason.as_deref(),
+        Some("mcuTypeNotAvailable")
+    );
+    // A conference without it has no A/V URI; its A/V URI is not served.
+    let (mut e2, _) = av_engine(Some(488));
+    let _ = joined(&mut e2, ALICE, "e1", "fa");
+    assert_eq!(status(&invite_av(&mut e2, ALICE, "ca", None, "e1")), 488);
+    create_plain(&mut e);
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    assert!(!roster_of(&mut e, ALICE, "e1", "sa").contains("audio-video"));
+    let t = e.target(&av(&e)).unwrap();
+    let out = e.on_request(
+        &t,
+        &av_invite(&e, ALICE, "ca", None),
+        &who(ALICE, "e1"),
+        NOW,
+        &mut Lcg(1),
+    );
+    assert_eq!(status(&out), 404);
+}
+
+fn own_keys(e: &mut Conferencing, aor: &str, epid: &str, call: &str) -> client::AudioKeys {
+    let mut r = client::Roster::default();
+    r.apply(&roster_of(e, aor, epid, call), &focus(e)).unwrap();
+    let gruu = format!("{aor};opaque=user:epid:x;gruu");
+    r.own_audio(aor, &gruu).unwrap()
+}
+
+fn muted_in_roster(e: &mut Conferencing, of: &str) -> Option<bool> {
+    let mut r = client::Roster::default();
+    r.apply(&roster_of(e, ALICE, "e1", "sm"), &focus(e))
+        .unwrap();
+    r.participants
+        .iter()
+        .find(|p| p.uri == of)
+        .and_then(|p| p.audio_muted())
+}
+
+/// CA-20/CA-22 with the client's own requests: a presenter mutes an attendee, the attendee
+/// unmutes himself while the rules allow it; muting the audience blocks every attendee and
+/// forbids unmuting; nobody else mutes another; wrong keys get the documented reasons.
+#[test]
+fn presenters_mute_users_and_the_audience() {
+    let (mut e, log) = av_engine(None);
+    let ta = joined(&mut e, ALICE, "e1", "fa");
+    let tb = joined(&mut e, BOB, "e2", "fb");
+    let tc = joined(&mut e, CAROL, "e3", "fc");
+    let mut e2 = e;
+    let e = &mut e2;
+    e.cfg.max_av_legs = 10;
+    for (who, call, epid) in [(ALICE, "ca", "e1"), (BOB, "cb", "e2"), (CAROL, "cc", "e3")] {
+        assert_eq!(status(&invite_av(e, who, call, None, epid)), 200);
+    }
+    let bob_keys = own_keys(e, BOB, "e2", "sb");
+    let av_uri = av(e);
+    let mute = |e: &mut Conferencing,
+                from: &str,
+                call: &str,
+                tag: &str,
+                k: &client::AudioKeys,
+                block: bool| {
+        let body = client::modify_endpoint_media(9, from, &focus(e), &av_uri, k, block).unwrap();
+        c3p_answer(&info(e, from, call, tag, body))
+    };
+    // Alice (organizer, presenter) mutes Bob: the mixer stops hearing him, the roster says so.
+    let r = mute(e, ALICE, "fa", &ta, &bob_keys, true);
+    assert_eq!(r.code, client::Code::Success, "{r:?}");
+    assert_eq!(log.lock().unwrap().heard(2), Some(false));
+    assert_eq!(muted_in_roster(e, BOB), Some(true));
+    // Carol (attendee) may not mute Bob or unmute him.
+    let r = mute(e, CAROL, "fc", &tc, &bob_keys, false);
+    assert_eq!(
+        (r.code, r.reason.as_deref()),
+        (client::Code::Failure, Some("unauthorized"))
+    );
+    // Bob unmutes himself (default rule: may modify).
+    let r = mute(e, BOB, "fb", &tb, &bob_keys, false);
+    assert_eq!(r.code, client::Code::Success);
+    assert_eq!(log.lock().unwrap().heard(2), Some(true));
+    assert_eq!(muted_in_roster(e, BOB), Some(false));
+    // Wrong keys: endpoint and media.
+    let mut wrong = bob_keys.clone();
+    wrong.endpoint = "{00000000-0000-0000-0000-000000000000}".into();
+    let r = mute(e, ALICE, "fa", &ta, &wrong, true);
+    assert_eq!(r.reason.as_deref(), Some("EndpointDoesntExist"));
+    let mut wrong = bob_keys.clone();
+    wrong.media_id = "2".into();
+    assert_eq!(
+        mute(e, ALICE, "fa", &ta, &wrong, true).reason.as_deref(),
+        Some("OtherFailure")
+    );
+    let mut wrong = bob_keys.clone();
+    wrong.user = "sip:nobody@example.test".into();
+    assert_eq!(
+        mute(e, ALICE, "fa", &ta, &wrong, true).reason.as_deref(),
+        Some("UserDoesntExist")
+    );
+
+    // Mute the audience: attendees blocked (Alice, the originator, untouched), unmuting refused.
+    let body = client::mute_audience(10, ALICE, &focus(e), &av_uri, true).unwrap();
+    assert_eq!(
+        c3p_answer(&info(e, ALICE, "fa", &ta, body.clone())).code,
+        client::Code::Success
+    );
+    assert_eq!(log.lock().unwrap().heard(2), Some(false));
+    assert_eq!(log.lock().unwrap().heard(3), Some(false));
+    assert_eq!(log.lock().unwrap().heard(1), None);
+    assert_eq!(muted_in_roster(e, CAROL), Some(true));
+    let full = roster_of(e, ALICE, "e1", "sv");
+    assert!(
+        full.contains("<msci:role>default</msci:role><msci:value>false</msci:value>"),
+        "{full}"
+    );
+    let r = mute(e, BOB, "fb", &tb, &bob_keys, false);
+    assert_eq!(
+        (r.code, r.reason.as_deref()),
+        (client::Code::Failure, Some("OtherFailure"))
+    );
+    // Attendees may not change the rules; a newcomer starts blocked.
+    let body_c = client::mute_audience(11, CAROL, &focus(e), &av_uri, false).unwrap();
+    assert_eq!(
+        c3p_answer(&info(e, CAROL, "fc", &tc, body_c))
+            .reason
+            .as_deref(),
+        Some("unauthorized")
+    );
+    assert_eq!(status(&invite_av(e, CAROL, "cc2", None, "e3")), 200);
+    assert_eq!(log.lock().unwrap().heard(4), Some(false));
+    // Unmuting the audience restores the rules but unblocks nobody (§3.2.5.6.1).
+    let body = client::mute_audience(12, ALICE, &focus(e), &av_uri, false).unwrap();
+    assert_eq!(
+        c3p_answer(&info(e, ALICE, "fa", &ta, body)).code,
+        client::Code::Success
+    );
+    assert_eq!(log.lock().unwrap().heard(2), Some(false));
+    assert_eq!(
+        mute(e, BOB, "fb", &tb, &bob_keys, false).code,
+        client::Code::Success
+    );
+    assert_eq!(log.lock().unwrap().heard(2), Some(true));
+}
+
+/// [MS-CONFAV] §2.2.1.1.2 (pp. 15–16), §3.2.3.1.1 (pp. 30–33): the MCU offers video in the
+/// mode "dominant-speaker-switched"; a leg whose video the MCU took has the medium
+/// `main-video` in the roster, one without video only `main-audio`.
+#[test]
+fn video_is_announced_and_named_per_endpoint() {
+    let (mut e, _log) = av_engine(None);
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    let mut m = av_invite(&e, ALICE, "ca", None);
+    m.body = b"--b1\r\nContent-Type: application/sdp\r\n\r\nv=0\r\nm=audio 5000 RTP/SAVP 9\r\nm=video 5002 RTP/SAVP 122\r\n--b1--\r\n".to_vec();
+    assert_eq!(status(&send_av(&mut e, &m, ALICE, "e1")), 200);
+    assert_eq!(status(&invite_av(&mut e, BOB, "cb", None, "e2")), 200);
+    let full = roster_of(&mut e, ALICE, "e1", "sa");
+    assert!(full.contains("supports-video>true"), "{full}");
+    assert!(full.contains("<entry label=\"main-video\"><type>video</type>"));
+    assert!(full.contains("dominant-speaker-switched"));
+    assert!(full.contains("multi-view-capable xmlns:msmcu=\"http://schemas.microsoft.com/rtc/2009/03/commonmcuextensions\">false"));
+    // Alice's endpoint has video, Bob's not.
+    let alice = full
+        .split("<user ")
+        .skip(1)
+        .find(|u| u.contains("alice@"))
+        .unwrap();
+    let bob = full
+        .split("<user ")
+        .skip(1)
+        .find(|u| u.contains("bob@"))
+        .unwrap();
+    assert!(alice.contains("<label>main-video</label>"), "{alice}");
+    assert!(!bob.contains("<label>main-video</label>"));
+    // The client reads the roster as before, and finds Alice's video source (CA-12): the MSI
+    // the MCU allocated for her leg, unique in the conference.
+    let mut r = client::Roster::default();
+    r.apply(&full, &focus(&e)).unwrap();
+    let (a_audio, a_video) = crate::media_source_ids(1);
+    let (b_audio, _) = crate::media_source_ids(2);
+    assert!(alice.contains(&format!("<msci:media-source-id>{a_video}<")));
+    assert!(alice.contains(&format!("<msci:media-source-id>{a_audio}<")));
+    assert!(bob.contains(&format!("<msci:media-source-id>{b_audio}<")));
+    let sources: Vec<u32> = r
+        .participants
+        .iter()
+        .filter_map(|p| p.video_source())
+        .collect();
+    assert_eq!(sources, vec![a_video]);
+    assert!(r
+        .own_audio(ALICE, "sip:alice@example.test;opaque=user:epid:x;gruu")
+        .is_some());
+}
+
+#[test]
+fn only_an_answered_video_line_counts() {
+    use crate::av::answer_has_video;
+    assert!(answer_has_video(
+        "v=0\r\nm=audio 1 RTP/SAVP 9\r\nm=video 4002 RTP/SAVP 122\r\n"
+    ));
+    assert!(!answer_has_video(
+        "v=0\r\nm=audio 1 RTP/SAVP 9\r\nm=video 0 RTP/SAVP 122\r\n"
+    ));
+    assert!(!answer_has_video("v=0\r\nm=audio 1 RTP/SAVP 9\r\n"));
+    assert!(!answer_has_video("m=videox 4002 RTP/SAVP 122"));
+}
+
+#[test]
+fn media_source_ids_are_unique_and_in_range() {
+    let mut seen = std::collections::HashSet::new();
+    for leg in [1u64, 2, 3, 7_999_999, 8_000_000, u64::MAX] {
+        let (a, v) = crate::media_source_ids(leg);
+        assert!(a >= 1 && v <= 4_294_967_040 && a != v, "{leg}: {a} {v}");
+        if leg < 8_000_000 {
+            assert!(seen.insert(a) && seen.insert(v));
+        }
+    }
+}

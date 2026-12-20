@@ -1,0 +1,117 @@
+# Coverage-guided fuzzing of the server's parsers and state machines (SRV-SR-05). Not a
+# workspace member; run with cargo-fuzz on a nightly toolchain: tools/fuzz.sh.
+[package]
+name = "commscraft-server-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+commscraft-sip-msg = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-sipae = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-conf = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.8.4" }
+commscraft-srv-auth = { path = "../crates/srv-auth" }
+commscraft-srv-core = { path = "../crates/srv-core" }
+commscraft-srv-presence = { path = "../crates/srv-presence" }
+commscraft-srv-ldap = { path = "../crates/srv-ldap" }
+commscraft-srv-store = { path = "../crates/srv-store" }
+commscraft-srv-certprov = { path = "../crates/srv-certprov" }
+commscraft-srv-ntlm = { path = "../crates/srv-ntlm" }
+commscraft-srv-tlsdsk = { path = "../crates/srv-tlsdsk" }
+commscraft-srv-web = { path = "../crates/srv-web" }
+commscraft-srv-audit = { path = "../crates/srv-audit" }
+commscraft-srv-cluster = { path = "../crates/srv-cluster" }
+commscraft-srv-conf = { path = "../crates/srv-conf" }
+commscraft-srv-relay = { path = "../crates/srv-relay" }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+zeroize = "1"
+
+[[bin]]
+name = "core"
+path = "fuzz_targets/core.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "certprov"
+path = "fuzz_targets/certprov.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ntlm"
+path = "fuzz_targets/ntlm.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tlsdsk"
+path = "fuzz_targets/tlsdsk.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "autodiscover"
+path = "fuzz_targets/autodiscover.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit"
+path = "fuzz_targets/audit.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "presence"
+path = "fuzz_targets/presence.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ldap"
+path = "fuzz_targets/ldap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dlx"
+path = "fuzz_targets/dlx.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "cluster"
+path = "fuzz_targets/cluster.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "conf"
+path = "fuzz_targets/conf.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay"
+path = "fuzz_targets/relay.rs"
+test = false
+doc = false
+bench = false

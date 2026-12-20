@@ -1,0 +1,70 @@
+{{- $name := include "cs.name" . -}}
+# Stable names for the cluster link; not-ready pods stay listed (a draining node still talks
+# to the others).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-cluster
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {{- include "cs.selector" . | nindent 4 }}
+  ports:
+    - {name: cluster, port: {{ .Values.cluster.port }}, targetPort: cluster}
+{{- range $i, $n := .Values.nodes }}
+---
+# SIP of node {{ $i }}: the address in its redirects ({{ $n.sip }}).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-sip-{{ $i }}
+  labels: {{- include "cs.labels" $ | nindent 4 }}
+  {{- with $.Values.sipService.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $.Values.sipService.type }}
+  externalTrafficPolicy: Local
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ $name }}-{{ $i }}
+  ports:
+    - {name: sip, port: 5061, targetPort: sip}
+{{- end }}
+{{- if .Values.relay.enabled }}
+{{- $base := int .Values.relay.nodePortBase }}
+{{- $per := int .Values.relay.portsPerNode }}
+{{- range $i, $n := .Values.nodes }}
+{{- $p := add $base (mul $i (add $per 1)) }}
+---
+# Relay of node {{ $i }}: TURN on {{ $p }}, relay addresses {{ add $p 1 }} … {{ add $p $per }}
+# (UDP), on the IP of the Kubernetes node that runs the pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-relay-{{ $i }}
+  labels: {{- include "cs.labels" $ | nindent 4 }}
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ $name }}-{{ $i }}
+  ports:
+    {{- range $k := until (int (add $per 1)) }}
+    - {name: u{{ add $p $k }}, protocol: UDP, port: {{ add $p $k }}, targetPort: {{ add $p $k }}, nodePort: {{ add $p $k }}}
+    {{- end }}
+{{- end }}
+{{- end }}
+{{- if .Values.webService.enabled }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}-web
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.webService.type }}
+  selector: {{- include "cs.selector" . | nindent 4 }}
+  ports:
+    - {name: https, port: {{ .Values.webService.port }}, targetPort: web}
+{{- end }}

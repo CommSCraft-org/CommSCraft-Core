@@ -1,0 +1,514 @@
+//! HTTPS adapter: the admin API (mutual TLS) and Autodiscover, both HTTP/1.1 over rustls with
+//! hyper. The services themselves are the sans-I/O functions of `commscraft-srv-web`.
+//!
+//! Bounds (all input is hostile): connections per listener, 10 s for the TLS handshake and for
+//! the request head, 60 s per connection, 64 KiB per request body, no keep-alive beyond that.
+
+use crate::audit;
+use crate::config::{Config, Directory};
+use commscraft_srv_store::Store;
+use commscraft_srv_web::admin::{self, Admin, Status};
+use commscraft_srv_web::autodiscover;
+use commscraft_srv_web::certprov::{self, Step};
+use commscraft_srv_web::{abs, dlx};
+use commscraft_srv_web::{Request, Response};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Bytes, Incoming};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+use tokio_rustls::TlsAcceptor;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_BODY: usize = 64 * 1024;
+
+/// State shared between the SIP core task and the HTTPS services.
+#[derive(Clone)]
+pub struct Shared {
+    pub cfg: Arc<Config>,
+    pub directory: Arc<RwLock<Directory>>,
+    pub status: Arc<Mutex<Status>>,
+    pub store: Option<Store>,
+    /// The certificate service for TLS-DSK, if configured.
+    pub certprov: Option<Arc<CertService>>,
+    /// The imported address book (DLX, ABS); replaced as a whole by each import.
+    pub address_book: crate::ldap::SharedAddressBook,
+    /// The address book prepared for DLX searches.
+    pub dlx: Arc<RwLock<Arc<dlx::Index>>>,
+    /// The address book file of the last import (ABS).
+    pub abs: Arc<RwLock<Arc<abs::File>>>,
+    /// Kerberos acceptor for `HTTP/<web_host>` of the address book services (with `[ldap]`).
+    pub http_kerberos: Option<Arc<Mutex<commscraft_srv_gssapi::KerberosAcceptor>>>,
+}
+
+/// Issuer and HTTP Kerberos acceptor of the certificate service.
+pub struct CertService {
+    pub issuer: commscraft_srv_certprov::CertIssuer,
+    /// GSSAPI is blocking: used under the lock in `spawn_blocking`.
+    pub kerberos: Mutex<commscraft_srv_gssapi::KerberosAcceptor>,
+}
+
+impl CertService {
+    pub fn from_config(cfg: &Config) -> Result<Option<Self>, String> {
+        let Some(t) = &cfg.tls_dsk else {
+            return Ok(None);
+        };
+        let read = |p: &std::path::Path| {
+            std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))
+        };
+        let issuer = commscraft_srv_certprov::CertIssuer::from_pem(
+            &read(&t.user_ca_certificate)?,
+            &read(&t.user_ca_key)?,
+            t.validity_days,
+        )
+        .map_err(|e| format!("tls_dsk: {e}"))?;
+        let host = cfg.web_host().ok_or("tls_dsk needs [autodiscover]")?;
+        let kerberos = commscraft_srv_gssapi::KerberosAcceptor::http(&host)?;
+        Ok(Some(Self {
+            issuer,
+            kerberos: Mutex::new(kerberos),
+        }))
+    }
+}
+
+impl Shared {
+    pub fn set_address_book(&self, book: commscraft_srv_store::AddressBook) {
+        let index = Arc::new(dlx::Index::build(&book));
+        if let Ok(mut w) = self.dlx.write() {
+            *w = index;
+        }
+        let file = Arc::new(abs::File::build(&book));
+        if let Ok(mut w) = self.abs.write() {
+            *w = file;
+        }
+        if let Ok(mut w) = self.address_book.write() {
+            *w = Arc::new(book);
+        }
+    }
+
+    fn abs_file(&self) -> Arc<abs::File> {
+        self.abs.read().map(|f| f.clone()).unwrap_or_default()
+    }
+
+    fn dlx_index(&self) -> Arc<dlx::Index> {
+        self.dlx.read().map(|i| i.clone()).unwrap_or_default()
+    }
+
+    /// Rebuilds the directory from the configuration and the store.
+    pub async fn reload(&self) -> Result<usize, String> {
+        let stored = match &self.store {
+            Some(s) => s.users().await.map_err(|e| e.to_string())?,
+            None => Vec::new(),
+        };
+        let d = self.cfg.directory(&stored);
+        let n = stored.len();
+        match self.directory.write() {
+            Ok(mut w) => *w = d,
+            Err(_) => return Err("directory lock poisoned".into()),
+        }
+        Ok(n)
+    }
+}
+
+/// A verified directory view for the core.
+pub struct SharedDirectory(pub Arc<RwLock<Directory>>);
+
+impl commscraft_srv_auth::Directory for SharedDirectory {
+    fn may_use(&self, principal: &str, aor: &str) -> bool {
+        // A poisoned lock fails closed.
+        self.0
+            .read()
+            .map(|d| d.may_use(principal, aor))
+            .unwrap_or(false)
+    }
+
+    fn knows(&self, aor: &str) -> bool {
+        self.0.read().map(|d| d.knows(aor)).unwrap_or(false)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Service {
+    Admin,
+    Autodiscover,
+    Health,
+}
+
+/// Probes for container platforms: few connections, the SIP certificate, no client
+/// certificate.
+pub async fn listen_health(shared: Shared) -> Result<(), String> {
+    let Some(h) = shared.cfg.health.clone() else {
+        return Ok(());
+    };
+    let tls = crate::tls::https_config(
+        &shared.cfg.server.certificate,
+        &shared.cfg.server.private_key,
+        None,
+    )?;
+    serve(h.listen, tls, 8, Service::Health, shared, "health probes").await
+}
+
+pub async fn listen_admin(shared: Shared) -> Result<(), String> {
+    let Some(a) = shared.cfg.admin.clone() else {
+        return Ok(());
+    };
+    let tls = crate::tls::https_config(
+        &shared.cfg.server.certificate,
+        &shared.cfg.server.private_key,
+        Some(&a.client_ca),
+    )?;
+    serve(
+        a.listen,
+        tls,
+        64,
+        Service::Admin,
+        shared,
+        "admin API (mutual TLS)",
+    )
+    .await
+}
+
+pub async fn listen_autodiscover(shared: Shared) -> Result<(), String> {
+    let Some(a) = shared.cfg.autodiscover.clone() else {
+        return Ok(());
+    };
+    let cert = a
+        .certificate
+        .clone()
+        .unwrap_or_else(|| shared.cfg.server.certificate.clone());
+    let key = a
+        .private_key
+        .clone()
+        .unwrap_or_else(|| shared.cfg.server.private_key.clone());
+    let tls = crate::tls::https_config(&cert, &key, None)?;
+    serve(
+        a.listen,
+        tls,
+        1024,
+        Service::Autodiscover,
+        shared,
+        "Autodiscover",
+    )
+    .await
+}
+
+async fn serve(
+    addr: SocketAddr,
+    tls: Arc<rustls::ServerConfig>,
+    max: usize,
+    service: Service,
+    shared: Shared,
+    what: &str,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("{addr}: {e}"))?;
+    audit::info(&format!("listening on {addr} ({what}, HTTPS)"));
+    let tls = TlsAcceptor::from(tls);
+    let slots = Arc::new(Semaphore::new(max));
+    let admins = Arc::new(shared.cfg.admins());
+    let autodiscover = match service {
+        Service::Autodiscover => Some(Arc::new(shared.cfg.autodiscover_config()?)),
+        Service::Admin | Service::Health => None,
+    };
+    loop {
+        let (tcp, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                audit::warn(&format!("{what}: accept failed: {e}"));
+                continue;
+            }
+        };
+        let Ok(permit) = slots.clone().try_acquire_owned() else {
+            drop(tcp);
+            continue;
+        };
+        let tls = tls.clone();
+        let shared = shared.clone();
+        let admins = admins.clone();
+        let autodiscover = autodiscover.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(CONNECTION_TIMEOUT, async move {
+                let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
+                    Ok(Ok(s)) => s,
+                    _ => return,
+                };
+                // The verifier has already checked the chain against the admin CA.
+                let fingerprint = stream
+                    .get_ref()
+                    .1
+                    .peer_certificates()
+                    .and_then(|c| c.first())
+                    .map(|c| hex(&Sha256::digest(c.as_ref())))
+                    .unwrap_or_default();
+                let svc = hyper::service::service_fn(move |req: hyper::Request<Incoming>| {
+                    let shared = shared.clone();
+                    let admins = admins.clone();
+                    let autodiscover = autodiscover.clone();
+                    let fingerprint = fingerprint.clone();
+                    async move {
+                        let r = match read(req).await {
+                            Some(r) if matches!(service, Service::Health) => {
+                                let status =
+                                    shared.status.lock().map(|s| s.clone()).unwrap_or_default();
+                                commscraft_srv_web::health::handle(&r, &status)
+                            }
+                            Some(r) => match (service, &autodiscover, &shared.certprov) {
+                                (Service::Autodiscover, Some(_), _)
+                                    if dlx::is_service(&r) && shared.http_kerberos.is_some() =>
+                                {
+                                    book_request(r, &shared, peer, Book::Dlx).await
+                                }
+                                (Service::Autodiscover, Some(_), _)
+                                    if abs::is_service(&r) && shared.http_kerberos.is_some() =>
+                                {
+                                    book_request(r, &shared, peer, Book::Abs).await
+                                }
+                                (Service::Autodiscover, Some(_), Some(svc))
+                                    if certprov::is_service(&r) =>
+                                {
+                                    cert_request(r, svc.clone(), &shared, peer).await
+                                }
+                                (Service::Autodiscover, Some(cfg), _)
+                                    if commscraft_srv_web::meet::is_service(&r) =>
+                                {
+                                    commscraft_srv_web::meet::handle(&r, &meet_config(cfg))
+                                }
+                                (Service::Autodiscover, Some(cfg), _) => {
+                                    autodiscover::handle(&r, cfg)
+                                }
+                                _ => admin_request(&r, &fingerprint, &admins, &shared, peer).await,
+                            },
+                            None => Response::new(413, "text/plain", Vec::new()),
+                        };
+                        Ok::<_, std::convert::Infallible>(to_hyper(r))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(HEADER_TIMEOUT)
+                    .max_buf_size(64 * 1024)
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
+                    .await;
+            })
+            .await;
+            drop(permit);
+        });
+    }
+}
+
+/// GetAndPublishCert: HTTP Negotiate (Kerberos `HTTP/<host>`), then issue (SRV-SR-18).
+async fn cert_request(
+    r: Request,
+    svc: Arc<CertService>,
+    shared: &Shared,
+    peer: SocketAddr,
+) -> Response {
+    let token = match certprov::begin(&r) {
+        Step::Respond(resp) => return resp,
+        Step::Authenticate(t) => t,
+    };
+    let k = svc.clone();
+    let accepted = tokio::task::spawn_blocking(move || {
+        let mut acceptor = k.kerberos.lock().map_err(|_| "lock".to_string())?;
+        commscraft_srv_auth::Acceptor::accept(&mut *acceptor, &token).map(|a| a.principal)
+    })
+    .await;
+    let principal = match accepted {
+        Ok(Ok(p)) => p,
+        _ => {
+            audit::warn(&format!(
+                "certificate service: Kerberos token not accepted (peer {peer})"
+            ));
+            return certprov::unauthorized();
+        }
+    };
+    let mut serial = [0u8; 16];
+    if getrandom::fill(&mut serial).is_err() {
+        return Response::new(500, "text/plain", Vec::new());
+    }
+    let directory = SharedDirectory(shared.directory.clone());
+    let cx = certprov::Context {
+        issuer: &svc.issuer,
+        directory: &directory,
+        now: crate::server::now(),
+        serial,
+    };
+    let (resp, a) = certprov::handle(&r, &principal, &cx);
+    audit::certificate(&a, peer);
+    resp
+}
+
+/// [MS-DLX]: HTTP Negotiate (Kerberos `HTTP/<host>`), then search or expansion for a
+/// principal that may use a SIP address (SRV-SR-20). Refusals are logged without content.
+/// The address book services: search/expansion (DLX) and files (ABS).
+#[derive(Clone, Copy)]
+enum Book {
+    Dlx,
+    Abs,
+}
+
+async fn book_request(r: Request, shared: &Shared, peer: SocketAddr, which: Book) -> Response {
+    let Some(kerberos) = shared.http_kerberos.clone() else {
+        return Response::new(404, "text/plain", Vec::new());
+    };
+    let begun = match which {
+        Book::Dlx => dlx::begin(&r),
+        Book::Abs => abs::begin(&r),
+    };
+    let token = match begun {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+    let accepted = tokio::task::spawn_blocking(move || {
+        let mut acceptor = kerberos.lock().map_err(|_| "lock".to_string())?;
+        commscraft_srv_auth::Acceptor::accept(&mut *acceptor, &token).map(|a| a.principal)
+    })
+    .await;
+    let principal = match accepted {
+        Ok(Ok(p)) => p,
+        _ => {
+            audit::warn(&format!(
+                "address book service: Kerberos token not accepted (peer {peer})"
+            ));
+            return commscraft_srv_web::negotiate_challenge();
+        }
+    };
+    let allowed = shared
+        .directory
+        .read()
+        .map(|d| d.has_principal(&principal))
+        .unwrap_or(false);
+    if !allowed {
+        audit::warn(&format!(
+            "address book service: {principal} has no SIP address (peer {peer})"
+        ));
+        return Response::new(403, "text/plain", Vec::new());
+    }
+    match which {
+        Book::Dlx => dlx::handle(&r, &shared.dlx_index()),
+        Book::Abs => abs::handle(&r, &shared.abs_file()),
+    }
+}
+
+async fn admin_request(
+    r: &Request,
+    fingerprint: &str,
+    admins: &[Admin],
+    shared: &Shared,
+    peer: SocketAddr,
+) -> Response {
+    let Some(store) = &shared.store else {
+        return Response::error(503, "no store");
+    };
+    let mut status = shared.status.lock().map(|s| s.clone()).unwrap_or_default();
+    status.schema_version = store.schema_version().await.unwrap_or(0);
+    status.store = store.kind().into();
+    let domains = shared.cfg.domains();
+    let cx = admin::Context {
+        admins,
+        domains: &domains,
+        store,
+        status,
+        now: crate::server::now(),
+    };
+    let out = admin::handle(r, fingerprint, &cx).await;
+    if let Some(a) = &out.audit {
+        audit::admin(a, peer);
+    }
+    if out.rooms {
+        // The meetings task sees the counter and loads the rooms into the core.
+        if let Ok(mut s) = shared.status.lock() {
+            s.counters.room_changes = s.counters.room_changes.saturating_add(1);
+        }
+    }
+    if out.reload {
+        if let Err(e) = shared.reload().await {
+            audit::warn(&format!("directory reload failed: {e}"));
+        }
+    }
+    out.response
+}
+
+async fn read(req: hyper::Request<Incoming>) -> Option<Request> {
+    let (parts, body) = req.into_parts();
+    let body = Limited::new(body, MAX_BODY)
+        .collect()
+        .await
+        .ok()?
+        .to_bytes();
+    Some(Request {
+        method: parts.method.as_str().to_string(),
+        path: parts.uri.path().to_string(),
+        query: parts.uri.query().unwrap_or("").to_string(),
+        headers: parts
+            .headers
+            .iter()
+            .filter_map(|(n, v)| Some((n.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect(),
+        body: body.to_vec(),
+    })
+}
+
+fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
+    let mut b = hyper::Response::builder()
+        .status(r.status)
+        .header("content-type", r.content_type)
+        .header("x-content-type-options", "nosniff")
+        .header("strict-transport-security", "max-age=31536000");
+    for (n, v) in &r.headers {
+        b = b.header(*n, v.as_str());
+    }
+    b.body(Full::new(Bytes::from(r.body))).unwrap_or_else(|_| {
+        let mut e = hyper::Response::new(Full::new(Bytes::new()));
+        *e.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+        e
+    })
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// The Join Manager of meeting links on the Autodiscover service (SRV-SR-23): its host and
+/// port are those of the checked Autodiscover configuration (SRV-SR-17).
+pub fn meet_config(
+    a: &commscraft_srv_web::autodiscover::Config,
+) -> commscraft_srv_web::meet::Config {
+    commscraft_srv_web::meet::Config {
+        base: if a.web_port == 443 {
+            format!("https://{}", a.web_host)
+        } else {
+            format!("https://{}:{}", a.web_host, a.web_port)
+        },
+        domains: a.domains.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use commscraft_srv_web::autodiscover::{AccessLocation, Config};
+
+    /// The join links name the Autodiscover host, without the default port.
+    #[test]
+    fn join_links_name_the_autodiscover_host() {
+        let mut a = Config {
+            domains: vec!["example.test".into()],
+            web_host: "cs01.example.test".into(),
+            web_port: 443,
+            access_location: AccessLocation::Internal,
+            internal: None,
+            external: None,
+        };
+        assert_eq!(super::meet_config(&a).base, "https://cs01.example.test");
+        a.web_port = 8443;
+        let m = super::meet_config(&a);
+        assert_eq!(m.base, "https://cs01.example.test:8443");
+        assert_eq!(m.domains, vec!["example.test".to_string()]);
+    }
+}

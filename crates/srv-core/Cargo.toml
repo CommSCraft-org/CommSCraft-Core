@@ -1,0 +1,43 @@
+[package]
+name = "commscraft-srv-core"
+description = "Sans-I/O front-end core: dispatches SIP requests through authentication and the registrar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-sip-msg = { workspace = true }
+commscraft-srv-auth = { path = "../srv-auth" }
+commscraft-srv-presence = { path = "../srv-presence" }
+commscraft-srv-cluster = { path = "../srv-cluster" }
+commscraft-srv-conf = { path = "../srv-conf" }
+commscraft-srv-provisioning = { path = "../srv-provisioning" }
+commscraft-srv-proxy = { version = "0.1.0", path = "../srv-proxy" }
+commscraft-srv-relay = { path = "../srv-relay" }
+commscraft-srv-registrar = { path = "../srv-registrar" }
+
+[dev-dependencies]
+commscraft-avedgea = { workspace = true }
+commscraft-conf = { workspace = true }
+commscraft-ocauthws = { workspace = true }
+commscraft-presence = { workspace = true }
+commscraft-provisioning = { workspace = true }
+commscraft-register = { workspace = true }
+commscraft-session = { workspace = true }
+commscraft-xccos = { workspace = true }
+commscraft-sipae = { workspace = true }
+commscraft-srv-auth = { path = "../srv-auth" }
+commscraft-srv-certprov = { path = "../srv-certprov" }
+commscraft-srv-ntlm = { path = "../srv-ntlm" }
+commscraft-srv-tlsdsk = { path = "../srv-tlsdsk" }
+commscraft-tlsdsk = { workspace = true }
+hmac = "0.13.0"
+rcgen = { version = "0.14.7", default-features = false, features = ["ring", "pem"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11.3"
+zeroize = "1.9.2"
+
+[lints]
+workspace = true

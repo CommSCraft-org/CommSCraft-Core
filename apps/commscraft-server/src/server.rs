@@ -1,0 +1,1103 @@
+//! Network runtime: TLS listener, one task per connection, one task owning the sans-I/O core.
+//!
+//! Connection timers per [MS-CONMGMT] 20250520 §3.5.2 and §3.5.6 (pp. 19–20): a connection that
+//! has not received a successful response within 32 s is closed (protects against unauthenticated
+//! connections holding resources); an idle connection is closed after 15 min 32 s.
+
+use crate::audit;
+use crate::config::Config;
+use crate::web::{Shared, SharedDirectory};
+use commscraft_sip_msg::{Limits, Message, StreamDecoder};
+use commscraft_srv_auth::{ConnId, Random};
+use commscraft_srv_core::AuditEvent;
+use commscraft_srv_core::{AuthConfig, Core, Env, Output, RegistrarConfig, Source};
+use commscraft_srv_gssapi::KerberosAcceptor;
+use commscraft_srv_web::admin::Status;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::{mpsc, Semaphore};
+use tokio_rustls::TlsAcceptor;
+
+const CONNECTION_TIMER: Duration = Duration::from_secs(32);
+const IDLE_TIMER: Duration = Duration::from_secs(15 * 60 + 32);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Messages waiting for one connection, at most (design; the byte bound below decides first).
+const QUEUE: usize = 4096;
+/// Bytes read from a connection at once.
+const READ_BUFFER: usize = 4096;
+/// Bytes waiting for one connection, at most: a client that does not read in time is closed
+/// rather than losing messages silently (SRV-SR-07). A presence burst to one watcher of a few
+/// hundred contacts stays far below it.
+const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+/// The same for a link to another node: it carries many users and whole presence states.
+const MAX_PEER_QUEUED_BYTES: usize = 64 * 1024 * 1024;
+
+/// The core's handle of one connection: peer, queue and the bytes waiting in it.
+struct ConnHandle {
+    peer: SocketAddr,
+    tx: mpsc::Sender<ToConn>,
+    queued: Arc<AtomicUsize>,
+    /// Bytes that may wait at most.
+    limit: usize,
+}
+
+/// Why a message was not queued: the connection must be closed.
+#[derive(Debug, PartialEq, Eq)]
+enum Overflow {
+    Bytes(usize),
+    Messages,
+    /// The connection is already gone (its task ended); not an overflow.
+    Gone,
+}
+
+/// Queues bytes for a connection within both bounds.
+fn enqueue(h: &ConnHandle, data: Vec<u8>, success: bool) -> Result<(), Overflow> {
+    let len = data.len();
+    let waiting = h.queued.load(Ordering::Acquire);
+    if waiting.saturating_add(len) > h.limit {
+        return Err(Overflow::Bytes(waiting));
+    }
+    h.queued.fetch_add(len, Ordering::AcqRel);
+    if let Err(e) = h.tx.try_send(ToConn::Bytes { data, success }) {
+        h.queued.fetch_sub(len, Ordering::AcqRel);
+        return Err(match e {
+            mpsc::error::TrySendError::Full(_) => Overflow::Messages,
+            mpsc::error::TrySendError::Closed(_) => Overflow::Gone,
+        });
+    }
+    Ok(())
+}
+
+/// Bytes for one connection; the connection closes when the core drops the sender.
+pub(crate) enum ToConn {
+    Bytes {
+        data: Vec<u8>,
+        success: bool,
+    },
+    /// A complete cluster frame (node connections only).
+    Frame(Vec<u8>),
+}
+
+pub(crate) enum ToCore {
+    Opened(ConnId, SocketAddr, mpsc::Sender<ToConn>, Arc<AtomicUsize>),
+    Message(ConnId, Message),
+    /// Presence between nodes (from a node connection).
+    Cluster(ConnId, commscraft_srv_core::ClusterMsg),
+    Closed(ConnId),
+    Tick,
+    /// The stored meetings (the core keeps those of its organizers).
+    Meetings(Vec<commscraft_srv_conf::MeetingRecord>),
+    /// The persistent chat rooms (at start, after a change by an administrator and after the
+    /// partition map moved); `true`: the change was made here, the other nodes are told.
+    Rooms(Vec<commscraft_srv_conf::RoomRecord>, bool),
+    /// Stored chats for the history of the rooms.
+    Chats(Vec<commscraft_srv_conf::ChatRecord>),
+    /// The media of an A/V leg failed.
+    AvFailed(u64),
+}
+
+/// CSPRNG for opaque, srand and tags.
+pub struct OsRandom;
+
+impl Random for OsRandom {
+    fn next_u32(&mut self) -> u32 {
+        let mut b = [0u8; 4];
+        // getrandom only fails if the OS has no entropy source; then the process must not run.
+        if getrandom::fill(&mut b).is_err() {
+            audit::fatal("no operating system random source");
+            std::process::abort();
+        }
+        u32::from_le_bytes(b)
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+async fn open_store(cfg: &Config) -> Result<Option<commscraft_srv_store::Store>, String> {
+    let Some(s) = &cfg.store else {
+        return Ok(None);
+    };
+    let store = match (&s.sqlite, &s.postgres) {
+        (Some(path), None) => commscraft_srv_store::Store::open_sqlite(path),
+        (None, Some(conninfo)) => {
+            let tls = commscraft_srv_store::PgTls {
+                ca: s.ca.as_deref(),
+                client: s.certificate.as_deref().zip(s.private_key.as_deref()),
+            };
+            commscraft_srv_store::Store::connect_postgres(conninfo, tls).await
+        }
+        _ => return Err("store: set exactly one of sqlite or postgres".into()),
+    }
+    .map_err(|e| format!("store: {e}"))?;
+    audit::info(&format!(
+        "store: {} (schema version {})",
+        store.kind(),
+        store.schema_version().await.unwrap_or(0)
+    ));
+    Ok(Some(store))
+}
+
+/// Mode of a password file: owner read/write; the group may read (a Kubernetes secret is
+/// root:fsGroup 0440 – the pod's user reads it through the group); no group write, nothing for
+/// others.
+fn password_file_mode_ok(mode: u32) -> bool {
+    mode & 0o037 == 0
+}
+
+/// The NTLM test mode with its password files (0600 or 0640; a looser file stops the start).
+fn ntlm_test_mode(
+    cfg: &Config,
+    n: &crate::config::NtlmTestMode,
+) -> Result<commscraft_srv_ntlm::NtlmTestMode, String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut users = Vec::new();
+    for u in &n.users {
+        let f = &u.password_file;
+        let meta = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        if !password_file_mode_ok(meta.mode()) {
+            return Err(format!(
+                "{}: must not be writable by the group nor open to others",
+                f.display()
+            ));
+        }
+        let text = zeroize::Zeroizing::new(
+            std::fs::read_to_string(f).map_err(|e| format!("{}: {e}", f.display()))?,
+        );
+        let password = text.lines().next().unwrap_or("").to_string();
+        if password.is_empty() {
+            return Err(format!("{}: empty", f.display()));
+        }
+        users.push(commscraft_srv_ntlm::TestUser {
+            user: u.user.clone(),
+            password: zeroize::Zeroizing::new(password),
+            principal: u.principal.clone(),
+        });
+    }
+    let fqdn = cfg.server.fqdn.to_ascii_lowercase();
+    let computer = fqdn.split('.').next().unwrap_or("").to_ascii_uppercase();
+    Ok(commscraft_srv_ntlm::NtlmTestMode::new(
+        users,
+        commscraft_srv_ntlm::Names {
+            netbios_domain: n.netbios_domain.to_ascii_uppercase(),
+            dns_domain: cfg.domains().first().cloned().unwrap_or_default(),
+            netbios_computer: computer.chars().take(15).collect(),
+            dns_computer: fqdn,
+        },
+        Box::new(|b: &mut [u8]| getrandom::fill(b).is_ok()),
+    ))
+}
+
+/// Starts the cluster adapter if configured, and keeps the cluster figures of the status
+/// current (without a cluster: one node, home for every partition).
+async fn start_cluster(
+    cfg: &Arc<Config>,
+    shared: &Shared,
+    core: mpsc::Sender<ToCore>,
+) -> Result<Option<crate::cluster::Shared>, String> {
+    let endpoints = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let membership = match &cfg.cluster {
+        Some(c) => {
+            Some(crate::cluster::start(Arc::new(c.clone()), endpoints.clone(), Some(core)).await?)
+        }
+        None => None,
+    };
+    let status = shared.status.clone();
+    let result = membership.clone();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            t.tick().await;
+            let (up, partitions, epoch) = match &membership {
+                Some(m) => match m.lock() {
+                    Ok(m) => {
+                        let map = m.map();
+                        let up = m
+                            .peers()
+                            .filter(|p| {
+                                m.member(p).is_some_and(|x| {
+                                    x.state == commscraft_srv_cluster::membership::State::Up
+                                })
+                            })
+                            .count()
+                            .saturating_add(1);
+                        (up, map.owned_by(m.node()), m.epoch())
+                    }
+                    Err(_) => return,
+                },
+                None => (1, commscraft_srv_cluster::partition::PARTITIONS as usize, 1),
+            };
+            if let Ok(mut s) = status.lock() {
+                endpoints.store(s.registered_endpoints, Ordering::Relaxed);
+                s.cluster_nodes_up = up as u64;
+                s.cluster_partitions = partitions as u64;
+                s.cluster_epoch = epoch;
+            }
+        }
+    });
+    Ok(result)
+}
+
+pub async fn run(cfg: Config) -> Result<(), String> {
+    let cfg = Arc::new(cfg);
+    let shared = Shared {
+        cfg: cfg.clone(),
+        directory: Arc::new(RwLock::new(cfg.directory(&[]))),
+        status: Arc::new(Mutex::new(Status {
+            version: crate::VERSION.into(),
+            ..Status::default()
+        })),
+        store: open_store(&cfg).await?,
+        certprov: crate::web::CertService::from_config(&cfg)?.map(Arc::new),
+        address_book: Arc::default(),
+        dlx: Arc::default(),
+        abs: Arc::default(),
+        http_kerberos: match (&cfg.ldap, cfg.web_host()) {
+            (Some(_), Some(host)) => Some(Arc::new(Mutex::new(
+                commscraft_srv_gssapi::KerberosAcceptor::http(&host)?,
+            ))),
+            _ => None,
+        },
+    };
+    let n = shared.reload().await.map_err(|e| format!("store: {e}"))?;
+    audit::info(&format!(
+        "directory: {} user(s) from the file, {n} from the store",
+        cfg.users.len()
+    ));
+    let people = crate::ldap::load(&shared)
+        .await
+        .map_err(|e| format!("store: {e}"))?;
+    if cfg.ldap.is_some() {
+        audit::info(&format!(
+            "ldap import on, {people} people in the stored address book"
+        ));
+        tokio::spawn(crate::ldap::import_task(shared.clone()));
+    }
+    for (what, fut) in [
+        (
+            "admin API",
+            tokio::spawn(crate::web::listen_admin(shared.clone())),
+        ),
+        (
+            "Autodiscover",
+            tokio::spawn(crate::web::listen_autodiscover(shared.clone())),
+        ),
+        (
+            "health probes",
+            tokio::spawn(crate::web::listen_health(shared.clone())),
+        ),
+    ] {
+        tokio::spawn(async move {
+            match fut.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    // A listener the configuration asks for must run: stop the whole server.
+                    audit::fatal(&format!("{what}: {e}"));
+                    std::process::exit(1);
+                }
+                Err(_) => {
+                    audit::fatal(&format!("{what}: task failed"));
+                    std::process::exit(1);
+                }
+            }
+        });
+    }
+    let (core_tx, core_rx) = mpsc::channel::<ToCore>(4096);
+    let membership = start_cluster(&cfg, &shared, core_tx.clone()).await?;
+    let tls = TlsAcceptor::from(crate::tls::server_config(
+        &cfg.server.certificate,
+        &cfg.server.private_key,
+    )?);
+    let acceptor = KerberosAcceptor::new(&cfg.server.fqdn)?;
+    let listener = TcpListener::bind(cfg.server.listen)
+        .await
+        .map_err(|e| format!("{}: {e}", cfg.server.listen))?;
+    audit::info(&format!(
+        "listening on {} (SIP over TLS) as {}",
+        cfg.server.listen, cfg.server.fqdn
+    ));
+    if let Ok(mut s) = shared.status.lock() {
+        s.ready = true;
+    }
+    let core = Core::new(
+        AuthConfig {
+            realm: cfg.server.realm.clone(),
+            fqdn: cfg.server.fqdn.clone(),
+            max_sas: cfg.limits.max_connections.saturating_mul(2),
+        },
+        RegistrarConfig {
+            domains: cfg
+                .server
+                .domains
+                .iter()
+                .map(|d| d.to_ascii_lowercase())
+                .collect(),
+            max_expires: cfg.limits.registration_expires,
+            keepalive_timeout: cfg.limits.keepalive_timeout,
+            max_endpoints_per_user: cfg.limits.max_endpoints_per_user,
+            max_bindings: cfg.limits.max_connections.saturating_mul(2),
+        },
+    )
+    .with_provisioning(
+        commscraft_srv_core::ProvisioningConfig {
+            dlx_url: cfg.dlx_url(),
+            abs_url: cfg.abs_url(),
+            ..cfg.provisioning.core_config()?
+        },
+        cfg.server.listen.port(),
+    )
+    .with_lockout(cfg.lockout.source_policy(), cfg.lockout.principal_policy());
+    let drain = membership.clone();
+    let core = match (membership, &cfg.cluster) {
+        // The core ticks once per second.
+        (Some(membership), Some(c)) => core.with_home(
+            Box::new(crate::cluster::ClusterHome::new(
+                membership,
+                Arc::new(c.clone()),
+            )),
+            c.hand_over_per_second,
+        ),
+        _ => core,
+    };
+    // TLS-DSK: the handshake uses the SIP certificate and trusts only the user CA of our own
+    // certificate service (SRV-SR-02, SRV-SR-18).
+    let core = match (&cfg.tls_dsk, cfg.sts_uri()) {
+        (Some(t), Some(sts)) => {
+            let acceptor = commscraft_srv_tlsdsk::RustlsTlsDsk::from_files(
+                &cfg.server.certificate,
+                &cfg.server.private_key,
+                &t.user_ca_certificate,
+            )
+            .map_err(|e| format!("tls_dsk: {e}"))?;
+            audit::info(&format!("TLS-DSK on, certificate service {sts}"));
+            core.with_tls_dsk(Box::new(acceptor), sts)
+        }
+        _ => core,
+    };
+    let core = match &cfg.ntlm_test_mode {
+        Some(n) => {
+            audit::warn(
+                "NTLM TEST MODE IS ON: insecure (MD4/MD5/RC4), not in the BSI profile; never use it in production",
+            );
+            core.with_ntlm_test_mode(Box::new(ntlm_test_mode(&cfg, n)?))
+        }
+        None => core,
+    };
+    // Meeting links: the Join Manager runs on the Autodiscover service.
+    let core = match &cfg.autodiscover {
+        Some(_) => {
+            let base = crate::web::meet_config(&cfg.autodiscover_config()?).base;
+            core.with_join_url(base)
+        }
+        None => core,
+    };
+    // Persistent chat: the key must open before anything is served (fail closed).
+    let (core, chat_key) = match &cfg.persistent_chat {
+        Some(p) => {
+            let key = Arc::new(p.key()?);
+            audit::info(&format!(
+                "persistent chat on, chats sealed in the store, retention {}",
+                p.retention_days
+                    .map_or("unlimited".to_string(), |d| format!("{d} days"))
+            ));
+            (
+                core.with_persistent_chat(p.retention(), p.display_name.clone()),
+                Some(key),
+            )
+        }
+        None => (core, None),
+    };
+    // Media relay tokens (SRV-SR-24): the secrets must open before anything is served.
+    let core = match &cfg.relay {
+        Some(r) => {
+            let m = r.mras_config()?;
+            audit::info(&format!(
+                "relay authentication on: relay {}:{}/udp (tcp {:?}), tokens {} minutes",
+                m.relay
+                    .host
+                    .clone()
+                    .unwrap_or_else(|| m.relay.address.to_string()),
+                m.relay.udp_port,
+                m.relay.tcp_port,
+                m.minutes
+            ));
+            if r.serve {
+                let mut service = vec![cfg.server.listen.port()];
+                service.extend(cfg.admin.as_ref().map(|a| a.listen.port()));
+                service.extend(cfg.health.as_ref().map(|a| a.listen.port()));
+                service.extend(cfg.autodiscover.as_ref().map(|a| a.listen.port()));
+                service.extend(cfg.cluster.as_ref().map(|a| a.listen.port()));
+                let mut nonce_key = [0u8; 32];
+                getrandom::fill(&mut nonce_key).map_err(|_| "relay: no entropy")?;
+                let turn = commscraft_srv_relay::turn::Turn::new(
+                    r.turn_config(service),
+                    r.keys()?,
+                    nonce_key,
+                );
+                let at = crate::relay::At {
+                    bind: r.bind_ip(),
+                    announce: r.ip(),
+                    announce6: r.address6,
+                    udp_port: r.udp_port,
+                    ports: r.ports,
+                };
+                audit::info(&format!(
+                    "relay: TURN on {}:{}/udp (bound to {}), relay ports {}-{}, IPv6 {}",
+                    at.announce,
+                    at.udp_port,
+                    at.bind,
+                    at.ports.0,
+                    at.ports.1,
+                    at.announce6
+                        .map_or_else(|| "off".to_string(), |a| a.to_string())
+                ));
+                let status = shared.status.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = crate::relay::run(turn, at, status).await {
+                        audit::fatal(&e);
+                        std::process::exit(1);
+                    }
+                });
+            }
+            core.with_relay(m)
+        }
+        None => core,
+    };
+    // The A/V MCU (SRV-SR-26): conference audio mixed on this node.
+    let core = match &cfg.av {
+        Some(a) => {
+            let tx = core_tx.clone();
+            let address = a.address.ok_or("av: no address")?;
+            // Relayed candidates on this node's relay (checked: [relay] serves here).
+            let own = match (&cfg.relay, a.relay) {
+                (Some(r), true) => {
+                    let bind = r.bind_ip();
+                    let at = if bind.is_unspecified() {
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                    } else {
+                        bind
+                    };
+                    Some(crate::avmcu::OwnRelay {
+                        server: std::net::SocketAddr::new(at, r.udp_port),
+                        keys: Arc::new(r.keys()?),
+                        minutes: r.lifetime_minutes,
+                    })
+                }
+                _ => None,
+            };
+            let av = crate::avmcu::Av::start(address, a.ports, own, move |leg| {
+                // The media thread never waits on the core; a full queue drops the report
+                // (the dialog then ends with the conference or the endpoint).
+                let _ = tx.try_send(ToCore::AvFailed(leg));
+            })?;
+            audit::info(&format!(
+                "A/V MCU on: audio, media from {address} (ports {}), relay {}, at most {} legs",
+                a.ports
+                    .map_or("ephemeral".to_string(), |(l, h)| format!("{l}-{h}")),
+                if a.relay { "on" } else { "off" },
+                a.max_legs
+            ));
+            core.with_av(Box::new(av), a.max_legs)
+        }
+        None => core,
+    };
+    // Sources the core has blocked: refused before the TLS handshake (GS++ BER.3.11).
+    let blocked: Blocklist = Arc::new(Mutex::new(HashMap::new()));
+    // Scheduled meetings: written to and loaded from the store; without one they live in
+    // memory only and are lost with the process.
+    let meeting_jobs = match &shared.store {
+        Some(store) => {
+            let (tx, rx) = mpsc::channel(crate::meetings::QUEUE);
+            let retention = cfg.persistent_chat.as_ref().and_then(|p| p.retention());
+            tokio::spawn(crate::meetings::run(
+                store.clone(),
+                rx,
+                core_tx.clone(),
+                shared.status.clone(),
+                chat_key,
+            ));
+            tokio::spawn(crate::meetings::watch(
+                tx.clone(),
+                shared.status.clone(),
+                retention,
+            ));
+            Some(tx)
+        }
+        None => {
+            audit::warn("no [store]: scheduled meetings are kept in memory only");
+            None
+        }
+    };
+    tokio::spawn(core_task(
+        core,
+        acceptor,
+        SharedDirectory(shared.directory.clone()),
+        shared.status.clone(),
+        core_rx,
+        blocked.clone(),
+        meeting_jobs,
+    ));
+    let ticker = core_tx.clone();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_secs(1));
+        loop {
+            t.tick().await;
+            if ticker.send(ToCore::Tick).await.is_err() {
+                return;
+            }
+        }
+    });
+    let slots = Arc::new(Semaphore::new(cfg.limits.max_connections));
+    let mut next: ConnId = 1;
+    let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT: {e}"))?;
+    // Draining (rolling update, maintenance): the deadline once a signal came.
+    let mut drain_until: Option<u64> = None;
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            r = listener.accept() => {
+                let (tcp, peer) = match r {
+                    Ok(v) => v,
+                    Err(e) => { audit::warn(&format!("accept failed: {e}")); continue; }
+                };
+                if is_blocked(&blocked, Source::from(peer.ip()), now()) {
+                    drop(tcp);
+                    continue;
+                }
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    audit::warn("connection limit reached; connection refused");
+                    drop(tcp);
+                    continue;
+                };
+                let conn = next;
+                next = next.saturating_add(1);
+                let tls = tls.clone();
+                let core_tx = core_tx.clone();
+                tokio::spawn(async move {
+                    connection(conn, peer, tcp, tls, core_tx).await;
+                    drop(permit);
+                });
+            }
+            _ = async { tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} } } => {
+                let seconds = cfg.cluster.as_ref().map_or(0, |c| c.drain_seconds);
+                match &drain {
+                    // A second signal while draining stops at once.
+                    Some(m) if seconds > 0 && drain_until.is_none() => {
+                        if let Ok(mut m) = m.lock() {
+                            crate::cluster::report(&m.set_draining(true));
+                        }
+                        audit::info(&format!(
+                            "draining: handing users over to the other nodes (at most {seconds} s)"
+                        ));
+                        drain_until = Some(now().saturating_add(seconds));
+                        if let Ok(mut s) = shared.status.lock() {
+                            s.draining = true;
+                        }
+                    }
+                    _ => {
+                        audit::info("shutting down");
+                        return Ok(());
+                    }
+                }
+            }
+            _ = check.tick(), if drain_until.is_some() => {
+                let left = shared.status.lock().map_or(0, |s| s.registered_endpoints);
+                let others = drain
+                    .as_ref()
+                    .and_then(|m| m.lock().ok().map(|m| !m.map().nodes().is_empty()))
+                    .unwrap_or(false);
+                if drained(left, others, now(), drain_until) {
+                    audit::info(&format!("shutting down after draining ({left} endpoint(s) left)"));
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+/// Draining is over: no endpoint left, nobody to hand over to (no other node up: waiting does
+/// not help), or the time is up.
+fn drained(left: u64, others_up: bool, now: u64, until: Option<u64>) -> bool {
+    left == 0 || !others_up || until.is_some_and(|u| now >= u)
+}
+
+type Blocklist = Arc<Mutex<HashMap<Source, u64>>>;
+
+/// Most blocked sources kept for the accept loop (the core keeps the authoritative state).
+const MAX_BLOCKLIST: usize = 100_000;
+
+fn is_blocked(list: &Blocklist, source: Source, now: u64) -> bool {
+    list.lock()
+        .map(|l| l.get(&source).is_some_and(|until| *until > now))
+        .unwrap_or(false)
+}
+
+fn add_block(list: &Blocklist, source: Source, until: u64, now: u64) {
+    if let Ok(mut l) = list.lock() {
+        if l.len() >= MAX_BLOCKLIST {
+            l.retain(|_, u| *u > now);
+        }
+        if l.len() < MAX_BLOCKLIST {
+            l.insert(source, until);
+        }
+    }
+}
+
+async fn core_task(
+    mut core: Core,
+    mut acceptor: KerberosAcceptor,
+    directory: SharedDirectory,
+    status: Arc<Mutex<Status>>,
+    mut rx: mpsc::Receiver<ToCore>,
+    blocked: Blocklist,
+    meeting_jobs: Option<mpsc::Sender<crate::meetings::Job>>,
+) {
+    let started = now();
+    let mut conns: HashMap<ConnId, ConnHandle> = HashMap::new();
+    let mut rng = OsRandom;
+    while let Some(ev) = rx.recv().await {
+        let outputs = match ev {
+            ToCore::Opened(id, peer, tx, queued) => {
+                let limit = if crate::cluster::is_peer_conn(id) {
+                    MAX_PEER_QUEUED_BYTES
+                } else {
+                    MAX_QUEUED_BYTES
+                };
+                conns.insert(
+                    id,
+                    ConnHandle {
+                        peer,
+                        tx,
+                        queued,
+                        limit,
+                    },
+                );
+                core.on_opened(id, peer.ip(), now())
+            }
+            ToCore::Closed(id) => {
+                conns.remove(&id);
+                core.on_closed(id, now(), &mut rng)
+            }
+            ToCore::Tick => {
+                let t = now();
+                if let Ok(mut l) = blocked.lock() {
+                    l.retain(|_, u| *u > t);
+                }
+                core.tick(t, &mut rng)
+            }
+            ToCore::Cluster(id, msg) => core.on_cluster(id, msg, now(), &mut rng),
+            ToCore::Meetings(records) => {
+                core.load_meetings(records);
+                Vec::new()
+            }
+            ToCore::Rooms(rooms, announce) => {
+                core.load_rooms(rooms);
+                if announce {
+                    core.announce_rooms()
+                } else {
+                    Vec::new()
+                }
+            }
+            ToCore::Chats(chats) => {
+                core.load_chats(chats);
+                Vec::new()
+            }
+            ToCore::AvFailed(leg) => core.av_failed(leg, now(), &mut rng),
+            ToCore::Message(id, msg) => {
+                let mut env = Env {
+                    acceptor: &mut acceptor,
+                    directory: &directory,
+                    rng: &mut rng,
+                };
+                core.on_message(id, &msg, now(), &mut env)
+            }
+        };
+        for o in outputs {
+            match o {
+                Output::Send(id, m) => {
+                    let success = m.status_code().is_some_and(|c| (200..300).contains(&c));
+                    match m.to_bytes() {
+                        Ok(data) => {
+                            let overflow = conns
+                                .get(&id)
+                                .and_then(|h| enqueue(h, data, success).err().map(|o| (h.peer, o)));
+                            if let Some((peer, o)) = overflow {
+                                // A client that does not read in time: dropping the queue's
+                                // sender closes the connection after what is queued (the
+                                // close can no longer be lost in a full queue).
+                                if o != Overflow::Gone {
+                                    audit::warn(&format!(
+                                        "{peer}: send queue full ({o:?}); closing"
+                                    ));
+                                }
+                                conns.remove(&id);
+                            }
+                        }
+                        Err(_) => audit::warn("an outgoing message could not be serialised"),
+                    }
+                }
+                Output::Close(id) => {
+                    // Dropping the sender closes the connection once the queue is written.
+                    conns.remove(&id);
+                }
+                Output::Cluster(id, msg) => {
+                    let frame = commscraft_srv_cluster::proto::encode(&msg);
+                    if frame.len() > commscraft_srv_cluster::proto::MAX_FRAME + 4 {
+                        audit::warn("cluster: presence data too large for one frame; not sent");
+                    } else if let Some(h) = conns.get(&id) {
+                        let len = frame.len();
+                        let room = h.queued.load(Ordering::Acquire).saturating_add(len) <= h.limit;
+                        h.queued.fetch_add(len, Ordering::AcqRel);
+                        if !room || h.tx.try_send(ToConn::Frame(frame)).is_err() {
+                            h.queued.fetch_sub(len, Ordering::AcqRel);
+                            // A node that does not read in time: the link restarts and its
+                            // watches are sent again.
+                            audit::warn("cluster: node link queue full; closing");
+                            conns.remove(&id);
+                        }
+                    }
+                }
+                Output::Persist(p) => {
+                    let queued = meeting_jobs
+                        .as_ref()
+                        .is_none_or(|j| j.try_send(crate::meetings::Job::Change(p)).is_ok());
+                    if !queued {
+                        audit::warn("meetings: store queue full; a change was not written");
+                        if let Ok(mut s) = status.lock() {
+                            s.counters.meeting_store_errors =
+                                s.counters.meeting_store_errors.saturating_add(1);
+                        }
+                    }
+                }
+                Output::RoomsChanged => {
+                    if let Ok(mut s) = status.lock() {
+                        s.rooms_changed_elsewhere = s.rooms_changed_elsewhere.wrapping_add(1);
+                    }
+                }
+                Output::SourceBlocked { source, until } => {
+                    add_block(&blocked, source, until, now());
+                }
+                Output::Audit(a) => {
+                    count(&status, &a);
+                    let peer = audit::conn_of(&a)
+                        .and_then(|c| conns.get(&c))
+                        .map(|h| h.peer);
+                    audit::event(&a, peer);
+                }
+            }
+        }
+        if let Ok(mut s) = status.lock() {
+            s.uptime_seconds = now().saturating_sub(started);
+            s.connections = conns.len() as u64;
+            s.registered_endpoints = core.registrar().len() as u64;
+            s.security_associations = core.authenticator().len() as u64;
+            let (confs, participants) = core.conferences();
+            s.conferences = confs as u64;
+            s.conference_participants = participants as u64;
+            s.av_legs = core.av_legs() as u64;
+            let (rooms, endpoints) = core.rooms();
+            s.chat_rooms = rooms as u64;
+            s.chat_endpoints = endpoints as u64;
+        }
+    }
+}
+
+fn count(status: &Mutex<Status>, a: &AuditEvent) {
+    let Ok(mut s) = status.lock() else { return };
+    let c = &mut s.counters;
+    let n = match a {
+        AuditEvent::SignedIn { .. } => &mut c.sign_ins,
+        AuditEvent::Rejected { .. } => &mut c.rejected,
+        AuditEvent::Blocked { .. } => &mut c.blocked,
+        AuditEvent::Registered { .. } => &mut c.registrations,
+        AuditEvent::Unregistered { .. } => &mut c.unregistrations,
+        AuditEvent::Redirected { .. } => &mut c.redirects,
+        AuditEvent::RelayIssued { .. } => &mut c.relay_tokens,
+        AuditEvent::RelayRefused { .. } => &mut c.relay_refusals,
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Created { .. }) => {
+            &mut c.conferences_created
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Ended { .. }) => {
+            &mut c.conferences_ended
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Refused { .. }) => {
+            &mut c.conference_refusals
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Control { .. }) => {
+            &mut c.conference_controls
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Meeting { .. }) => {
+            &mut c.meeting_changes
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::RoomChanged { .. }) => {
+            &mut c.room_changes
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::ChatRefused { .. }) => {
+            &mut c.chat_refusals
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Av { why: "joined", .. }) => {
+            &mut c.av_joined
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Av {
+            why: "media failed",
+            ..
+        }) => &mut c.av_media_failed,
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Av { why: "hung up", .. }) => {
+            &mut c.av_ended
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::Av { .. }) => &mut c.av_mute_changes,
+    };
+    *n = n.saturating_add(1);
+}
+
+/// Writes bytes to a TLS connection and flushes them: tokio-rustls may keep encrypted bytes
+/// buffered when the socket is full, and without the flush they wait for the next write (found
+/// by the load generator: answers stalled for 30 s until the next message).
+async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> std::io::Result<()> {
+    w.write_all(data).await?;
+    w.flush().await
+}
+
+async fn connection(
+    id: ConnId,
+    peer: SocketAddr,
+    tcp: TcpStream,
+    tls: TlsAcceptor,
+    core: mpsc::Sender<ToCore>,
+) {
+    let _ = tcp.set_nodelay(true);
+    let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            audit::warn(&format!("TLS handshake with {peer} failed: {e}"));
+            return;
+        }
+        Err(_) => {
+            audit::warn(&format!("TLS handshake with {peer} timed out"));
+            return;
+        }
+    };
+    let (tx, mut rx) = mpsc::channel::<ToConn>(QUEUE);
+    let queued = Arc::new(AtomicUsize::new(0));
+    if core
+        .send(ToCore::Opened(id, peer, tx, queued.clone()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut decoder = StreamDecoder::new(Limits::default());
+    // Small on purpose: SIP requests from clients are small, and the decoder's buffer grows in
+    // read-sized steps (memory per connection, docs/capacity.md).
+    let mut buf = vec![0u8; READ_BUFFER];
+    let mut succeeded = false;
+    let connection_deadline = tokio::time::Instant::now() + CONNECTION_TIMER;
+    let idle = tokio::time::sleep(IDLE_TIMER);
+    tokio::pin!(idle);
+    loop {
+        tokio::select! {
+            r = reader.read(&mut buf) => {
+                let n = match r { Ok(0) | Err(_) => break, Ok(n) => n };
+                idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMER);
+                let Some(data) = buf.get(..n) else { break };
+                if decoder.push(data).is_err() { break; }
+                let mut broken = false;
+                loop {
+                    match decoder.next_message() {
+                        Ok(Some(m)) => {
+                            if core.send(ToCore::Message(id, m)).await.is_err() { broken = true; break; }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            audit::warn(&format!("malformed SIP from {peer}: {e:?}; closing"));
+                            broken = true;
+                            break;
+                        }
+                    }
+                }
+                if broken { break; }
+            }
+            m = rx.recv() => {
+                match m {
+                    // Cluster frames never go to a client.
+                    Some(ToConn::Frame(_)) => {}
+                    Some(ToConn::Bytes { data, success }) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMER);
+                        succeeded |= success;
+                        let written = send(&mut writer, &data).await;
+                        queued.fetch_sub(data.len(), Ordering::AcqRel);
+                        if written.is_err() { break; }
+                    }
+                    None => break,
+                }
+            }
+            _ = tokio::time::sleep_until(connection_deadline), if !succeeded => {
+                audit::warn(&format!("{peer}: no successful transaction within 32 s; closing"));
+                break;
+            }
+            _ = &mut idle => {
+                audit::info(&format!("{peer}: idle; closing"));
+                break;
+            }
+        }
+    }
+    let _ = writer.shutdown().await;
+    let _ = core.send(ToCore::Closed(id)).await;
+}
+
+#[cfg(test)]
+mod password_file_tests {
+    use super::password_file_mode_ok;
+
+    #[test]
+    fn a_password_file_may_be_group_readable_but_nothing_more() {
+        for ok in [0o100600, 0o100400, 0o100640, 0o100440] {
+            assert!(password_file_mode_ok(ok), "{ok:o}");
+        }
+        for bad in [0o100660, 0o100604, 0o100644, 0o100650, 0o100601] {
+            assert!(!password_file_mode_ok(bad), "{bad:o}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod queue_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn handle(capacity: usize) -> (ConnHandle, mpsc::Receiver<ToConn>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        let peer: SocketAddr = ([192, 0, 2, 1], 5061).into();
+        (
+            ConnHandle {
+                peer,
+                tx,
+                queued: Arc::new(AtomicUsize::new(0)),
+                limit: MAX_QUEUED_BYTES,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn a_burst_is_queued_whole_and_a_slow_reader_is_closed_not_silently_dropped() {
+        // A presence burst: 500 NOTIFYs of 1.5 KiB fit.
+        let (h, mut rx) = handle(QUEUE);
+        for _ in 0..500 {
+            assert_eq!(enqueue(&h, vec![0; 1536], false), Ok(()));
+        }
+        assert_eq!(h.queued.load(Ordering::Acquire), 500 * 1536);
+        // Beyond the byte bound: refused, nothing half-queued.
+        let (h2, _rx2) = handle(QUEUE);
+        assert_eq!(enqueue(&h2, vec![0; MAX_QUEUED_BYTES], false), Ok(()));
+        assert_eq!(
+            enqueue(&h2, vec![0; 1], false),
+            Err(Overflow::Bytes(MAX_QUEUED_BYTES))
+        );
+        assert_eq!(h2.queued.load(Ordering::Acquire), MAX_QUEUED_BYTES);
+        // A full message queue: refused and the byte count restored.
+        let (h3, mut rx3) = handle(2);
+        assert_eq!(enqueue(&h3, vec![0; 10], false), Ok(()));
+        assert_eq!(enqueue(&h3, vec![0; 10], false), Ok(()));
+        assert_eq!(enqueue(&h3, vec![0; 10], false), Err(Overflow::Messages));
+        assert_eq!(h3.queued.load(Ordering::Acquire), 20);
+        // Every queued message arrives in order.
+        let mut n = 0;
+        while let Ok(ToConn::Bytes { data, .. }) = rx.try_recv() {
+            assert_eq!(data.len(), 1536);
+            n += 1;
+        }
+        assert_eq!(n, 500);
+        // A connection whose task has ended is gone, not full.
+        let (h4, rx4) = handle(4);
+        drop(rx4);
+        assert_eq!(enqueue(&h4, vec![0; 10], false), Err(Overflow::Gone));
+        assert_eq!(h4.queued.load(Ordering::Acquire), 0);
+        // Dropping the sender (the close) ends the reader after what was queued.
+        drop(h3);
+        assert!(matches!(rx3.try_recv(), Ok(ToConn::Bytes { .. })));
+        assert!(matches!(rx3.try_recv(), Ok(ToConn::Bytes { .. })));
+        assert!(rx3.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod send_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+    const CERT: &[u8] = include_bytes!("testdata/test-cert.pem");
+    const KEY: &[u8] = include_bytes!("testdata/test-key.pem");
+    const CA: &[u8] = include_bytes!("testdata/test-ca.pem");
+
+    #[tokio::test]
+    async fn sent_bytes_arrive_without_a_later_write() {
+        let provider = Arc::new(crate::tls::provider());
+        let cert = CertificateDer::from_pem_slice(CERT).unwrap();
+        let key = PrivateKeyDer::from_pem_slice(KEY).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(CA).unwrap())
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        // A small pipe: the writer meets a full "socket" again and again.
+        let (a, b) = tokio::io::duplex(1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let name = ServerName::try_from("localhost").unwrap();
+        let (s, c) = tokio::join!(acceptor.accept(a), connector.connect(name, b));
+        let (mut s, mut c) = (s.unwrap(), c.unwrap());
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let reader = tokio::spawn(async move {
+            let mut got = vec![0u8; 200_000];
+            c.read_exact(&mut got).await.map(|_| got)
+        });
+        for chunk in data.chunks(45_000) {
+            send(&mut s, chunk).await.unwrap();
+        }
+        // Nothing more is written: everything must still arrive.
+        let got = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("bytes stuck in the TLS buffer")
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, data);
+        drop(s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn draining_ends_when_empty_alone_or_late() {
+        use super::drained;
+        assert!(!drained(5, true, 100, Some(160)));
+        assert!(drained(0, true, 100, Some(160)));
+        assert!(drained(5, false, 100, Some(160)));
+        assert!(drained(5, true, 160, Some(160)));
+        assert!(!drained(5, true, 100, None));
+    }
+}

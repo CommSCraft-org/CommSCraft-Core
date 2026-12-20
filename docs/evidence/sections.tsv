@@ -1,0 +1,902 @@
+spec	edition	section	title	page
+MS-OCSPROT	20250520	2.1	Overview	13
+MS-OCSPROT	20250520	2.2	Protocol Summary	17
+MS-OCSPROT	20250520	2.2.1	Directory Protocols	17
+MS-OCSPROT	20250520	2.2.2	Signaling and Control Channel Protocols	18
+MS-OCSPROT	20250520	2.2.3	Media Protocols	21
+MS-OCSPROT	20250520	2.3	Environment	23
+MS-OCSPROT	20250520	2.3.1	Dependencies on This System	23
+MS-OCSPROT	20250520	2.3.2	Dependencies on Other Systems/Components	24
+MS-OCSPROT	20250520	2.4	Assumptions and Preconditions	26
+MS-OCSPROT	20250520	2.5	Use Cases	27
+MS-OCSPROT	20250520	2.5.1	Discover the Server and Establish a Connection	28
+MS-OCSPROT	20250520	2.5.2	Perform Registration and Authentication	28
+MS-OCSPROT	20250520	2.5.3	Perform Client Bootstrap	30
+MS-OCSPROT	20250520	2.5.4	Get an Address Location	32
+MS-OCSPROT	20250520	2.5.5	Perform the Sign-In Process	33
+MS-OCSPROT	20250520	2.5.6	Change Presence Information	33
+MS-OCSPROT	20250520	2.5.7	Download the Address Book	34
+MS-OCSPROT	20250520	2.5.8	Expand a Distribution List	35
+MS-OCSPROT	20250520	2.5.9	Initiate Instant Messaging	36
+MS-OCSPROT	20250520	2.5.10	Add a Contact	37
+MS-OCSPROT	20250520	2.5.11	Use Multiple Endpoints	37
+MS-OCSPROT	20250520	2.5.12	Initiate a Call from a Client	38
+MS-OCSPROT	20250520	2.5.13	Add Video to a Voice Call	41
+MS-OCSPROT	20250520	2.5.14	Accept a Voice Call	43
+MS-OCSPROT	20250520	2.5.15	Terminate a Voice Call	45
+MS-OCSPROT	20250520	2.5.16	Send a Quality of Experience Report	46
+MS-OCSPROT	20250520	2.5.17	Start and Join a Multiparty Audio Conference	47
+MS-OCSPROT	20250520	2.5.18	Subscribe to Conference Events	49
+MS-OCSPROT	20250520	2.5.19	Share a Desktop	50
+MS-OCSPROT	20250520	2.5.20	Share a Whiteboard	52
+MS-OCSPROT	20250520	2.5.21	Join a Chat Room	52
+MS-OCSPROT	20250520	2.6	Versioning, Capability Negotiation, and Extensibility	54
+MS-OCSPROT	20250520	2.6.1	Versioning	54
+MS-OCSPROT	20250520	2.6.2	Extensibility	55
+MS-OCSPROT	20250520	2.7	Error Handling	55
+MS-OCSPROT	20250520	2.8	Coherency Requirements	55
+MS-OCSPROT	20250520	2.9	Security	56
+MS-OCSPROT	20250520	2.9.1	Protocol Security	56
+MS-OCSPROT	20250520	2.10	Additional Considerations	57
+MS-OCSPROT	20250520	3.1	Example 1: Send an Instant Message to a Contact	58
+MS-OCSPROT	20250520	3.2	Example 2: Make a Call from Office Communicator	59
+MS-OCSPROT	20250520	3.3	Example 3: Accept an Inbound Call to Office Communicator	60
+MS-OCSPROT	20250520	3.4	Example 4: Add Video to a Voice Call from Office Communicator	61
+MS-OCSPROT	20250520	3.6	Example 6: Get Current Location, Publish presence	64
+MS-CONMGMT	20250520	2.1	Transport	10
+MS-CONMGMT	20250520	2.2	Message Syntax	10
+MS-CONMGMT	20250520	2.2.1	Ms-Keep-Alive Header Field Syntax	10
+MS-CONMGMT	20250520	2.2.2	keep-alive Message Syntax	12
+MS-CONMGMT	20250520	3.1	SIP Client Details - SIP Outbound Proxy Autodiscovery	13
+MS-CONMGMT	20250520	3.1.1	Abstract Data Model	13
+MS-CONMGMT	20250520	3.1.2	Timers	13
+MS-CONMGMT	20250520	3.1.3	Initialization	13
+MS-CONMGMT	20250520	3.1.4	Higher-Layer Triggered Events	13
+MS-CONMGMT	20250520	3.1.5	Message Processing Events and Sequencing Rules	13
+MS-CONMGMT	20250520	3.1.6	Timer Events	15
+MS-CONMGMT	20250520	3.1.7	Other Local Events	15
+MS-CONMGMT	20250520	3.2	SIP Client Details - TLS Certificate Requirement	15
+MS-CONMGMT	20250520	3.2.1	Abstract Data Model	15
+MS-CONMGMT	20250520	3.2.2	Timers	15
+MS-CONMGMT	20250520	3.2.3	Initialization	15
+MS-CONMGMT	20250520	3.2.4	Higher-Layer Triggered Events	15
+MS-CONMGMT	20250520	3.2.5	Message Processing Events and Sequencing Rules	15
+MS-CONMGMT	20250520	3.2.6	Timer Events	15
+MS-CONMGMT	20250520	3.2.7	Other Local Events	16
+MS-CONMGMT	20250520	3.3	SIP Server Details - TLS Certificate Requirement	16
+MS-CONMGMT	20250520	3.3.1	Abstract Data Model	16
+MS-CONMGMT	20250520	3.3.2	Timers	16
+MS-CONMGMT	20250520	3.3.3	Initialization	16
+MS-CONMGMT	20250520	3.3.4	Higher-Layer Triggered Events	16
+MS-CONMGMT	20250520	3.3.5	Message Processing Events and Sequencing Rules	16
+MS-CONMGMT	20250520	3.3.6	Timer Events	16
+MS-CONMGMT	20250520	3.3.7	Other Local Events	16
+MS-CONMGMT	20250520	3.4	keep-alive Details	16
+MS-CONMGMT	20250520	3.4.1	Abstract Data Model	17
+MS-CONMGMT	20250520	3.4.2	Timers	17
+MS-CONMGMT	20250520	3.4.3	Initialization	17
+MS-CONMGMT	20250520	3.4.4	Higher-Layer Triggered Events	17
+MS-CONMGMT	20250520	3.4.5	Message Processing Events and Sequencing Rules	17
+MS-CONMGMT	20250520	3.4.6	Timer Events	19
+MS-CONMGMT	20250520	3.4.7	Other Local Events	19
+MS-CONMGMT	20250520	3.5	Outbound Proxy Connection Management Details	19
+MS-CONMGMT	20250520	3.5.1	Abstract Data Model	19
+MS-CONMGMT	20250520	3.5.2	Timers	19
+MS-CONMGMT	20250520	3.5.3	Initialization	19
+MS-CONMGMT	20250520	3.5.4	Higher-Layer Triggered Events	20
+MS-CONMGMT	20250520	3.5.5	Message Processing Events and Sequencing Rules	20
+MS-CONMGMT	20250520	3.5.6	Timer Events	20
+MS-CONMGMT	20250520	3.5.7	Other Local Events	20
+MS-SIPRE	20250520	2.1	Transport	20
+MS-SIPRE	20250520	2.2	Message Syntax	20
+MS-SIPRE	20250520	2.2.1	Namespaces	20
+MS-SIPRE	20250520	2.2.2	SIP URI Parameter Extensions	20
+MS-SIPRE	20250520	2.2.3	Syntax of Globally Routable User Agent URI	22
+MS-SIPRE	20250520	2.2.4	Record-Route Header Field Extension	23
+MS-SIPRE	20250520	2.2.5	Contact Header Field Extensions	23
+MS-SIPRE	20250520	2.2.6	Via Header Field Extensions	24
+MS-SIPRE	20250520	2.2.7	From and To Header Field Extensions	25
+MS-SIPRE	20250520	2.2.8	Location Profile Syntax	25
+MS-SIPRE	20250520	2.2.9	Routing Script Preamble Syntax	26
+MS-SIPRE	20250520	2.2.10	Ms-Sensitivity Header Field Syntax	28
+MS-SIPRE	20250520	2.2.11	Ms-Forking Header Field Syntax	28
+MS-SIPRE	20250520	2.2.12	Ms-Correlation-Id Header Field Syntax	28
+MS-SIPRE	20250520	2.2.13	Reason Header Field Extension	28
+MS-SIPRE	20250520	2.2.14	Content-Disposition Header Field Extension	29
+MS-SIPRE	20250520	2.2.15	Extensions for Federation and Public IM Connectivity	29
+MS-SIPRE	20250520	2.2.16	Extensions for Remote Users	29
+MS-SIPRE	20250520	2.2.17	History-Info Header Field extensions	30
+MS-SIPRE	20250520	2.2.18	P-Dialog-Recovery-Action Header Field Syntax	30
+MS-SIPRE	20250520	2.2.19	Option Tag extensions	30
+MS-SIPRE	20250520	2.2.20	Call Context Syntax	31
+MS-SIPRE	20250520	2.2.21	Ms-Call-Info Header Field Syntax	35
+MS-SIPRE	20250520	2.2.22	P-Agent-On-Behalf-Of Header Field Syntax	36
+MS-SIPRE	20250520	2.2.23	E911 Call Syntax	36
+MS-SIPRE	20250520	3.1	Common Details	37
+MS-SIPRE	20250520	3.1.1	Abstract Data Model	37
+MS-SIPRE	20250520	3.1.2	Timers	37
+MS-SIPRE	20250520	3.1.3	Initialization	37
+MS-SIPRE	20250520	3.1.4	Higher-Layer Triggered Events	37
+MS-SIPRE	20250520	3.1.5	Message Processing Events and Sequencing Rules	37
+MS-SIPRE	20250520	3.1.6	Timer Events	37
+MS-SIPRE	20250520	3.1.7	Other Local Events	37
+MS-SIPRE	20250520	3.2	EPID Mechanism Details	37
+MS-SIPRE	20250520	3.2.1	Abstract Data Model	38
+MS-SIPRE	20250520	3.2.2	Timers	38
+MS-SIPRE	20250520	3.2.3	Initialization	38
+MS-SIPRE	20250520	3.2.4	Higher-Layer Triggered Events	38
+MS-SIPRE	20250520	3.2.5	Message Processing Events and Sequencing Rules	39
+MS-SIPRE	20250520	3.2.6	Timer Events	39
+MS-SIPRE	20250520	3.2.7	Other Local Events	40
+MS-SIPRE	20250520	3.3	SIP.INSTANCE Mechanism	40
+MS-SIPRE	20250520	3.3.1	Abstract Data Model	40
+MS-SIPRE	20250520	3.3.2	Timers	40
+MS-SIPRE	20250520	3.3.3	Initialization	40
+MS-SIPRE	20250520	3.3.4	Higher-Layer Triggered Events	41
+MS-SIPRE	20250520	3.3.5	Message Processing Events and Sequencing Rules	41
+MS-SIPRE	20250520	3.3.6	Timer Events	42
+MS-SIPRE	20250520	3.3.7	Other Local Events	42
+MS-SIPRE	20250520	3.4	GRUU Mechanism	42
+MS-SIPRE	20250520	3.4.1	Abstract Data Model	42
+MS-SIPRE	20250520	3.4.2	Timers	42
+MS-SIPRE	20250520	3.4.3	Initialization	42
+MS-SIPRE	20250520	3.4.4	Higher-Layer Triggered Events	43
+MS-SIPRE	20250520	3.4.5	Message Processing Events and Sequencing Rules	43
+MS-SIPRE	20250520	3.4.6	Timer Events	45
+MS-SIPRE	20250520	3.4.7	Other Local Events	45
+MS-SIPRE	20250520	3.5	Firewall and Network Address Translation Traversal Aid Extensions	46
+MS-SIPRE	20250520	3.5.1	Abstract Data Model	46
+MS-SIPRE	20250520	3.5.2	Timers	46
+MS-SIPRE	20250520	3.5.3	Initialization	46
+MS-SIPRE	20250520	3.5.4	Higher-Layer Triggered Events	47
+MS-SIPRE	20250520	3.5.5	Message Processing Events and Sequencing Rules	47
+MS-SIPRE	20250520	3.5.6	Timer Events	48
+MS-SIPRE	20250520	3.5.7	Other Local Events	48
+MS-SIPRE	20250520	3.6.1	Abstract Data Model	49
+MS-SIPRE	20250520	3.6.2	Timers	49
+MS-SIPRE	20250520	3.6.3	Initialization	49
+MS-SIPRE	20250520	3.6.4	Higher-Layer Triggered Events	50
+MS-SIPRE	20250520	3.6.5	Message Processing Events and Sequencing Rules	50
+MS-SIPRE	20250520	3.6.6	Timer Events	50
+MS-SIPRE	20250520	3.6.7	Other Local Events	51
+MS-SIPRE	20250520	3.7.1	Abstract Data Model	51
+MS-SIPRE	20250520	3.7.2	Timers	52
+MS-SIPRE	20250520	3.7.3	Initialization	52
+MS-SIPRE	20250520	3.7.4	Higher-Layer Triggered Events	52
+MS-SIPRE	20250520	3.7.5	Message Processing Events and Sequencing Rules	52
+MS-SIPRE	20250520	3.7.6	Timer Events	55
+MS-SIPRE	20250520	3.7.7	Other Local Events	55
+MS-SIPRE	20250520	3.8	Phone Number Resolution Extensions	55
+MS-SIPRE	20250520	3.8.1	Abstract Data Model	55
+MS-SIPRE	20250520	3.8.2	Timers	56
+MS-SIPRE	20250520	3.8.3	Initialization	56
+MS-SIPRE	20250520	3.8.4	Higher-Layer Triggered Events	56
+MS-SIPRE	20250520	3.8.5	Message Processing Events and Sequencing Rules	56
+MS-SIPRE	20250520	3.8.6	Timer Events	57
+MS-SIPRE	20250520	3.8.7	Other Local Events	57
+MS-SIPRE	20250520	3.9.1	Abstract Data Model	58
+MS-SIPRE	20250520	3.9.2	Timers	58
+MS-SIPRE	20250520	3.9.3	Initialization	59
+MS-SIPRE	20250520	3.9.4	Higher-Layer Triggered Events	59
+MS-SIPRE	20250520	3.9.5	Message Processing Events and Sequencing Rules	59
+MS-SIPRE	20250520	3.9.6	Timer Events	67
+MS-SIPRE	20250520	3.9.7	Other Local Events	68
+MS-SIPRE	20250520	3.10	Extensions for Federation and Public IM Connectivity	68
+MS-SIPRE	20250520	3.10.1	Abstract Data Model	68
+MS-SIPRE	20250520	3.10.2	Timers	70
+MS-SIPRE	20250520	3.10.3	Initialization	70
+MS-SIPRE	20250520	3.10.4	Higher-Layer Triggered Events	70
+MS-SIPRE	20250520	3.10.5	Message Processing Events and Sequencing Rules	70
+MS-SIPRE	20250520	3.10.6	Timer Events	70
+MS-SIPRE	20250520	3.10.7	Other Local Events	70
+MS-SIPRE	20250520	3.11	Extensions for Remote Users	70
+MS-SIPRE	20250520	3.11.1	Abstract Data Model	71
+MS-SIPRE	20250520	3.11.2	Timers	71
+MS-SIPRE	20250520	3.11.3	Initialization	71
+MS-SIPRE	20250520	3.11.4	Higher-Layer Triggered Events	71
+MS-SIPRE	20250520	3.11.5	Message Processing Events and Sequencing Rules	71
+MS-SIPRE	20250520	3.11.6	Timer Events	71
+MS-SIPRE	20250520	3.11.7	Other Local Events	71
+MS-SIPRE	20250520	3.12	Extensions for Logging and Monitoring	72
+MS-SIPRE	20250520	3.12.1	Abstract Data Model	72
+MS-SIPRE	20250520	3.12.2	Timers	72
+MS-SIPRE	20250520	3.12.3	Initialization	72
+MS-SIPRE	20250520	3.12.4	Higher-Layer Triggered Events	72
+MS-SIPRE	20250520	3.12.5	Message Processing Events and Sequencing Rules	72
+MS-SIPRE	20250520	3.12.6	Timer Events	73
+MS-SIPRE	20250520	3.12.7	Other Local Events	73
+MS-SIPRE	20250520	3.13	Extensions for Call Context	73
+MS-SIPRE	20250520	3.13.1	Abstract Data Model	73
+MS-SIPRE	20250520	3.13.2	Timers	73
+MS-SIPRE	20250520	3.13.3	Initialization	73
+MS-SIPRE	20250520	3.13.4	Higher-Layer Triggered Events	74
+MS-SIPRE	20250520	3.13.5	Message Processing Events and Sequencing Rules	74
+MS-SIPRE	20250520	3.13.6	Timer Events	75
+MS-SIPRE	20250520	3.13.7	Other Local Events	75
+MS-SIPRE	20250520	3.14	Safe Call Transfer Extension	75
+MS-SIPRE	20250520	3.14.1	Abstract Data Model	75
+MS-SIPRE	20250520	3.14.2	Timers	76
+MS-SIPRE	20250520	3.14.3	Initialization	76
+MS-SIPRE	20250520	3.14.4	Higher-Layer Triggered Events	76
+MS-SIPRE	20250520	3.14.5	Message Processing Events and Sequencing Rules	76
+MS-SIPRE	20250520	3.14.6	Timer Events	76
+MS-SIPRE	20250520	3.14.7	Other Local Events	76
+MS-SIPRE	20250520	3.15	Extensions for ICE SDP Interworking and Multipart MIME Support	76
+MS-SIPRE	20250520	3.15.1	Abstract Data Model	76
+MS-SIPRE	20250520	3.15.2	Timers	76
+MS-SIPRE	20250520	3.15.3	Initialization	77
+MS-SIPRE	20250520	3.15.4	Higher-Layer Triggered Events	77
+MS-SIPRE	20250520	3.15.5	Message Processing Events and Sequencing Rules	77
+MS-SIPRE	20250520	3.15.6	Timer Events	78
+MS-SIPRE	20250520	3.15.7	Other Local Events	78
+MS-SIPRE	20250520	3.16	Extensions for Agent Anonymity	78
+MS-SIPRE	20250520	3.16.1	Abstract Data Model	78
+MS-SIPRE	20250520	3.16.2	Timers	78
+MS-SIPRE	20250520	3.16.3	Initialization	79
+MS-SIPRE	20250520	3.16.4	Higher-Layer Triggered Events	79
+MS-SIPRE	20250520	3.16.5	Message Processing Events and Sequencing Rules	79
+MS-SIPRE	20250520	3.16.6	Timer Events	79
+MS-SIPRE	20250520	3.16.7	Other Local Events	79
+MS-SIPRE	20250520	3.17	E911 Message Processing	79
+MS-SIPRE	20250520	3.17.1	Abstract Data Model	79
+MS-SIPRE	20250520	3.17.2	Timers	79
+MS-SIPRE	20250520	3.17.3	Initialization	79
+MS-SIPRE	20250520	3.17.4	Higher-Layer Triggered Events	80
+MS-SIPRE	20250520	3.17.5	Message Processing Events and Sequencing Rules	80
+MS-SIPRE	20250520	3.17.6	Timer Events	80
+MS-SIPRE	20250520	3.17.7	Other Local Events	80
+MS-SIPAE	20250520	2.1	Transport	13
+MS-SIPAE	20250520	2.2	Message Syntax	13
+MS-SIPAE	20250520	2.2.1	WWW-Authenticate and Proxy-Authenticate Response Header Fields	13
+MS-SIPAE	20250520	2.2.2	Authentication-Info and Proxy-Authentication-Info Header Fields	14
+MS-SIPAE	20250520	2.2.3	Authorization and Proxy-Authorization Header Fields	15
+MS-SIPAE	20250520	2.2.4	Endpoint Identification Extensions	15
+MS-SIPAE	20250520	2.2.5	Referred-By Header Field Extensions	16
+MS-SIPAE	20250520	2.2.6	p-session-on-behalf-of Header Field Syntax	16
+MS-SIPAE	20250520	3.1	Protocol Overview	17
+MS-SIPAE	20250520	3.1.1	Abstract Data Model	18
+MS-SIPAE	20250520	3.1.2	Timers	19
+MS-SIPAE	20250520	3.1.3	Initialization	19
+MS-SIPAE	20250520	3.1.4	Higher-Layer Triggered Events	19
+MS-SIPAE	20250520	3.1.5	Message Processing Events and Sequencing Rules	19
+MS-SIPAE	20250520	3.1.6	Timer Events	19
+MS-SIPAE	20250520	3.1.7	Other Local Events	19
+MS-SIPAE	20250520	3.2	SIP Client Details	19
+MS-SIPAE	20250520	3.2.1	Abstract Data Model	19
+MS-SIPAE	20250520	3.2.2	Timers	20
+MS-SIPAE	20250520	3.2.3	Initialization	20
+MS-SIPAE	20250520	3.2.4	Higher-Layer Triggered Events	21
+MS-SIPAE	20250520	3.2.5	Message Processing Events and Sequencing Rules	24
+MS-SIPAE	20250520	3.2.6	Timer Events	29
+MS-SIPAE	20250520	3.2.7	Other Local Events	29
+MS-SIPAE	20250520	3.3	SIP Server Details	29
+MS-SIPAE	20250520	3.3.1	Abstract Data Model	29
+MS-SIPAE	20250520	3.3.2	Timers	30
+MS-SIPAE	20250520	3.3.3	Initialization	31
+MS-SIPAE	20250520	3.3.4	Higher-Layer Triggered Events	31
+MS-SIPAE	20250520	3.3.5	Message Processing Events and Sequencing Rules	33
+MS-SIPAE	20250520	3.3.6	Timer Events	40
+MS-SIPAE	20250520	3.3.7	Other Local Events	40
+MS-SIPREGE	20250520	2.1	Transport	14
+MS-SIPREGE	20250520	2.2	Message Syntax	14
+MS-SIPREGE	20250520	2.2.1	Extensions to REGISTER Requests and Responses	14
+MS-SIPREGE	20250520	2.2.2	In-band Provisioning Messages	19
+MS-SIPREGE	20250520	3.1	Basic Registration	74
+MS-SIPREGE	20250520	3.1.1	Client Role	74
+MS-SIPREGE	20250520	3.1.2	Server Role	77
+MS-SIPREGE	20250520	3.2	Removing a Binding from the Registrar	80
+MS-SIPREGE	20250520	3.2.1	Client Role	80
+MS-SIPREGE	20250520	3.2.2	Server Role	81
+MS-SIPREGE	20250520	3.3	Obtaining Provisioning Information	82
+MS-SIPREGE	20250520	3.3.1	Client Role	82
+MS-SIPREGE	20250520	3.3.2	Server Role	83
+MS-SIPREGE	20250520	3.4	Automatically Updating Client to a Server Compatible Version	84
+MS-SIPREGE	20250520	3.4.1	Client Role	84
+MS-SIPREGE	20250520	3.4.2	Server Role	88
+MS-SIPREGE	20250520	3.5	Notifying the Client of Survivable Mode	92
+MS-SIPREGE	20250520	3.5.1	Server Role	92
+MS-PRES	20250520	2.1	Transport	30
+MS-PRES	20250520	2.2	Message Syntax	30
+MS-PRES	20250520	2.2.1	SIP-Based Active Directory Search	31
+MS-PRES	20250520	2.2.2	Enhanced Presence Messages	32
+MS-PRES	20250520	3.1	Directory Search Request Details	86
+MS-PRES	20250520	3.1.1	Abstract Data Model	86
+MS-PRES	20250520	3.1.2	Timers	86
+MS-PRES	20250520	3.1.3	Initialization	86
+MS-PRES	20250520	3.1.4	Higher-Layer Triggered Events	86
+MS-PRES	20250520	3.1.5	Message Processing Events and Sequencing Rules	86
+MS-PRES	20250520	3.1.6	Timer Events	87
+MS-PRES	20250520	3.1.7	Other Local Events	88
+MS-PRES	20250520	3.2	Enhanced Presence Publication Details	88
+MS-PRES	20250520	3.2.1	Abstract Data Model	88
+MS-PRES	20250520	3.2.2	Timers	89
+MS-PRES	20250520	3.2.3	Initialization	89
+MS-PRES	20250520	3.2.4	Higher-Layer Triggered Events	89
+MS-PRES	20250520	3.2.5	Message Processing Events and Sequencing Rules	89
+MS-PRES	20250520	3.2.6	Timer Events	94
+MS-PRES	20250520	3.2.7	Other Local Events	95
+MS-PRES	20250520	3.3	Enhanced Presence Self Subscription Details	96
+MS-PRES	20250520	3.3.1	Abstract Data Model	96
+MS-PRES	20250520	3.3.2	Timers	96
+MS-PRES	20250520	3.3.3	Initialization	96
+MS-PRES	20250520	3.3.4	Higher-Layer Triggered Events	96
+MS-PRES	20250520	3.3.5	Message Processing Events and Sequencing Rules	96
+MS-PRES	20250520	3.3.6	Timer Events	98
+MS-PRES	20250520	3.3.7	Other Local Events	98
+MS-PRES	20250520	3.4	Enhanced Presence Category Subscription Details	98
+MS-PRES	20250520	3.4.1	Abstract Data Model	98
+MS-PRES	20250520	3.4.2	Timers	98
+MS-PRES	20250520	3.4.3	Initialization	98
+MS-PRES	20250520	3.4.4	Higher-Layer Triggered Events	98
+MS-PRES	20250520	3.4.5	Message Processing Events and Sequencing Rules	98
+MS-PRES	20250520	3.4.6	Timer Events	104
+MS-PRES	20250520	3.4.7	Other Local Events	104
+MS-PRES	20250520	3.5	Enhanced Presence Container Management Details	104
+MS-PRES	20250520	3.5.1	Abstract Data Model	104
+MS-PRES	20250520	3.5.2	Timers	105
+MS-PRES	20250520	3.5.3	Initialization	105
+MS-PRES	20250520	3.5.4	Higher-Layer Triggered Events	105
+MS-PRES	20250520	3.5.5	Message Processing Events and Sequencing Rules	105
+MS-PRES	20250520	3.5.6	Timer Events	107
+MS-PRES	20250520	3.5.7	Other Local Events	107
+MS-PRES	20250520	3.6	Enhanced Presence Subscriber Management Details	107
+MS-PRES	20250520	3.6.1	Abstract Data Model	107
+MS-PRES	20250520	3.6.2	Timers	107
+MS-PRES	20250520	3.6.3	Initialization	107
+MS-PRES	20250520	3.6.4	Higher-Layer Triggered Events	108
+MS-PRES	20250520	3.6.5	Message Processing Events and Sequencing Rules	108
+MS-PRES	20250520	3.6.6	Timer Events	109
+MS-PRES	20250520	3.6.7	Other Local Events	109
+MS-PRES	20250520	3.7	Enhanced Presence and MSRTC/PIDF Subscriptions Details	110
+MS-PRES	20250520	3.7.1	Abstract Data Model	110
+MS-PRES	20250520	3.7.2	Timers	110
+MS-PRES	20250520	3.7.3	Initialization	110
+MS-PRES	20250520	3.7.4	Higher-Layer Triggered Events	110
+MS-PRES	20250520	3.7.5	Message Processing Events and Sequencing Rules	110
+MS-PRES	20250520	3.7.6	Timer Events	114
+MS-PRES	20250520	3.7.7	Other Local Events	114
+MS-PRES	20250520	3.8	Enhanced Presence Aggregation Details	114
+MS-PRES	20250520	3.8.1	Abstract Data Model	115
+MS-PRES	20250520	3.8.2	Timers	116
+MS-PRES	20250520	3.8.3	Initialization	116
+MS-PRES	20250520	3.8.4	Higher-Layer Triggered Events	116
+MS-PRES	20250520	3.8.5	Message Processing Events and Sequencing Rules	116
+MS-PRES	20250520	3.8.6	Timer Events	131
+MS-PRES	20250520	3.8.7	Other Local Events	131
+MS-PRES	20250520	3.9	Delegate Management Details	131
+MS-PRES	20250520	3.9.1	Abstract Data Model	131
+MS-PRES	20250520	3.9.2	Timers	131
+MS-PRES	20250520	3.9.3	Initialization	131
+MS-PRES	20250520	3.9.4	Higher-Layer Triggered Events	131
+MS-PRES	20250520	3.9.5	Message Processing Events and Sequencing Rules	131
+MS-PRES	20250520	3.9.6	Timer Events	133
+MS-PRES	20250520	3.9.7	Other Local Events	133
+MS-PRES	20250520	3.10	Unified Contact Store Details	133
+MS-PRES	20250520	3.10.1	Abstract Data Model	133
+MS-PRES	20250520	3.10.2	Timers	133
+MS-PRES	20250520	3.10.3	Initialization	134
+MS-PRES	20250520	3.10.4	Higher-Layer Triggered Events	134
+MS-PRES	20250520	3.10.5	Timer Events	134
+MS-PRES	20250520	3.10.6	Other Local Events	134
+MS-OCDISCWS	20250520	2.1	Transport	8
+MS-OCDISCWS	20250520	2.2	Message Syntax	8
+MS-OCDISCWS	20250520	2.2.1	Namespaces	8
+MS-OCDISCWS	20250520	2.2.2	Custom HTTP Headers	8
+MS-OCDISCWS	20250520	2.2.3	Common URI Parameters	9
+MS-OCDISCWS	20250520	2.2.4	Complex Types	9
+MS-OCDISCWS	20250520	2.2.5	Attributes	15
+MS-OCDISCWS	20250520	3.1	Server Details	18
+MS-OCDISCWS	20250520	3.1.1	Abstract Data Model	18
+MS-OCDISCWS	20250520	3.1.2	Timers	18
+MS-OCDISCWS	20250520	3.1.3	Initialization	18
+MS-OCDISCWS	20250520	3.1.4	Higher-Layer Triggered Events	18
+MS-OCDISCWS	20250520	3.1.5	Message Processing Events and Sequencing Rules	18
+MS-OCDISCWS	20250520	3.1.6	Timer Events	22
+MS-OCDISCWS	20250520	3.1.7	Other Local Events	22
+MS-OCDISCWS	20250520	3.2	Client Details	22
+MS-OCDISCWS	20250520	3.2.1	Abstract Data Model	22
+MS-OCDISCWS	20250520	3.2.2	Timers	23
+MS-OCDISCWS	20250520	3.2.3	Initialization	23
+MS-OCDISCWS	20250520	3.2.4	Higher-Layer Triggered Events	23
+MS-OCDISCWS	20250520	3.2.5	Message Processing Events and Sequencing Rules	23
+MS-OCDISCWS	20250520	3.2.6	Timer Events	23
+MS-OCDISCWS	20250520	3.2.7	Other Local Events	23
+MS-OCAUTHWS	20250520	2.1	Transport	19
+MS-OCAUTHWS	20250520	2.2	Common Message Syntax	19
+MS-OCAUTHWS	20250520	2.2.1	Namespaces	19
+MS-OCAUTHWS	20250520	2.2.2	Messages	20
+MS-OCAUTHWS	20250520	2.2.3	Elements	20
+MS-OCAUTHWS	20250520	2.2.4	Complex Types	20
+MS-OCAUTHWS	20250520	2.2.5	Simple Types	22
+MS-OCAUTHWS	20250520	2.2.6	Attributes	23
+MS-OCAUTHWS	20250520	2.2.7	Groups	23
+MS-OCAUTHWS	20250520	2.2.8	Attribute Groups	23
+MS-OCAUTHWS	20250520	3.1	Certificate Provisioning Service Server Details	24
+MS-OCAUTHWS	20250520	3.1.1	Abstract Data Model	24
+MS-OCAUTHWS	20250520	3.1.2	Timers	24
+MS-OCAUTHWS	20250520	3.1.3	Initialization	24
+MS-OCAUTHWS	20250520	3.1.4	Message Processing Events and Sequencing Rules	24
+MS-OCAUTHWS	20250520	3.1.5	Timer Events	31
+MS-OCAUTHWS	20250520	3.1.6	Other Local Events	31
+MS-OCAUTHWS	20250520	3.2	Web Ticket Service Server Details	31
+MS-OCAUTHWS	20250520	3.2.1	Abstract Data Model	33
+MS-OCAUTHWS	20250520	3.2.2	Timers	33
+MS-OCAUTHWS	20250520	3.2.3	Initialization	33
+MS-OCAUTHWS	20250520	3.2.4	Message Processing Events and Sequencing Rules	33
+MS-OCAUTHWS	20250520	3.2.5	Timer Events	38
+MS-OCAUTHWS	20250520	3.2.6	Other Local Events	38
+MS-OCAUTHWS	20250520	3.3	Authentication Broker Service Server Details	38
+MS-OCAUTHWS	20250520	3.3.1	Abstract Data Model	39
+MS-OCAUTHWS	20250520	3.3.2	Timers	40
+MS-OCAUTHWS	20250520	3.3.3	Initialization	40
+MS-OCAUTHWS	20250520	3.3.4	Message Processing Events and Sequencing Rules	40
+MS-OCAUTHWS	20250520	3.3.5	Timer Events	59
+MS-OCAUTHWS	20250520	3.3.6	Other Local Events	59
+MS-DLX	20250520	2.1	Transport	12
+MS-DLX	20250520	2.2	Common Message Syntax	12
+MS-DLX	20250520	2.2.1	Namespaces	12
+MS-DLX	20250520	2.2.2	Messages	12
+MS-DLX	20250520	2.2.3	Elements	12
+MS-DLX	20250520	2.2.4	Complex Types	13
+MS-DLX	20250520	2.2.5	Simple Types	13
+MS-DLX	20250520	2.2.6	Attributes	14
+MS-DLX	20250520	2.2.7	Groups	14
+MS-DLX	20250520	2.2.8	Attribute Groups	14
+MS-DLX	20250520	2.2.9	Common Data Structures	14
+MS-DLX	20250520	3.1	Server Details	15
+MS-DLX	20250520	3.1.1	Abstract Data Model	15
+MS-DLX	20250520	3.1.2	Timers	16
+MS-DLX	20250520	3.1.3	Initialization	16
+MS-DLX	20250520	3.1.4	Message Processing Events and Sequencing Rules	16
+MS-DLX	20250520	3.1.5	Timer Events	41
+MS-DLX	20250520	3.1.6	Other Local Events	41
+MS-ABS	20250520	2.1	Address Book File Enumeration Tables	14
+MS-ABS	20250520	2.1.1	ABF_ATTRIBUTE_FLAGS Enumeration	14
+MS-ABS	20250520	2.1.2	ABF_ATTRIBUTE_TYPE Enumeration	15
+MS-ABS	20250520	2.1.3	ABF_ATTRIBUTE_NORMALIZATION_CONTROL Enumeration	16
+MS-ABS	20250520	2.1.4	ABF_ATTRIBUTE_CLIENT_FIELD Enumeration	16
+MS-ABS	20250520	2.2	Address Book File Structures	17
+MS-ABS	20250520	2.2.1	COMPRESSED_BLOCK Structure	17
+MS-ABS	20250520	2.2.2	COMPRESSED_BLOCK_HEADER Structure	18
+MS-ABS	20250520	2.2.3	ABF_FULL_HEADER Structure	18
+MS-ABS	20250520	2.2.4	ABF_DELTA_HEADER Structure	19
+MS-ABS	20250520	2.2.5	ABF_NORMALIZATION_RULES Structure	20
+MS-ABS	20250520	2.2.6	ABF_ATTRIBUTES Structure	21
+MS-ABS	20250520	2.2.7	ABF_ATTRIBUTE Structure	21
+MS-ABS	20250520	2.2.8	ABF_CONTACTS Structure	21
+MS-ABS	20250520	2.2.9	ABF_DELETED_CONTACTS Structure	22
+MS-ABS	20250520	2.2.10	ABF_CONTACT Structure	22
+MS-ABS	20250520	2.2.11	ABF_CONTACT_ATTRIBUTE Structure	22
+MS-ABS	20250520	2.2.12	ABF_FULL_TRAILER Structure	23
+MS-ABS	20250520	2.2.13	ABF_DELTA_TRAILER Structure	23
+MS-ABS	20250520	2.2.14	ABF_TRAILER_LENGTH Structure	24
+MS-ABS	20250520	2.2.15	ABF_CONTACTS_CHANGES Structure	24
+MS-ABS	20250520	2.2.16	ABF_CONTACT_CHANGES Structure	24
+MS-ABS	20250520	3.1	Address Book File	26
+MS-ABS	20250520	3.1.1	ABF_DELTA_HEADER	32
+MS-ABS	20250520	3.1.2	ABF_NORMALIZATION_RULES	33
+MS-ABS	20250520	3.1.3	Attribute Structure	35
+MS-ABS	20250520	3.1.4	ABSUser1 Contact	46
+MS-ABS	20250520	3.1.5	ABSUser5 Contact	52
+MS-ABS	20250520	3.1.6	ABSUser2 Contact	55
+MS-ABS	20250520	3.1.7	ABF_CONTACT	57
+MS-ABS	20250520	3.1.8	ABF_DELTA_TRAILER	58
+MS-ABS	20250520	3.1.9	ABF_TRAILER_LENGTH	59
+MS-ABS	20250520	3.2	Compressed Address Book File	59
+MS-ABS	20250520	3.3	COMPRESSED_BLOCK_HEADER	60
+MS-CONFBAS	20250520	2.1	Transport	22
+MS-CONFBAS	20250520	2.1.1	HTTP Transport	22
+MS-CONFBAS	20250520	2.1.2	SIP Transport	22
+MS-CONFBAS	20250520	2.2	Message Syntax	22
+MS-CONFBAS	20250520	2.2.1	Focus Signaling Messages	22
+MS-CONFBAS	20250520	2.2.2	Focus Subscription Messages	24
+MS-CONFBAS	20250520	2.2.3	C3P Request and Response Document Formats	35
+MS-CONFBAS	20250520	2.2.4	Conference Roster Document Format	51
+MS-CONFBAS	20250520	2.2.5	MCU Conference Roster Document Format	54
+MS-CONFBAS	20250520	2.2.6	HTTP Request and Response	54
+MS-CONFBAS	20250520	3.1	Conference Activation and Deactivation Details	83
+MS-CONFBAS	20250520	3.1.1	Abstract Data Model	83
+MS-CONFBAS	20250520	3.1.2	Timers	83
+MS-CONFBAS	20250520	3.1.3	Initialization	83
+MS-CONFBAS	20250520	3.1.4	Higher-Layer Triggered Events	83
+MS-CONFBAS	20250520	3.1.5	Message Processing Events and Sequencing Rules	84
+MS-CONFBAS	20250520	3.1.6	Timer Events	84
+MS-CONFBAS	20250520	3.1.7	Other Local Events	84
+MS-CONFBAS	20250520	3.2	Joining and Leaving a Conference Details	84
+MS-CONFBAS	20250520	3.2.1	Abstract Data Model	86
+MS-CONFBAS	20250520	3.2.2	Timers	86
+MS-CONFBAS	20250520	3.2.3	Initialization	86
+MS-CONFBAS	20250520	3.2.4	Higher-Layer Triggered Events	86
+MS-CONFBAS	20250520	3.2.5	Message Processing Events and Sequencing Rules	88
+MS-CONFBAS	20250520	3.2.6	Timer Events	89
+MS-CONFBAS	20250520	3.2.7	Other Local Events	89
+MS-CONFBAS	20250520	3.3	Endorsing a Participant in a Conference Details	89
+MS-CONFBAS	20250520	3.3.1	Abstract Data Model	90
+MS-CONFBAS	20250520	3.3.2	Timers	90
+MS-CONFBAS	20250520	3.3.3	Initialization	90
+MS-CONFBAS	20250520	3.3.4	Higher-Layer Triggered Events	90
+MS-CONFBAS	20250520	3.3.5	Message Processing Events and Sequencing Rules	91
+MS-CONFBAS	20250520	3.3.6	Timer Events	92
+MS-CONFBAS	20250520	3.3.7	Other Local Events	92
+MS-CONFBAS	20250520	3.4	Conference Subscriptions and Notifications Details	92
+MS-CONFBAS	20250520	3.4.1	Abstract Data Model	93
+MS-CONFBAS	20250520	3.4.2	Timers	94
+MS-CONFBAS	20250520	3.4.3	Initialization	94
+MS-CONFBAS	20250520	3.4.4	Higher-Layer Triggered Events	94
+MS-CONFBAS	20250520	3.4.5	Message Processing Events and Sequencing Rules	96
+MS-CONFBAS	20250520	3.4.6	Timer Events	97
+MS-CONFBAS	20250520	3.4.7	Other Local Events	97
+MS-CONFBAS	20250520	3.5	Common Conference Control Details	98
+MS-CONFBAS	20250520	3.5.1	Abstract Data Model	99
+MS-CONFBAS	20250520	3.5.2	Timers	99
+MS-CONFBAS	20250520	3.5.3	Initialization	100
+MS-CONFBAS	20250520	3.5.4	Higher-Layer Triggered Events	100
+MS-CONFBAS	20250520	3.5.5	Message Processing Events and Sequencing Rules	102
+MS-CONFBAS	20250520	3.5.6	Timer Events	104
+MS-CONFBAS	20250520	3.5.7	Other Local Events	104
+MS-CONFBAS	20250520	3.6	Conference Control – modifyConferenceLock Command Details	104
+MS-CONFBAS	20250520	3.6.1	Abstract Data Model	104
+MS-CONFBAS	20250520	3.6.2	Timers	105
+MS-CONFBAS	20250520	3.6.3	Initialization	105
+MS-CONFBAS	20250520	3.6.4	Higher-Layer Triggered Events	105
+MS-CONFBAS	20250520	3.6.5	Message Processing Events and Sequencing Rules	105
+MS-CONFBAS	20250520	3.6.6	Timer Events	105
+MS-CONFBAS	20250520	3.6.7	Other Local Events	105
+MS-CONFBAS	20250520	3.7	Conference Control – modifyUserRoles Command Details	105
+MS-CONFBAS	20250520	3.7.1	Abstract Data Model	105
+MS-CONFBAS	20250520	3.7.2	Timers	106
+MS-CONFBAS	20250520	3.7.3	Initialization	106
+MS-CONFBAS	20250520	3.7.4	Higher-Layer Triggered Events	106
+MS-CONFBAS	20250520	3.7.5	Message Processing Events and Sequencing Rules	106
+MS-CONFBAS	20250520	3.7.6	Timer Events	106
+MS-CONFBAS	20250520	3.7.7	Other Local Events	106
+MS-CONFBAS	20250520	3.8	Conference Control – deleteUser Command Details	106
+MS-CONFBAS	20250520	3.8.1	Abstract Data Model	106
+MS-CONFBAS	20250520	3.8.2	Timers	106
+MS-CONFBAS	20250520	3.8.3	Initialization	106
+MS-CONFBAS	20250520	3.8.4	Higher-Layer Triggered Events	106
+MS-CONFBAS	20250520	3.8.5	Message Processing Events and Sequencing Rules	107
+MS-CONFBAS	20250520	3.8.6	Timer Events	107
+MS-CONFBAS	20250520	3.8.7	Other Local Events	107
+MS-CONFBAS	20250520	3.9	Conference Control – deleteConference Command Details	107
+MS-CONFBAS	20250520	3.9.1	Abstract Data Model	107
+MS-CONFBAS	20250520	3.9.2	Timers	108
+MS-CONFBAS	20250520	3.9.3	Initialization	108
+MS-CONFBAS	20250520	3.9.4	Higher-Layer Triggered Events	108
+MS-CONFBAS	20250520	3.9.5	Message Processing Events and Sequencing Rules	108
+MS-CONFBAS	20250520	3.9.6	Timer Events	108
+MS-CONFBAS	20250520	3.9.7	Other Local Events	108
+MS-CONFBAS	20250520	3.10	Conference Control – addUser Dial-out Command Details	108
+MS-CONFBAS	20250520	3.10.1	Abstract Data Model	109
+MS-CONFBAS	20250520	3.10.2	Timers	109
+MS-CONFBAS	20250520	3.10.3	Initialization	109
+MS-CONFBAS	20250520	3.10.4	Higher-Layer Triggered Events	109
+MS-CONFBAS	20250520	3.10.5	Message Processing Events and Sequencing Rules	110
+MS-CONFBAS	20250520	3.10.6	Timer Events	110
+MS-CONFBAS	20250520	3.10.7	Other Local Events	110
+MS-CONFBAS	20250520	3.11	Conference Control – addUser Dial-in Command Details	110
+MS-CONFBAS	20250520	3.11.1	Abstract Data Model	112
+MS-CONFBAS	20250520	3.11.2	Timers	112
+MS-CONFBAS	20250520	3.11.3	Initialization	112
+MS-CONFBAS	20250520	3.11.4	Higher-Layer Triggered Events	112
+MS-CONFBAS	20250520	3.11.5	Message Processing Events and Sequencing Rules	112
+MS-CONFBAS	20250520	3.11.6	Timer Events	113
+MS-CONFBAS	20250520	3.11.7	Other Local Events	113
+MS-CONFBAS	20250520	3.12	Conference Control – getConference Command Details	113
+MS-CONFBAS	20250520	3.12.1	Abstract Data Model	113
+MS-CONFBAS	20250520	3.12.2	Timers	113
+MS-CONFBAS	20250520	3.12.3	Initialization	114
+MS-CONFBAS	20250520	3.12.4	Higher-Layer Triggered Events	114
+MS-CONFBAS	20250520	3.12.5	Message Processing Events and Sequencing Rules	114
+MS-CONFBAS	20250520	3.12.6	Timer Events	114
+MS-CONFBAS	20250520	3.12.7	Other Local Events	114
+MS-CONFBAS	20250520	3.13	Conference Control – modifyEndpoint Command Details	114
+MS-CONFBAS	20250520	3.13.1	Abstract Data Model	115
+MS-CONFBAS	20250520	3.13.2	Timers	115
+MS-CONFBAS	20250520	3.13.3	Initialization	115
+MS-CONFBAS	20250520	3.13.4	Higher-Layer Triggered Events	115
+MS-CONFBAS	20250520	3.13.5	Message Processing Events and Sequencing Rules	115
+MS-CONFBAS	20250520	3.13.6	Timer Events	115
+MS-CONFBAS	20250520	3.13.7	Other Local Events	115
+MS-CONFBAS	20250520	3.14	Conference Control – setLobbyAccess Command Details	115
+MS-CONFBAS	20250520	3.14.1	Abstract Data Model	115
+MS-CONFBAS	20250520	3.14.2	Timers	115
+MS-CONFBAS	20250520	3.14.3	Initialization	116
+MS-CONFBAS	20250520	3.14.4	Higher-Layer Triggered Events	116
+MS-CONFBAS	20250520	3.14.5	Message Processing Events and Sequencing Rules	116
+MS-CONFBAS	20250520	3.14.6	Timer Events	117
+MS-CONFBAS	20250520	3.14.7	Other Local Events	117
+MS-CONFBAS	20250520	3.15	Conference Control – modifyConference Command Details	117
+MS-CONFBAS	20250520	3.15.1	Abstract Data Model	117
+MS-CONFBAS	20250520	3.15.2	Timers	117
+MS-CONFBAS	20250520	3.15.3	Initialization	117
+MS-CONFBAS	20250520	3.15.4	Higher-Layer Triggered Events	117
+MS-CONFBAS	20250520	3.15.5	Message Processing Events and Sequencing Rules	117
+MS-CONFBAS	20250520	3.15.6	Timer Events	117
+MS-CONFBAS	20250520	3.15.7	Other Local Events	117
+MS-CONFPRO	20250520	2.1	Transport	11
+MS-CONFPRO	20250520	2.2	Message Syntax	11
+MS-CONFPRO	20250520	2.2.1	Conference Data Model	12
+MS-CONFPRO	20250520	2.2.2	Requests	19
+MS-CONFPRO	20250520	2.2.3	Responses	22
+MS-CONFPRO	20250520	3.1	Client Details	32
+MS-CONFPRO	20250520	3.1.1	Abstract Data Model	32
+MS-CONFPRO	20250520	3.1.2	Timers	32
+MS-CONFPRO	20250520	3.1.3	Initialization	32
+MS-CONFPRO	20250520	3.1.4	Higher-Layer Triggered Events	32
+MS-CONFPRO	20250520	3.1.5	Message Processing Events and Sequencing Rules	34
+MS-CONFPRO	20250520	3.1.6	Timer Events	36
+MS-CONFPRO	20250520	3.1.7	Other Local Events	37
+MS-CONFPRO	20250520	3.2	Focus Factory Details	37
+MS-CONFPRO	20250520	3.2.1	Abstract Data Model	37
+MS-CONFPRO	20250520	3.2.2	Timers	37
+MS-CONFPRO	20250520	3.2.3	Initialization	37
+MS-CONFPRO	20250520	3.2.4	Higher-Layer Triggered Events	38
+MS-CONFPRO	20250520	3.2.5	Message Processing Events and Sequencing Rules	38
+MS-CONFPRO	20250520	3.2.6	Timer Events	40
+MS-CONFPRO	20250520	3.2.7	Other Local Events	40
+MS-CONFIM	20250520	2.1	Transport	12
+MS-CONFIM	20250520	2.2	Message Syntax	12
+MS-CONFIM	20250520	2.2.1	IM Endpoint Capabilities Schema	12
+MS-CONFIM	20250520	2.2.2	Instant Message Delivery Notification (IMDN) Schema	13
+MS-CONFIM	20250520	2.2.3	Ms-Sender Header	13
+MS-CONFIM	20250520	2.2.4	Message-Id Header	14
+MS-CONFIM	20250520	2.2.5	SDP for IM Session	14
+MS-CONFIM	20250520	2.2.6	Ms-Focus-Uri Header	14
+MS-CONFIM	20250520	3.1	Joining a Conference Details	16
+MS-CONFIM	20250520	3.1.1	Common Details	16
+MS-CONFIM	20250520	3.1.2	Client Details	17
+MS-CONFIM	20250520	3.1.3	Server Details	18
+MS-CONFIM	20250520	3.2	Leaving the Conference Details	20
+MS-CONFIM	20250520	3.2.1	Client Details	20
+MS-CONFIM	20250520	3.2.2	Server Details	21
+MS-CONFIM	20250520	3.3	MESSAGE Forwarding Details	21
+MS-CONFIM	20250520	3.3.1	Client Details	21
+MS-CONFIM	20250520	3.3.2	Server Details	23
+MS-CONFIM	20250520	3.4	INFO Forwarding Details	25
+MS-CONFIM	20250520	3.4.1	Client Details	25
+MS-CONFIM	20250520	3.4.2	Server Details	26
+MS-CONFAV	20250520	2.1	Transport	14
+MS-CONFAV	20250520	2.2	Message Syntax	14
+MS-CONFAV	20250520	2.2.1	Extension Semantics of application/conference-info+xml Document Format	14
+MS-CONFAV	20250520	2.2.2	MCU Conference Roster Document Format	19
+MS-CONFAV	20250520	2.2.3	C3P request/response Document Content	23
+MS-CONFAV	20250520	3.1	Client Details	26
+MS-CONFAV	20250520	3.1.1	Abstract Data Model	26
+MS-CONFAV	20250520	3.1.2	Timers	26
+MS-CONFAV	20250520	3.1.3	Initialization	26
+MS-CONFAV	20250520	3.1.4	Higher-Layer Triggered Events	26
+MS-CONFAV	20250520	3.1.5	Message Processing Events and Sequencing Rules	26
+MS-CONFAV	20250520	3.1.6	Timer Events	27
+MS-CONFAV	20250520	3.1.7	Other Local Events	27
+MS-CONFAV	20250520	3.2	Server Details	28
+MS-CONFAV	20250520	3.2.1	Abstract Data Model	28
+MS-CONFAV	20250520	3.2.2	Timers	30
+MS-CONFAV	20250520	3.2.3	Initialization	30
+MS-CONFAV	20250520	3.2.4	Higher-Layer Triggered Events	34
+MS-CONFAV	20250520	3.2.5	Message Processing Events and Sequencing Rules	34
+MS-CONFAV	20250520	3.2.6	Timer Events	43
+MS-CONFAV	20250520	3.2.7	Other Local Events	44
+MS-AVEDGEA	20250520	2.1	Transport	11
+MS-AVEDGEA	20250520	2.2	Message Syntax	11
+MS-AVEDGEA	20250520	2.2.1	Namespaces	11
+MS-AVEDGEA	20250520	2.2.2	Request by the Client	11
+MS-AVEDGEA	20250520	2.2.3	Response by the Server	13
+MS-AVEDGEA	20250520	2.2.4	Basic Data Types	16
+MS-AVEDGEA	20250520	3.1	Server Details	21
+MS-AVEDGEA	20250520	3.1.1	Abstract Data Model	21
+MS-AVEDGEA	20250520	3.1.2	Timers	21
+MS-AVEDGEA	20250520	3.1.3	Initialization	21
+MS-AVEDGEA	20250520	3.1.4	Higher-Layer Triggered Events	21
+MS-AVEDGEA	20250520	3.1.5	Message Processing Events and Sequencing Rules	21
+MS-AVEDGEA	20250520	3.1.6	Timer Events	24
+MS-AVEDGEA	20250520	3.1.7	Other Local Events	24
+MS-TURN	20250520	2.1	Transport	16
+MS-TURN	20250520	2.1.1	Pseudo-TLS over TCP	16
+MS-TURN	20250520	2.1.2	TLS over TCP	19
+MS-TURN	20250520	2.1.3	HTTPS over TCP	19
+MS-TURN	20250520	2.1.4	TCP	19
+MS-TURN	20250520	2.1.5	UDP	19
+MS-TURN	20250520	2.2	Message Syntax	20
+MS-TURN	20250520	2.2.1	Message Header	20
+MS-TURN	20250520	2.2.2	Message Attribute	21
+MS-TURN	20250520	2.2.3	Multiplexed TURN	37
+MS-TURN	20250520	3.1	Common Details	38
+MS-TURN	20250520	3.1.1	Abstract Data Model	38
+MS-TURN	20250520	3.1.2	Timers	38
+MS-TURN	20250520	3.1.3	Initialization	38
+MS-TURN	20250520	3.1.4	Higher-Layer Triggered Events	38
+MS-TURN	20250520	3.1.5	Message Processing Events and Sequencing Rules	38
+MS-TURN	20250520	3.1.6	Timer Events	38
+MS-TURN	20250520	3.1.7	Other Local Events	38
+MS-TURN	20250520	3.1.8	Forming Outbound TURN Messages	38
+MS-TURN	20250520	3.1.9	Forming Raw Data	38
+MS-TURN	20250520	3.1.10	Verifying Inbound TURN Messages	38
+MS-TURN	20250520	3.1.11	Message Authentication	39
+MS-TURN	20250520	3.1.12	Digest Challenge Extension	39
+MS-TURN	20250520	3.2	Client Details	39
+MS-TURN	20250520	3.2.1	Abstract Data Model	39
+MS-TURN	20250520	3.2.2	Timers	39
+MS-TURN	20250520	3.2.3	Initialization	40
+MS-TURN	20250520	3.2.4	Higher-Layer Triggered Events	40
+MS-TURN	20250520	3.2.5	Message Processing Events and Sequencing Rules	41
+MS-TURN	20250520	3.2.6	Timer Events	44
+MS-TURN	20250520	3.2.7	Other Local Events	44
+MS-TURN	20250520	3.3	Server Details	44
+MS-TURN	20250520	3.3.1	Abstract Data Model	44
+MS-TURN	20250520	3.3.2	Timers	44
+MS-TURN	20250520	3.3.3	Initialization	45
+MS-TURN	20250520	3.3.4	Higher-Layer Triggered Events	45
+MS-TURN	20250520	3.3.5	Message Processing Events and Sequencing Rules	45
+MS-TURN	20250520	3.3.6	Timer Events	48
+MS-TURN	20250520	3.3.7	Other Local Events	48
+MS-ICE2	20250520	2.1	Transport	17
+MS-ICE2	20250520	2.2	Message Syntax	17
+MS-ICE2	20250520	2.2.1	TURN Messages	17
+MS-ICE2	20250520	2.2.2	STUN Messages	17
+MS-ICE2	20250520	2.2.3	ICE keep-alive	19
+MS-ICE2	20250520	3.1	Common Details	20
+MS-ICE2	20250520	3.1.1	Abstract Data Model	20
+MS-ICE2	20250520	3.1.2	Timers	20
+MS-ICE2	20250520	3.1.3	Initialization	20
+MS-ICE2	20250520	3.1.4	Higher-Layer Triggered Events	20
+MS-ICE2	20250520	3.1.5	Message Processing Events and Sequencing Rules	28
+MS-ICE2	20250520	3.1.6	Timer Events	30
+MS-ICE2	20250520	3.1.7	Other Local Events	31
+MS-SDPEXT	20250520	2.1	Transport	18
+MS-SDPEXT	20250520	2.2	Message Syntax	18
+MS-SDPEXT	20250520	3.1	Details	19
+MS-SDPEXT	20250520	3.1.1	Abstract Data Model	19
+MS-SDPEXT	20250520	3.1.2	Timers	19
+MS-SDPEXT	20250520	3.1.3	Initialization	19
+MS-SDPEXT	20250520	3.1.4	Higher-Layer Triggered Events	19
+MS-SDPEXT	20250520	3.1.5	Message Processing Events and Sequencing Rules	19
+MS-SDPEXT	20250520	3.1.6	Timer Events	51
+MS-SDPEXT	20250520	3.1.7	Other Local Events	51
+MS-SRTP	20250520	2.1	Transport	9
+MS-SRTP	20250520	2.2	Message Syntax	9
+MS-SRTP	20250520	3.1	Endpoint Details	10
+MS-SRTP	20250520	3.1.1	Abstract Data Model	10
+MS-SRTP	20250520	3.1.2	Timers	10
+MS-SRTP	20250520	3.1.3	Initialization	10
+MS-SRTP	20250520	3.1.4	Higher-Layer Triggered Events	12
+MS-SRTP	20250520	3.1.5	Message Processing Events and Sequencing Rules	12
+MS-SRTP	20250520	3.1.6	Timer Events	13
+MS-SRTP	20250520	3.1.7	Other Local Events	13
+MS-OCER	20250520	2.1	Transport	11
+MS-OCER	20250520	2.2	Message Syntax	11
+MS-OCER	20250520	2.2.1	Diagnostics Headers	11
+MS-OCER	20250520	2.2.2	application/msrtc-reporterror+xml Report Error Document Format	14
+MS-OCER	20250520	3.1	Client Error Reporting Protocol	16
+MS-OCER	20250520	3.1.1	Abstract Data Model	16
+MS-OCER	20250520	3.1.2	Timers	16
+MS-OCER	20250520	3.1.3	Initialization	16
+MS-OCER	20250520	3.1.4	Higher-Layer Triggered Events	16
+MS-OCER	20250520	3.1.5	Message Processing Events and Sequencing Rules	17
+MS-OCER	20250520	3.1.6	Timer Events	18
+MS-OCER	20250520	3.1.7	Other Local Events	18
+MS-QoE	20250520	2.1	Transport	13
+MS-QoE	20250520	2.2	Message Syntax	13
+MS-QoE	20250520	2.2.1	application/vq-rtcpxr+xml	13
+MS-QoE	20250520	2.2.2	application/ms-cqf+xml	75
+MS-QoE	20250520	3.1	SIP UAC Details	80
+MS-QoE	20250520	3.1.1	Abstract Data Model	80
+MS-QoE	20250520	3.1.2	Timers	80
+MS-QoE	20250520	3.1.3	Initialization	80
+MS-QoE	20250520	3.1.4	Higher-Layer Triggered Events	80
+MS-QoE	20250520	3.1.5	Message Processing Events and Sequencing Rules	80
+MS-QoE	20250520	3.1.6	Timer Events	80
+MS-QoE	20250520	3.1.7	Other Local Events	80
+MS-QoE	20250520	3.2	SIP UAS Details	80
+MS-QoE	20250520	3.2.1	Abstract Data Model	81
+MS-QoE	20250520	3.2.2	Timers	81
+MS-QoE	20250520	3.2.3	Initialization	81
+MS-QoE	20250520	3.2.4	Higher-Layer Triggered Events	81
+MS-QoE	20250520	3.2.5	Message Processing Events and Sequencing Rules	81
+MS-QoE	20250520	3.2.6	Timer Events	81
+MS-QoE	20250520	3.2.7	Other Local Events	81
+MS-QoE	20250520	3.3	SIP Proxy Details	81
+MS-QoE	20250520	3.3.1	Abstract Data Model	81
+MS-QoE	20250520	3.3.2	Timers	81
+MS-QoE	20250520	3.3.3	Initialization	82
+MS-QoE	20250520	3.3.4	Higher-Layer Triggered Events	82
+MS-QoE	20250520	3.3.5	Message Processing Events and Sequencing Rules	82
+MS-QoE	20250520	3.3.6	Timer Events	82
+MS-QoE	20250520	3.3.7	Other Local Events	82
+MS-CONFAS	20250520	2.1	Transport	11
+MS-CONFAS	20250520	2.2	Message Syntax	11
+MS-CONFAS	20250520	2.2.1	MCU Conference Roster Document Format	11
+MS-CONFAS	20250520	2.2.2	C3P request/response Document Content	12
+MS-CONFAS	20250520	3.1	Common Details	14
+MS-CONFAS	20250520	3.1.1	Abstract Data Model	14
+MS-CONFAS	20250520	3.1.2	Timers	14
+MS-CONFAS	20250520	3.1.3	Initialization	14
+MS-CONFAS	20250520	3.1.4	Higher-Layer Triggered Events	14
+MS-CONFAS	20250520	3.1.5	Message Processing Events and Sequencing Rules	14
+MS-CONFAS	20250520	3.1.6	Timer Events	14
+MS-CONFAS	20250520	3.1.7	Other Local Events	14
+MS-CONFAS	20250520	3.2	Client Details	14
+MS-CONFAS	20250520	3.2.1	Abstract Data Model	14
+MS-CONFAS	20250520	3.2.2	Timers	14
+MS-CONFAS	20250520	3.2.3	Initialization	14
+MS-CONFAS	20250520	3.2.4	Higher-Layer Triggered Events	14
+MS-CONFAS	20250520	3.2.5	Message Processing Events and Sequencing Rules	15
+MS-CONFAS	20250520	3.2.6	Timer Events	17
+MS-CONFAS	20250520	3.2.7	Other Local Events	17
+MS-CONFAS	20250520	3.3	Server Details	17
+MS-CONFAS	20250520	3.3.1	Abstract Data Model	17
+MS-CONFAS	20250520	3.3.2	Timers	18
+MS-CONFAS	20250520	3.3.3	Initialization	18
+MS-CONFAS	20250520	3.3.4	Higher-Layer Triggered Events	18
+MS-CONFAS	20250520	3.3.5	Message Processing Events and Sequencing Rules	18
+MS-CONFAS	20250520	3.3.6	Timer Events	27
+MS-CONFAS	20250520	3.3.7	Other Local Events	27
+MS-PSOM	20250520	2.1	Transport	19
+MS-PSOM	20250520	2.2	Message Syntax	19
+MS-PSOM	20250520	2.2.1	Records	19
+MS-PSOM	20250520	2.2.2	PSOM Operation Channel Messages (RpcMessage)	21
+MS-PSOM	20250520	3.1	Common Details	26
+MS-PSOM	20250520	3.1.1	Abstract Data Model	26
+MS-PSOM	20250520	3.1.2	Timers	27
+MS-PSOM	20250520	3.1.3	Initialization	27
+MS-PSOM	20250520	3.1.4	Higher-Layer Triggered Events	27
+MS-PSOM	20250520	3.1.5	Message Processing Events and Sequencing Rules	51
+MS-PSOM	20250520	3.1.6	Timer Events	51
+MS-PSOM	20250520	3.1.7	Other Local Events	52
+MS-PSOM	20250520	3.2	Client Details	52
+MS-PSOM	20250520	3.2.1	Abstract Data Model	52
+MS-PSOM	20250520	3.2.2	Timers	52
+MS-PSOM	20250520	3.2.3	Initialization	52
+MS-PSOM	20250520	3.2.4	Higher-Layer Triggered Events	56
+MS-PSOM	20250520	3.2.5	Message Processing Events and Sequencing Rules	78
+MS-PSOM	20250520	3.2.6	Timer Events	78
+MS-PSOM	20250520	3.2.7	Other Local Events	78
+MS-PSOM	20250520	3.3	Server Details	78
+MS-PSOM	20250520	3.3.1	Abstract Data Model	78
+MS-PSOM	20250520	3.3.2	Timers	79
+MS-PSOM	20250520	3.3.3	Initialization	79
+MS-PSOM	20250520	3.3.4	Higher-Layer Triggered Events	81
+MS-PSOM	20250520	3.3.5	Message Processing Events and Sequencing Rules	90
+MS-PSOM	20250520	3.3.6	Timer Events	90
+MS-PSOM	20250520	3.3.7	Other Local Events	90
+MS-PSOM	20250520	3.4	Proxy Details	90
+MS-PSOM	20250520	3.4.1	Abstract Data Model	90
+MS-PSOM	20250520	3.4.2	Timers	90
+MS-PSOM	20250520	3.4.3	Initialization	90
+MS-PSOM	20250520	3.4.4	Higher-Layer Triggered Events	90
+MS-PSOM	20250520	3.4.5	Message Processing Events and Sequencing Rules	90
+MS-PSOM	20250520	3.4.6	Timer Events	91
+MS-PSOM	20250520	3.4.7	Other Local Events	91
+MS-XCCOSIP	20240820	2.1	Transport	14
+MS-XCCOSIP	20240820	2.2	Message Syntax	14
+MS-XCCOSIP	20240820	2.2.1	Namespaces	14
+MS-XCCOSIP	20240820	2.2.2	XCCOS syntax	14
+MS-XCCOSIP	20240820	3.1	Client Details	43
+MS-XCCOSIP	20240820	3.1.1	Common Channel State	43
+MS-XCCOSIP	20240820	3.1.2	Sending XccosCommandPrimitives	43
+MS-XCCOSIP	20240820	3.1.3	Requesting Channel Server URI	45
+MS-XCCOSIP	20240820	3.1.4	Retrieving Server Information	45
+MS-XCCOSIP	20240820	3.1.5	Joining A Channel	46
+MS-XCCOSIP	20240820	3.1.6	Joining Multiple Channels	47
+MS-XCCOSIP	20240820	3.1.7	Retrieving Most Recent Chat History From A Channel	48
+MS-XCCOSIP	20240820	3.1.8	Searching Chat History	49
+MS-XCCOSIP	20240820	3.1.9	Searching For Channels	50
+MS-XCCOSIP	20240820	3.1.10	Retrieving Invitations	51
+MS-XCCOSIP	20240820	3.1.11	Retrieving Associated Channels	52
+MS-XCCOSIP	20240820	3.1.12	Retrieving Channel Details	53
+MS-XCCOSIP	20240820	3.1.13	Sending A Chat Message	54
+MS-XCCOSIP	20240820	3.1.14	Receiving A Chat Message	55
+MS-XCCOSIP	20240820	3.1.15	Receiving XccosNoticePrimitives	56
+MS-XCCOSIP	20240820	3.1.16	Retrieving Channel Permissions	58
+MS-XCCOSIP	20240820	3.1.17	Modifying a Channel	59
+MS-XCCOSIP	20240820	3.1.18	Retrieving Legacy User Preferences	60
+MS-XCCOSIP	20240820	3.1.19	Requesting File Transfer Token	61
+MS-XCCOSIP	20240820	3.2	Server Details	62
+MS-XCCOSIP	20240820	3.2.1	Receiving XccosCommandPrimitive messages	62
+MS-XCCOSIP	20240820	3.2.2	Retrieving Server Information	63
+MS-XCCOSIP	20240820	3.2.3	Joining Multiple Channels	64
+MS-XCCOSIP	20240820	3.2.4	Joining Single Channel	66
+MS-XCCOSIP	20240820	3.2.5	Retrieving Most Recent Chat History From A Channel	67
+MS-XCCOSIP	20240820	3.2.6	Processing Chat Messages	68
+MS-XCCOSIP	20240820	3.2.7	Retrieving Channel Permissions	69
+MS-XCCOSIP	20240820	3.2.8	Modifying a Channel	70

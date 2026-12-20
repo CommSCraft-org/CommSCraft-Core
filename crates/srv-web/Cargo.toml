@@ -1,0 +1,31 @@
+[package]
+name = "commscraft-srv-web"
+description = "HTTPS services of the CommsCraft Server without I/O: admin API, metrics, Autodiscover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-sipae = { workspace = true }
+commscraft-srv-auth = { path = "../srv-auth" }
+commscraft-srv-certprov = { version = "0.1.0", path = "../srv-certprov" }
+commscraft-srv-store = { path = "../srv-store" }
+commscraft-xml = { workspace = true }
+sha2 = "0.11.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+commscraft-abs = { workspace = true }
+commscraft-conf = { workspace = true }
+commscraft-dlx = { workspace = true }
+commscraft-discovery = { workspace = true }
+commscraft-ocauthws = { workspace = true }
+commscraft-tlsdsk = { workspace = true }
+rcgen = { version = "0.14.7", default-features = false, features = ["ring", "pem"] }
+tokio = { version = "1.54.2", features = ["rt"] }

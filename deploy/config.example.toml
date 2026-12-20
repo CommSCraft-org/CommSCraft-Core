@@ -1,0 +1,159 @@
+# CommsCraft Server configuration (example). Check with: commscraft-server --check-config <file>
+
+[server]
+fqdn = "pool01.example.org"          # TLS certificate name; Kerberos service principal sip/<fqdn>
+listen = "0.0.0.0:5061"              # SIP over TLS only
+certificate = "/etc/commscraft-server/tls/server.pem"   # certificate + intermediates
+private_key = "/etc/commscraft-server/tls/server.key"   # mode 0600, owner commscraft
+domains = ["example.org"]            # SIP domains served
+# realm = "SIP Communications Service"
+
+[limits]
+max_connections = 40000
+max_endpoints_per_user = 8
+registration_expires = 7200
+keepalive_timeout = 300
+
+[lockout]                            # failed sign-in attempts (GS++ BER.3.11)
+# source_failures = 30               # per IPv4 address / IPv6 /64 within source_window
+# source_window = 300
+# principal_failures = 10            # per proven Kerberos principal within principal_window
+# principal_window = 900
+# block = 60                         # first block (s), doubles per repetition
+# max_block = 3600
+
+[provisioning]                       # in-band provisioning (MS-SIPREGE §2.2.2.5)
+# organization = "Example Org"       # shown by the client
+# privacy_mode = false               # presence privacy mode
+# max_video = "hd720p"               # hd720p, vga or cif
+
+[store]                              # persistent data; exactly one of sqlite / postgres
+sqlite = "/var/lib/commscraft-server/store.db"
+# postgres = "host=/run/postgresql dbname=commscraft user=commscraft"   # Unix socket
+# postgres = "host=db.example.org dbname=commscraft user=commscraft"    # TCP: always TLS
+# postgres = "host=db1.example.org,db2.example.org,db3.example.org dbname=commscraft user=commscraft"
+#                                                     # HA: every host; the primary is found
+# ca = "/etc/commscraft-server/tls/db-ca.pem"                             # needed for TCP
+# certificate = "/etc/commscraft-server/tls/db-client.pem"   # TCP: sign in with this certificate
+# private_key = "/etc/commscraft-server/tls/db-client.key"   #   (pg_hba "cert", CN = user); no
+#                                                     # password in the string (refused)
+
+# Admin API: HTTPS with mutual TLS, own port, management network only (SRV-SR-11).
+# [admin]
+# listen = "127.0.0.1:8443"
+# client_ca = "/etc/commscraft-server/tls/admin-ca.pem"   # issues the admin certificates
+# [[admin.admins]]
+# name = "ops"
+# fingerprint = "<sha256 of the admin certificate, hex>"  # openssl x509 -in a.pem -outform der | sha256sum
+# roles = ["read", "users"]                               # read, users, system, chat
+
+# Lync Autodiscover (MS-OCDISCWS). The certificate must also name
+# lyncdiscoverinternal.<domain> (and lyncdiscover.<domain>) of each domain; DNS points there.
+# Probes for container platforms: GET /livez, GET /readyz (HTTPS, SIP certificate, no
+# authentication, answers only live/ready); not ready while starting or draining.
+# [health]
+# listen = "0.0.0.0:8444"
+
+# [autodiscover]
+# listen = "0.0.0.0:443"
+# certificate = "/etc/commscraft-server/tls/web.pem"     # default: the SIP certificate
+# private_key = "/etc/commscraft-server/tls/web.key"
+# web_host = "pool01.example.org"                         # default: server.fqdn
+# web_port = 443               # port clients reach (behind a load balancer); default: listen
+# access_location = "internal"                            # internal or external
+# external_access = "sip.example.org:443"                 # e.g. an Access Edge
+
+# TLS-DSK with the server's own certificate service ([MS-OCAUTHWS] GetAndPublishCert on the
+# [autodiscover] listener; the keytab also needs HTTP/<web_host>). Users get a certificate of
+# this CA (RSA >= 3000 bits) after Kerberos; the TLS-DSK handshake trusts only this CA.
+# [tls_dsk]
+# user_ca_certificate = "/etc/commscraft-server/tls/user-ca.pem"
+# user_ca_key = "/etc/commscraft-server/tls/user-ca.key"    # 0600, commscraft
+# validity_days = 180
+
+# Address book import from Microsoft AD or Samba AD (DLX/ABS read it; needs [store]).
+# LDAPS or StartTLS with a verified certificate, Kerberos bind as the server's account from the
+# keytab (the unit sets KRB5_CLIENT_KTNAME); no password. Check with --check-ldap <file>.
+# [ldap]
+# url = "ldaps://dc01.example.org"                         # or ldap://… (StartTLS)
+# ca = "/etc/commscraft-server/directory-ca.pem"
+# principal = "sip/pool01.example.org@EXAMPLE.ORG"         # the account's UPN in the keytab
+# base = "DC=example,DC=org"
+# sip_attribute = "msRTCSIP-PrimaryUserAddress"            # or mail, or sAMAccountName + sip_domain
+# sip_domain = "example.org"
+# user_filter = "(&(objectCategory=person)(objectClass=user))"
+# group_filter = "(&(objectClass=group)(mail=*))"
+# interval = 3600                                          # seconds, 300 … 86400
+# page_size = 500
+
+# NTLM as an INSECURE test mode (not in the BSI profile; remove after testing).
+# [ntlm_test_mode]
+# insecure = true
+# netbios_domain = "EXAMPLE"
+# [[ntlm_test_mode.users]]
+# user = "ntlmtest"
+# password_file = "/etc/commscraft-server/ntlmtest.pw"    # 0600 (0440 as Kubernetes secret)
+# principal = "ntlmtest@EXAMPLE.ORG"
+
+# Several front-end nodes (SRV-SR-21). Node certificates come from a CA used only for the
+# cluster; each carries its node id as DNS name (subjectAltName DNS:fe01) and is valid for
+# TLS server and client authentication. Every node lists all nodes, itself included.
+# [cluster]
+# node = "fe01"
+# listen = "0.0.0.0:5070"
+# ca = "/etc/commscraft-server/tls/cluster-ca.pem"
+# certificate = "/etc/commscraft-server/tls/cluster-node.pem"
+# private_key = "/etc/commscraft-server/tls/cluster-node.key"
+# heartbeat = 1                                            # seconds
+# down_after = 5                                           # seconds without a frame
+# hand_over_per_second = 20                                # users moved to their home node
+# drain_seconds = 60                                       # on SIGTERM: drain, then stop
+# [[cluster.nodes]]
+# id = "fe01"
+# address = "fe01.example.org:5070"                        # cluster listener
+# sip = "fe01.example.org:5061"                            # SIP listener (redirect target)
+# [[cluster.nodes]]
+# id = "fe02"
+# address = "fe02.example.org:5070"
+# sip = "fe02.example.org:5061"
+
+# Persistent chat rooms ([MS-XCCOSIP]; needs [store]). Chats are stored sealed with AES-256-GCM
+# under this key (SRV-SR-16): create it once with
+#   install -m 600 -o commscraft /dev/null chat.key && head -c 32 /dev/urandom > chat.key
+# and keep it out of the database backups (without it the stored chats cannot be read).
+# Rooms are made with the admin API (role "chat").
+# [persistent_chat]
+# key_file = "/etc/commscraft-server/chat.key"            # 0600 (0440 as Kubernetes secret)
+# retention_days = 365                                     # none: chats are kept
+# display_name = "Example Persistent Chat"
+
+# Media relay (docs/architecture/media-relay.md, SRV-SR-24): clients get relay tokens from
+# the front end. secret_file: 256 bits (32 bytes or 64 hex digits, e.g.
+# `openssl rand -hex 32`), 0600 (0440 as Kubernetes secret), the same on every node and relay.
+# [relay]
+# secret_file = "/etc/commscraft-server/relay.key"
+# previous_secret_file = "/etc/commscraft-server/relay-old.key"   # during a rotation only
+# address = "192.0.2.10"           # the relay's address
+# address6 = "2001:db8::10"        # IPv6 relay addresses too (MS-Version 4 clients), on this host
+# host = "relay.example.org"       # its DNS name (default: the address)
+# udp_port = 3478
+# lifetime_minutes = 480           # 1 … 480
+# serve = true                     # run the TURN relay here (UDP address:udp_port)
+# ports = [49152, 65535]           # relay ports (UDP)
+# max_allocations = 10000
+# max_per_user = 32
+# kbps = 20000                     # per allocation and direction
+# deny = ["10.10.0.0/16"]          # networks the relay never sends to (e.g. management)
+
+# The A/V MCU (SRV-SR-26): conference audio mixed on this node. Media use ephemeral UDP
+# ports on `address` (open them, or let clients reach the node through the relay).
+# [av]
+# address = "192.0.2.10"           # this node's IPv4 address for media (or address_env)
+# ports = [40000, 40999]           # host candidate ports (UDP), two per leg; default ephemeral
+# relay = false                    # also relayed candidates on this node's [relay]
+# max_legs = 200                   # 1 … 2000
+
+# Users from this file, in addition to the store (the admin API manages the store).
+[[users]]
+principal = "alice@EXAMPLE.ORG"
+sip = "sip:alice@example.org"

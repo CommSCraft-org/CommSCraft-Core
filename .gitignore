@@ -1,0 +1,21 @@
+# Third-party research material (PDF, HTML, CHM): never under version control
+/Dokumentation/
+# Build output
+/target/
+# Local build settings (e.g. a target directory on a local disk)
+/.cargo/config.toml
+# Local runtime data and secrets
+/var/
+*.key
+*.keytab
+*.pem
+# Test-only certificates and keys, generated for the tests, never used anywhere else
+!/crates/*/src/testdata/*.pem
+!/apps/*/src/testdata/*.pem
+
+# Local planning notes: never published
+/plan/
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+/dist/

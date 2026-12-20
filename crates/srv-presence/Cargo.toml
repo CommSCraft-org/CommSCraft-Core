@@ -1,0 +1,19 @@
+[package]
+name = "commscraft-srv-presence"
+description = "Enhanced presence server: publications, containers, subscriptions, aggregation (MS-PRES)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-sip-msg = { workspace = true }
+commscraft-xml = { workspace = true }
+commscraft-srv-auth = { path = "../srv-auth" }
+
+[dev-dependencies]
+commscraft-presence = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,71 @@
+# CI on standard GitHub-hosted runners only (no runners or services that cause costs).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - name: Kerberos (GSSAPI) headers for the directory import
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends pkg-config clang libclang-dev libkrb5-dev
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --workspace --locked
+
+  # Licences, bans, sources and RustSec advisories of every crate in Cargo.lock (deny.toml).
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: cargo-deny (pinned)
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - name: cargo deny check
+        run: cargo deny check
+
+  publication:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Decisions and planning stay local
+        run: |
+          if git grep -nIE '(^|[^A-Za-z0-9-])[DTS]-[0-9]{2}\b' || git ls-files | grep -E '^(plan|Dokumentation)/|(^|/)(decisions|entscheidungen)\.md$'; then
+            echo "decision references or local planning do not belong into the repository"; exit 1
+          fi
+      - name: Only documentation names and addresses in tests and examples
+        run: |
+          if git grep -nIiE '10\.9[789]\.[0-9]+\.[0-9]+|fd97:|[a-z0-9-]+lab\.test|\bzeus\b|wg-zuhause' -- . ':!.github/workflows/ci.yml'; then
+            echo "use example.test / contoso.test, 192.0.2.0/24 and 2001:db8::/32"; exit 1
+          fi
+      - name: No specification documents or captures committed
+        run: |
+          if git ls-files | grep -i -E '\.(pdf|pcap|pcapng|etl|docx?|chm)$'; then
+            echo "forbidden file type committed"; exit 1
+          fi

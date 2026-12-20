@@ -1,0 +1,70 @@
+# Cluster protocol (draft)
+
+Status: P0 draft, 2026-12-15 (**inference**: own protocol, not in any public specification).
+The sections after "As built" are the original draft; the code (`crates/srv-cluster/src/proto.rs`)
+is the reference.
+
+## As built (version 3, 2026-12-19)
+
+Own binary encoding (no Protocol Buffers): `u32` length, one type byte, fields; strings `u16`
+length (at most 4096, no control characters), texts `u32` length. An unknown type, a bad
+field or trailing bytes close the link.
+
+| Type | Message | Since | Direction | Purpose |
+|---|---|---|---|---|
+| 1 | `Hello { node, min, max }` | 1 | both | versions; highest common one is used |
+| 2 | `Heartbeat { seq, draining, endpoints }` | 1 | both | liveness, drain state, load |
+| 3 | `Bye` | 1 | both | closed on purpose |
+| 4 | `Sip(bytes)` | 1 | both | a proxied SIP message |
+| 5–8 | `Watch`, `Unwatch`, `AddSubscriber`, `State` | 1 | both | presence replicas |
+| 9 | `ChatPost(RoomChat)` | 2 | node → room owner | a user's chat for a room owned by the receiver |
+| 10 | `Chat(RoomChat)` | 2 | room owner → every node | a chat the owner accepted (ID, time, originatingMessageId) |
+| 11 | `RoomsChanged` | 2 | node → every node | an administrator changed the rooms; read them again |
+| 12 | `RoomUsers { room, users }` | 3 | node → every node | all users joined to a room on the sender (on every change and when a link opens) |
+
+Rolling update: a node never sends a frame above the version agreed on the link (a node of
+version 1 would close the link on it) and closes a link on which it receives one. Until every
+node speaks version 2, chats for a room owned by a version 1 node and the chats of such a node
+do not cross; the store keeps every chat of the owner, so the history is complete again after
+the update.
+
+## Transport and security
+- TCP with TLS 1.3, mutual authentication with node certificates from the own cluster CA
+  (TR-02102-2 profile, krypto-abgleich K12). Node id = certificate subject; checked against
+  `nodes` (SRV-SR-13).
+- Frames: 4-byte length + payload; maximum 1 MiB; one long-lived connection per node pair,
+  multiplexed by stream id.
+- Encoding: Protocol Buffers (`prost`), schema in the repository; unknown fields ignored,
+  unknown message types answered with `Unsupported`.
+
+## Versioning
+- `Hello { node_id, min_version, max_version, epoch }`; both sides use the highest common
+  version. A rolling update runs nodes with version n and n+1 side by side; a release may drop
+  version n−1 only.
+
+## Messages
+| Message | Direction | Purpose |
+|---|---|---|
+| `Hello` / `HelloAck` | both | version, epoch |
+| `Heartbeat` | both | liveness (1 s), load figures for placement |
+| `AssignmentChanged { epoch }` | coordinator → all | reload `partition_map` |
+| `Forward { epoch, partition, conn_ref, sip }` | entry → owner | request from a client |
+| `Deliver { conn_ref, sip }` | owner → entry | response or server-initiated request to a client |
+| `ConnClosed { conn_ref }` | entry → owner | client connection gone |
+| `Replay { epoch, partition, bindings, dialogs, publications }` | entry → new owner | restore after owner failure |
+| `PresenceFanout { epoch, publisher, categories, watchers }` | owner → owner | cross-partition notifications |
+| `Drain { deadline }` | admin → node | stop accepting, deregister clients, hand over |
+| `MediaAlloc` / `MediaRelease` | focus → media node | MCU selection (P5) |
+| `Unsupported` | both | unknown message type |
+
+## Failure handling
+- A node missing 3 heartbeats is suspect; the coordinator confirms with a direct probe and the
+  database view, then writes a new epoch. Messages with an old epoch are rejected (fencing).
+- After `AssignmentChanged`, entry nodes send `Replay` for their connections of the moved
+  partitions. Target: owner failure handled without client sign-in in < 10 s (**to be measured**).
+- Coordinator failure: the advisory lock is released with its database session; another node
+  takes it.
+
+## Tests (P3)
+Node kill during sign-in, call, conference; database primary switch; mixed versions; fuzzing of
+every message type; wrong certificate rejected.

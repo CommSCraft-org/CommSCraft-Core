@@ -1,0 +1,339 @@
+# Security model – CommsCraft Server
+
+Status: P0 draft, 2026-12-15. Target: BSI IT-Grundschutz high protection needs
+([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
+Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
+
+## Assets
+1. Credentials and keys: TLS private keys, CA key, Kerberos service keytab, TLS-DSK and SRTP
+   session keys, data-at-rest keys.
+2. Content: instant messages, conference content, persistent chat history (if enabled).
+3. Metadata: presence, contact lists, who talks to whom and when.
+4. Availability of sign-in, presence, IM and conferences.
+5. Integrity of configuration, software and audit log.
+
+## Trust boundaries
+- B1 client ↔ front end (SIP/TLS, HTTPS web services) – untrusted network.
+- B2 front end ↔ front end (cluster mTLS) – internal, still authenticated per node.
+- B3 front end ↔ PostgreSQL (TLS with the configured CA only; the server signs in with its
+  client certificate, pg_hba `cert`, or on a Unix socket as its system user – a password in the
+  connection string is refused, so none sits in the configuration).
+- B4 front end ↔ AD/KDC and DNS.
+- B5 client ↔ media/MCU (SRTP, ICE/TURN).
+- B6 administrator ↔ admin API (mTLS, separate port and role).
+- B7 later: edge (P8) towards the internet.
+- B8 file scanner via ICAP (optional, off by default).
+
+## Attackers
+- A1 external without account (scanning, DoS, protocol fuzzing).
+- A2 authenticated user exceeding their rights (impersonation, reading others' data, conference
+  takeover, resource exhaustion).
+- A3 compromised client device.
+- A4 network attacker on B1/B5 (downgrade, replay, injection).
+- A5 malicious or careless administrator (content access, silent recording).
+- A6 compromised cluster node (lateral movement to other partitions).
+- A7 supply chain (dependencies, build).
+
+## Threats (STRIDE, short)
+| ID | Threat | Boundary | Rules |
+|---|---|---|---|
+| T1 | Spoofed sender in SIP (From differs from authenticated identity) | B1 | SR-03 |
+| T2 | Downgrade to plaintext, weak TLS, NTLM | B1/B3/B4 | SR-01, SR-02 |
+| T3 | Replay of signed SIP messages | B1 | SR-04 |
+| T4 | Parser crash or memory exhaustion by hostile input | B1/B2/B5 | SR-05, SR-06 |
+| T5 | DoS: registration/subscribe storms, slow clients | B1 | SR-07 |
+| T6 | Reading another user's contacts/presence/IM | B1 | SR-08 |
+| T7 | Joining a meeting uninvited, guessing meeting IDs | B1 | SR-09 |
+| T8 | Secrets in logs or error messages | all | SR-10 |
+| T9 | Admin reads content or records silently | B6 | SR-11, SR-12 |
+| T10 | Compromised node impersonates others | B2 | SR-13 |
+| T11 | Tampered audit log or configuration | B6 | SR-14 |
+| T12 | Malicious dependency | build | SR-15 |
+| T13 | Data at rest disclosed (backup, disk) | B3 | SR-16 |
+| T14 | Credentials sent to wrong host via Autodiscover redirect | B1 | SR-17 |
+| T15 | User certificate for somebody else, weak or foreign keys, foreign CA in TLS-DSK | B1 | SR-02, SR-18 |
+
+## Rules
+- **SRV-SR-01** TLS everywhere, no plaintext listener; BSI profile per
+  [bsi/krypto-abgleich.md](bsi/krypto-abgleich.md) K1–K4; certificates always validated.
+- **SRV-SR-02** Authentication: Kerberos (AES) and TLS-DSK; NTLM and Digest are not offered in
+  the BSI profile. NTLMv2 exists only as an explicit test mode (`[ntlm_test_mode]` with
+  `insecure = true`, a warning at every start; never at the certificate service): connectionless
+  with key exchange, 128-bit keys and signing required, the response bound to the timestamp and
+  challenge of its exchange, MIC checked when announced, one AUTHENTICATE per exchange
+  ([MS-NLMP] 20261110 §3.2.5.1.2, pp. 53–56; §3.2.5.2, pp. 56–57); failure is neutral (GS++ BER.3.8) and rate-limited (BER.3.11): failed
+  attempts are counted per source (IPv4 address, IPv6 /64) and, once the Kerberos ticket proved
+  the identity, per principal; reaching the threshold blocks temporarily, doubling per
+  repetition. Nothing is counted per claimed SIP address, so nobody can lock out another user;
+  password guessing against Kerberos happens at the KDC, whose lockout is the operator's. A stricter
+  profile accepts only TLS-DSK with client certificates (no SHA-1 MAC, see
+  [bsi/zielkonflikte.md](bsi/zielkonflikte.md) Z2).
+- **SRV-SR-03** The identity of every request comes from the security association of the
+  connection, never from SIP headers; mismatches are rejected and logged. The proxy forwards a
+  request only if its From is the sender's authenticated AOR, removes the sender's credentials
+  and identity headers and asserts the authenticated identity (P-Asserted-Identity, RFC 3325
+  §9.1); it routes only to registered endpoints of its own domains (no relaying, a Route beyond
+  the server is refused) and signs every forwarded message with the receiving endpoint's SA.
+  Responses from endpoints are accepted only with a valid signature of an SA on that connection
+  and only for a branch sent to that connection.
+- **SRV-SR-04** MS-SIPAE signatures are checked with sequence numbers; replays are rejected.
+- **SRV-SR-05** All parsers are bounded (size, count, depth), use checked arithmetic, fail closed;
+  XML never resolves external entities; every parser is fuzzed (`fuzz/`, `tools/fuzz.sh`).
+  Presence bounds: 16 KiB per publication, 256 KiB per publisher, 1000 resources per
+  subscription, 1000 members per container, 5000 subscribers, 12 h subscription lifetime,
+  32 category dialogs per endpoint; contact list: 1000 contacts, groups 1–63, names 256 bytes,
+  external URIs and extensions 1024 bytes ([MS-SIP] §9.1);
+  stored XML is written back by an own serializer that refuses unbound attribute prefixes.
+- **SRV-SR-06** No panics in non-test code; `unsafe` forbidden.
+- **SRV-SR-07** Per-connection, per-account and per-source limits; global load shedding with
+  `503` and `Retry-After`; idle and handshake timeouts (GS++ KONF.14.5, KONF.15.3). Each
+  connection's send queue is bounded in bytes (1 MiB) and messages; a client that does not read
+  in time is closed and audited, never left open with messages silently dropped; every write
+  is flushed, so no answer waits in a TLS buffer for the next message.
+- **SRV-SR-08** Every read of user data checks the requester's rights (contact list, presence
+  ACL, conversation membership). Presence (P2): a user publishes, changes containers and
+  acknowledges subscribers only for itself (To = authenticated AOR, an `endpoint` instance only
+  with its own registration's instance ID); clients cannot publish server-computed categories
+  (`state` aggregates are computed, `services` is refused); a category subscriber gets only the
+  instances of the container it resolves to ([MS-PRES] 20250520 §3.2.5.3 rules 1–6), stripped of
+  container, version and expiry; private categories (routing, persistent chat, …) are never
+  served to others; the roaming-self data only to the owner; only users of the own domains are
+  answered and a user who never published looks offline (no existence oracle). The contact list
+  ([MS-SIP] 20170601 §3.7) is read and changed only by its owner (Request-URI, To and From the
+  authenticated AOR), each change at the current `deltaNum`.
+- **SRV-SR-09** Meeting URIs carry ≥ 128 bits of randomness; lobby and organiser/presenter roles
+  are enforced by the focus; anonymous join off. Since P4: the server chooses the ID in every
+  conference URI (128 bits from the OS random source, whatever conference-id the client sent)
+  and never replaces a running conference; only the organizer creates a conference in his own
+  name (no delegation); `anonymous` is refused; joining follows the admission policy
+  (`closedAuthenticated` admits only the preset users; a locked conference puts every new user
+  but the organizer in the lobby, a client that cannot wait there is refused) and the addUser
+  must name the sender itself; a user in the lobby sees only itself in the roster (no other
+  users, no MCU URIs, no lock state), may not join the IM MCU and may not send control
+  commands; the granted role is
+  never more than asked for and presenter only for the organizer, preset presenters or by
+  `autopromote`; control commands (lock and meeting options, roles, removal, lobby admission
+  and denial, ending) need the presenter role, except that a user may demote or remove itself;
+  nobody raises its own role and only the organizer demotes or removes the organizer; the
+  meeting options never allow anonymous admission, promotion beyond company and everyone, or a
+  lobby bypass; every control command that takes effect is audited with who did it; the IM MCU and the roster are open only to users who joined the focus; every
+  request inside a conference dialog must match that dialog (Call-ID, both tags) and come from
+  its user, else 481; a MESSAGE goes to the other chat endpoints only, never back; documents
+  are read with the bounded reader (C3P 64 KiB, no DTD), multipart bodies are cut only at
+  bounded binary parts and never decoded; conferences (node and organizer), users, endpoints
+  per user, forwarded message size, open deliveries and the 40-second history are bounded;
+  sessions not refreshed end with a BYE, idle conferences end; the audit log records created,
+  ended and refused conferences, never message content. In a cluster a conference lives on its
+  organizer's home node; participants of other nodes reach it through their node's proxy
+  (identity checked there, asserted on the link, SRV-SR-21), and an endpoint whose node answers
+  404, 410, 480 or 481 leaves the conference. Scheduled and static meetings (focus factory,
+  [MS-CONFPRO]): only the organizer schedules, lists, reads, changes and deletes his own
+  meetings; a meeting URI is chosen by the server like any other; the Conference-Id is unique
+  per organizer (case-insensitive); the expiry time lies ahead and within
+  `max_meeting_lifetime`; one static meeting per organizer, which is never modified and is
+  deleted only with `static="true"`; meetings per organizer and per node are bounded; a change
+  needs the current version (no lost updates); subject, invitees, conference views and the
+  organizer's XML (roaming data, notification data, entity settings) are bounded and are
+  rewritten by the server from the parsed tree (only unprefixed attributes, no control
+  characters, never copied as text); a meeting nobody is in keeps its provisioning and is deleted
+  after its expiry plus `expiry_grace`; each run starts again from the provisioning (lock and
+  options of a run do not stick). Stored meetings are written in the order the core made the
+  changes, with version-guarded updates in one transaction each, and are loaded only for the
+  organizers at home on the node; a deletion is not undone by a load that read the store
+  earlier. Scheduling, changes, deletion and expiry are audited, never subjects or invitees.
+- **SRV-SR-10** Logs never contain passwords, tickets, keys, message bodies or SDP crypto lines;
+  error responses carry no internal details.
+- **SRV-SR-11** No admin function returns message content; admin access only via mTLS with a
+  separate role, two-person approval for listed changes (ORP.4.A24). Since P1: the admin API
+  listens on its own port, trusts only the configured admin CA, maps each certificate
+  (SHA-256 fingerprint) to a name and roles (`read`, `users`, `system`), and writes every
+  change and every refused request to the audit log with the administrator's name. The
+  optional health listener (`/livez`, `/readyz` for container platforms) needs no
+  authentication and therefore answers only live, ready or not ready – no version, counts or
+  names; HTTPS with the SIP certificate, at most 8 connections, GET only.
+- **SRV-SR-12** Recording, if ever added, is announced to every participant (KONF.12.9).
+- **SRV-SR-13** Cluster traffic uses mTLS with node certificates from the own CA; a node only
+  serves the partitions assigned to it.
+- **SRV-SR-14** The audit log is append-only with a hash chain; configuration is checked at start.
+- **SRV-SR-15** Dependencies pinned in `Cargo.lock`, checked with `cargo deny`; a CycloneDX SBOM
+  per release (`tools/sbom.sh`); reproducible builds.
+- **SRV-SR-16** Secrets and persistent conversation data are encrypted at rest (AES-256-GCM),
+  keys kept outside the database. Persistent chats: sealed one by one with a random 96-bit
+  nonce, the room, chat ID and time as associated data (a row moved or changed does not open);
+  author, name and text only inside the ciphertext. The 256-bit key is read from a file of
+  mode 0600 or stricter at start (0640 at most: a Kubernetes secret is root:fsGroup 0440 and
+  read through the group; group write and any right for others stop the start) (the start fails without it), never logged, never in the
+  database or its backups. Chats that do not open are counted and reported, never served.
+- **SRV-SR-17** Autodiscover only returns URLs inside the configured SIP domains. The start
+  refuses a configuration whose web host or SIP access points lie outside them; answers are
+  built from the configuration only (nothing from the Host header or the sipuri except a
+  configured domain name); a foreign domain gets 404, never a `Redirect`.
+- **SRV-SR-18** The certificate service for TLS-DSK ([MS-OCAUTHWS] GetAndPublishCert) issues
+  only after HTTP Negotiate with Kerberos (`HTTP/<host>`; no NTLM, no anonymous access), only for
+  an Entity the proven principal may use (same directory as the SIP sign-in), only for RSA keys
+  of 3000 to 8192 bits (BSI TR-02102-1) with a valid CSR signature whose CN is the Entity and
+  whose extended key usage, if any, is client authentication only. Issued certificates carry
+  our own parameters (CN = Entity, client authentication only, `cA=false`, 1–365 days, 128-bit
+  random serial), never attributes copied from the CSR. The TLS-DSK handshake is TLS 1.2 with
+  ECDHE and AES-128-GCM only, requires a client certificate of exactly this user CA and takes
+  the principal `sip:<CN>` from it; such a principal may sign in only as that address while the
+  user is enabled (the `sip:` namespace is refused for Kerberos principals). Pending handshakes
+  count against the SA limit and expire after 32 s. Every issue and refusal is audited.
+- **SRV-SR-19** The directory import only reads: TLS (LDAPS or StartTLS) with a
+  certificate verified against the configured CA only, then a SASL GSSAPI bind as the server's
+  own Kerberos principal with security layer "none" inside TLS and `tls-server-end-point`
+  channel binding; no simple bind, no password in the configuration, a server that offers no
+  "none" layer is refused. Every answer is bounded (16 MiB per message, entries, attributes,
+  values, ranged retrieval steps, 30 s per operation) and decoded without panics; filters from
+  the configuration are parsed and checked at start. Imported values are validated before they
+  are stored (lengths, no control characters, objectGUID, SIP addresses only inside the served
+  domains); the store is replaced in one transaction, a failed import keeps the last book.
+  Logs carry counts and errors only, never names or attribute values.
+- **SRV-SR-20** The address book services – search and expansion (MS-DLX) and the address
+  book files (MS-ABS) – share one authentication. DLX answers only POST requests with a known
+  SOAPAction, ABS only GET requests for the current full file by its exact name (no paths, no
+  other files; 404 otherwise), both over the TLS listener, authenticated with HTTP Negotiate and a Kerberos token for
+  `HTTP/<host>` (one leg, RFC 4559; NTLM is not offered); the principal must belong to a user
+  with a SIP address, else 403. Documents are bounded and parsed without external entities;
+  malformed ones get a SOAP fault. Searches see enabled people and groups only; results are
+  capped (100 entries, 100 members per expansion, MemberCountLimitExceeded beyond), nested
+  groups are only named, never expanded on the server (no loops; the client asks for them), and
+  every directory value is XML-escaped on output.
+  The address book file holds enabled people with a SIP or mail address only, built from the
+  checked import; its blocks carry CRC-32 and are stored, not compressed (no decompression
+  work on the server). Refusals are audited with the peer only, never the query or the results.
+- **SRV-SR-21** Cluster traffic between nodes runs only over mutual TLS with a CA of its own
+  (not the client-facing CA); a node's id is taken from its certificate and must be in the
+  configured node list – a node never trusts an id it is told. Frames are length-prefixed and
+  bounded (1 MiB), strings bounded and free of control characters, unknown types and trailing
+  bytes close the connection; versions are negotiated (highest common one), so mixed versions
+  run side by side only within the agreed version. Partition homes are computed with fixed,
+  pinned hashes, so every node of every version agrees on them. A new registration of a user
+  at home on another node gets a signed 301 naming only a configured node's SIP address (a DNS
+  name with port, TLS); the SA it came with is dropped, nothing of the user stays behind.
+  Users registered on a node that is no longer their home (a node came back, or this one
+  drains on SIGTERM) are handed over at a configured, bounded rate: each endpoint gets a
+  deregister NOTIFY "deactivated" signed with its own SA inside its REGISTER dialog, and its
+  binding ends. The dialog identifiers kept for this (Call-ID, From tag) are bounded and of
+  plain characters; a REGISTER without them is refused. Draining ends when no endpoint is
+  left, no other node is up, or after a bounded time.
+  A link reads while it writes (a burst in both directions cannot stall both nodes), and a
+  write that does not complete within the silence limit ends the link, which then reconnects.
+  Requests for a user at home on another node cross the cluster link once: the nodes form one
+  trust domain (RFC 3325), so the sending node's P-Asserted-Identity – set from the
+  authenticated sender, From checked – is the identity the home node asserts again; messages on
+  the link carry no MS-SIPAE signature (mutual TLS protects them), and every message to an
+  endpoint is signed by the node that endpoint is connected to. From the link only proxied
+  requests and responses are taken: no registrations, subscriptions or server services, nothing
+  without an asserted identity – except requests to a conference URI, which go to the
+  conferencing of the organizer's home node (roster subscription and focus factory included)
+  only if the asserted identity is the From user; such requests are resolved locally only (never sent on to a
+  third node or back), and the SIP parser's limits apply as for clients.
+  Presence of a user lives on the user's home node; a node with watchers of that user holds a
+  replica (containers and instances) that only the home node updates, and computes each
+  watcher's view with the same container rules as for local users. A node accepts a replica
+  only for a user it watches and not for its own users; replicas are bounded like a
+  publication (instance and total size, members, containers) and the frame decoder bounds
+  counts and lengths; queued link data is bounded (64 MiB, then the link restarts).
+  Frames newer than the version agreed on a link are never sent on it and close it when
+  received (rolling update). Persistent chat across nodes (version 2) carries a user's chat to
+  the room's owner and the owner's accepted chats to every node; chat texts on the link are
+  bounded (64 KiB, then the 8000-byte protocol limit), never logged (the frame's debug form
+  shows only their length), and accepted only from a node connection. Room participants
+  (version 3) are taken only for known rooms and SIP addresses, at most one room's endpoint
+  bound per node, and leave with the node's link.
+- **SRV-SR-22** Persistent chat ([MS-XCCOSIP]) is off unless configured, and then needs the
+  store and its key (SRV-SR-16). A user reaches only its own pool and channel server (403,
+  audited); requests in a dialog must match it (481). Rooms are made only by an administrator
+  with the `chat` role (audited). Every command is checked against the user's permissions of
+  the room (join, history, chat, auditorium chat; disabled rooms grant nothing); a refusal is
+  audited with user, room and reason, never content. A chat carries the authenticated user as
+  author (another user's name: refused and audited), gets its chat ID and time from the server,
+  and goes only to the endpoints joined to its room. XCCOS documents are bounded (64 KiB,
+  16 primitives, 8000-byte chats, no DTD or entities); rooms, dialogs, joins per room and per
+  endpoint, histories and our unanswered requests are bounded; an endpoint that answers
+  404/408/410/480/481 or whose registration ends leaves its rooms. Retention deletes old chats.
+  In a cluster one node owns each room and alone gives chat IDs; it checks a chat posted by
+  another node again against the room's rules (author a user of our domains with the chat or
+  auditorium chat right; refusal audited) and drops posts for rooms it does not own. Chats from
+  the owner are taken only with a chat ID, an author address and the size limit, and once per
+  chat ID. A change of the rooms by an administrator reaches the other nodes at once
+  (`RoomsChanged`), so a removed member loses the right on every node. A manager may change
+  a room over XCCOS (cmd:updatenode; others: 403, audited); the change is audited (user and
+  room), takes only user addresses of our domains, keeps a manager and a unique name, and is
+  in force at once. Search answers only rooms the user may join and the history of rooms whose
+  history the user may read (refusal audited), bounded in hits and terms.
+- **SRV-SR-23** The Join Manager of meeting links ([MS-CONFBAS] §2.2.6) answers from the path
+  alone: no lookup, so no answer tells whether a meeting exists (an unparsable link gets the
+  empty `conf-uri` the specification names); only our domains, user parts of at most 64
+  letters, digits, `.`, `-`, `_` and exactly 32 hex digits parse; nothing of the request is
+  echoed (the incoming URL is rebuilt from the configured base and the parsed parts). Links
+  carry the 128 random bits of the conference URI (SRV-SR-09), so they cannot be guessed; a
+  link grants nothing by itself, the focus admits or holds in the lobby as for any join. GET
+  and HEAD only; answers are `no-store`, `nosniff` (set by the adapter for every answer), with a CSP of `default-src 'none'` and no
+  referrer; the browser page has no script.
+- **SRV-SR-24** Relay tokens ([MS-AVEDGEA]; `docs/architecture/media-relay.md`) go only to
+  the signed-in user, over the signed and TLS-protected SIP connection ([MS-AVEDGEA] §5.1.2–
+  5.1.3, p. 29): `from` and every `identity` must be the authenticated address, at most 8
+  tokens per request (`Forbidden`, audited as `relay-refused` with the reason, counted as
+  `commscraft_relay_refusals`). Every issue is audited as `relay-token` (user, count,
+  lifetime; never the token) and counted as `commscraft_relay_tokens`. Requests are bounded (16 KiB, depth 4, 2000 nodes, no DTD,
+  the schema's lengths and order) and answered with the documented reason phrases. Tokens
+  are HMAC-SHA-256 under keys derived from a 256-bit secret file (0600/0440, read before
+  anything is served, never logged, kept in zeroized memory); they live at most the
+  configured lifetime (1 … 480 minutes, a shorter wish of the client wins) and cannot be
+  extended (the expiry is inside the user name the password is computed from); the relay
+  checks them without state. A second secret may verify old tokens during a rotation; two
+  equal secrets are refused. No relay towards the internet is announced before the edge role.
+- **SRV-SR-25** The TURN relay ([MS-TURN]; `docs/architecture/media-relay.md`) opens
+  allocations only for tokens of our service (SRV-SR-24) whose password proves the request's
+  MESSAGE-INTEGRITY, with HMAC-SHA-256 (MS-Version ≥ 3); clients that offer only HMAC-SHA-1 are
+  refused unless `allow_sha1` is set (not in the BSI profile). Nonces are bound to the
+  client's address by HMAC under a per-process key and expire after an hour; the
+  MS-Sequence Number stops replays (window of 64); a retransmitted request gets its stored
+  answer, not a second allocation. Unauthenticated challenges are limited to 20 a second per
+  source (no amplification at scale); loopback sources (the node's own A/V MCU) are exempt. The relay never sends to loopback, unspecified,
+  multicast, broadcast, link-local or IPv4-mapped addresses, to the node's own service ports
+  or to configured `deny` networks (in Kubernetes the chart puts the pod and service networks
+  there), and only from the relay address of the peer's family (IPv6 relay addresses only
+  with `address6`, global or unique local, for MS-Version 4 clients); a peer's packets
+  reach the client only after the client sent to its IP (address-restricted). Limits:
+  allocations in all and per user (the token's identity hash), permissions per allocation,
+  a bandwidth cap per allocation and direction (BANDWIDTH), relay ports at random from a
+  configured range of unprivileged ports; idle allocations end after their lifetime, all end
+  with their token. Send failures are dropped silently (MS-TURN §3.3.5.2); everything
+  malformed is dropped. Audited: `relay-allocated` (with the IPv6 relay address, if any), `relay-freed` (bytes, reason),
+  `relay-auth-refused` and `relay-peer-denied` (each at most once a minute per source or
+  allocation), with the identity hash instead of the address; metrics
+  `commscraft_relay_allocations`, `…_auth_refused`, `…_peers_denied`, `…_dropped`.
+- **SRV-SR-26** The A/V MCU ([MS-CONFAV]; `docs/architecture/conferencing.md`, *A/V MCU*)
+  runs only where `[av]` is configured and is offered only then (getAvailableMcuTypes,
+  conference views). Audio is given only to a user who joined the focus and was admitted
+  (not in the lobby: 403), from an endpoint the focus knows (404), with an audio offer (488);
+  every refusal is audited. Media are encrypted only: an offer without an SRTP key, or a
+  re-INVITE that drops it, gets 488 – never plain RTP. The MCU is the controlled ICE agent
+  of the CommSCraft client's call media: media go only to a candidate pair that passed
+  connectivity checks and keeps consent; SRTP authentication drops everything else. A leg
+  whose media fail (no pair, consent lost, RTCP BYE) ends with a BYE; legs also end with
+  the endpoint, the user's leaving, ejection, the conference's end and an unrefreshed
+  session timer. Limits: A/V endpoints per user (486), legs per node (`max_legs`, 503);
+  frames have a fixed length, sums are clamped (no overflow), the media thread never
+  blocks the core. Host candidates use the configured UDP port range only (`[av].ports`,
+  never overlapping the relay's ports, two per leg); with `[av].relay` the MCU's relayed
+  candidates come from this node's relay with a token issued per leg (the relay's limits
+  and peer rules apply to them as to any client), waiting at most one second for them.
+  Nobody hears himself (mix minus). Muting ([MS-CONFAV] §3.2.5.4, §3.2.5.6.1): a user's
+  audio is blocked or unblocked by the user or a presenter only; unblocking needs the
+  originator's role to be allowed (mayModifyOwnFilters), so a muted audience cannot unmute
+  itself; filter rules change only by presenters, and a newcomer starts with the rule of
+  his role; a blocked leg is never mixed. Unknown keys get the documented reasons, refusals
+  are audited. Video ([MS-CONFAV] §2.2.1.1.2): taken only together with audio from the same
+  offer, encrypted like it (an offered video line without SRTP gets 488); the dominant
+  speaker's access units – or those of the participant a receiver names by its media source
+  ID – are forwarded unchanged to the others of the same conference only (never back to the
+  sender, never across conferences: a named source elsewhere is ignored), from a key frame on; a video that
+  fails ends alone and the leg keeps its audio; the MCU sends at most what it receives (no
+  transcoding). No audio or video is stored or logged. Audited: `conference-audio` (joined, hung up,
+  media failed, muted, unmuted, audience muted, audience rules changed); metrics
+  `commscraft_av_legs`, `commscraft_av_joined`, `…_ended`, `…_media_failed`,
+  `…_mute_changes`.

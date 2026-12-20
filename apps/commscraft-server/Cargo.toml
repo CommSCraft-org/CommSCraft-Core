@@ -1,0 +1,57 @@
+[package]
+name = "commscraft-server"
+description = "CommsCraft Server: a server for the CommSCraft client (clean room, security by design)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+
+[dependencies]
+# Heap profile for capacity work only (`--features heap-profile`): writes dhat-heap.json at the
+# end of a run (Ctrl-C). Never in release packages.
+dhat = { version = "0.3", optional = true }
+commscraft-sip-msg = { workspace = true }
+commscraft-srv-audit = { path = "../../crates/srv-audit" }
+commscraft-srv-cluster = { path = "../../crates/srv-cluster" }
+commscraft-srv-auth = { path = "../../crates/srv-auth" }
+commscraft-srv-certprov = { version = "0.1.0", path = "../../crates/srv-certprov" }
+commscraft-srv-conf = { path = "../../crates/srv-conf" }
+commscraft-srv-core = { path = "../../crates/srv-core" }
+commscraft-srv-relay = { path = "../../crates/srv-relay" }
+commscraft-srv-avmcu = { path = "../../crates/srv-avmcu" }
+commscraft-call-media = { workspace = true }
+commscraft-h264uc = { workspace = true }
+commscraft-media = { workspace = true }
+commscraft-rtp = { workspace = true }
+commscraft-sdp = { workspace = true }
+commscraft-turn = { workspace = true }
+commscraft-srv-gssapi = { path = "../../crates/srv-gssapi" }
+commscraft-srv-ldap = { path = "../../crates/srv-ldap" }
+commscraft-srv-ntlm = { version = "0.1.0", path = "../../crates/srv-ntlm" }
+commscraft-srv-store = { version = "0.1.0", path = "../../crates/srv-store" }
+commscraft-srv-tlsdsk = { version = "0.1.0", path = "../../crates/srv-tlsdsk" }
+commscraft-srv-web = { version = "0.1.0", path = "../../crates/srv-web" }
+getrandom = "0.4.4"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["std", "ring"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.11.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+zeroize = "1.9.2"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+commscraft-register = { workspace = true }
+commscraft-sipae = { workspace = true }
+
+[features]
+heap-profile = ["dep:dhat"]

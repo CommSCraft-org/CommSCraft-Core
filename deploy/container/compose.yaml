@@ -1,0 +1,65 @@
+# One CommsCraft server node with PostgreSQL, for Docker Compose and Podman Compose.
+#   docker compose -f deploy/container/compose.yaml up -d      (or: podman compose …)
+# ./config (next to this file) holds config.toml, the TLS certificate and key, krb5.conf and
+# server.keytab (see deploy/README.md, "Containers"); ./secrets/db-password the database
+# password. The database has no network listener: the server reaches it through a Unix socket
+# in a volume that only these two containers share.
+name: commscraft
+
+services:
+  db:
+    image: docker.io/library/postgres:17@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+    command: ["postgres", "-c", "listen_addresses="]
+    environment:
+      POSTGRES_USER: commscraft
+      POSTGRES_DB: commscraft
+      POSTGRES_PASSWORD_FILE: /run/secrets/db-password
+    secrets: [db-password]
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - db-socket:/var/run/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "commscraft", "-d", "commscraft"]
+      interval: 5s
+      retries: 30
+    networks: [none]
+    restart: unless-stopped
+
+  server:
+    image: commscraft-server:0.1.0           # built by tools/image.sh
+    pull_policy: never
+    depends_on:
+      db:
+        condition: service_healthy
+    # In config.toml: [store] postgres = "host=/var/run/postgresql dbname=commscraft user=commscraft"
+    volumes:
+      - ./config:/etc/commscraft-server:ro
+      - server-state:/var/lib/commscraft-server
+      - db-socket:/var/run/postgresql
+    environment:
+      KRB5_CONFIG: /etc/commscraft-server/krb5.conf
+      KRB5_KTNAME: FILE:/etc/commscraft-server/server.keytab
+    ports:
+      - "5061:5061"      # SIP over TLS ([server] listen = "0.0.0.0:5061")
+      - "443:8443"       # Autodiscover and web services ([autodiscover] listen = "0.0.0.0:8443")
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    user: "1001:0"
+    # Draining needs time before the stop (cluster.drain_seconds + a margin).
+    stop_grace_period: 90s
+    restart: unless-stopped
+
+networks:
+  none:
+    internal: true
+
+secrets:
+  db-password:
+    file: ./secrets/db-password
+
+volumes:
+  db-data:
+  db-socket:
+  server-state:
