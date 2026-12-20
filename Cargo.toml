@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/commscraft-server", "apps/commscraft-server-admin", "apps/commscraft-loadgen", "crates/srv-auth", "crates/srv-registrar", "crates/srv-core", "crates/srv-gssapi", "crates/srv-provisioning", "crates/srv-audit", "crates/srv-store", "crates/srv-web", "crates/srv-certprov", "crates/srv-tlsdsk", "crates/srv-ntlm", "crates/srv-proxy", "crates/srv-presence", "crates/srv-ldap", "crates/srv-cluster", "crates/srv-conf", "crates/srv-relay", "crates/srv-avmcu", "crates/srv-edge"]
+members = ["apps/commscraft-server", "apps/commscraft-server-admin", "apps/commscraft-loadgen", "crates/srv-auth", "crates/srv-registrar", "crates/srv-core", "crates/srv-gssapi", "crates/srv-provisioning", "crates/srv-audit", "crates/srv-store", "crates/srv-web", "crates/srv-certprov", "crates/srv-tlsdsk", "crates/srv-ntlm", "crates/srv-proxy", "crates/srv-presence", "crates/srv-ldap", "crates/srv-cluster", "crates/srv-conf", "crates/srv-relay", "crates/srv-avmcu", "crates/srv-edge", "crates/srv-token"]
 
 # The CommSCraft client's crates (MIT OR Apache-2.0), pinned to a client release. Local
 # development against a client working tree: a [patch] in the untracked .cargo/config.toml.

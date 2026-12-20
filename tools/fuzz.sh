@@ -7,7 +7,7 @@ set -eu
 OWNER=$1
 SECS=${2:-60}
 [ $# -gt 2 ] && shift 2 || set --
-TARGETS=${*:-"core certprov ntlm tlsdsk autodiscover audit presence ldap dlx cluster conf relay edge"}
+TARGETS=${*:-"core certprov ntlm tlsdsk autodiscover audit presence ldap dlx cluster conf relay edge token"}
 HERE=$(cd "$(dirname "$0")/.." && pwd -P)
 ROOT=$(dirname "$HERE")
 NAME=$(basename "$HERE")

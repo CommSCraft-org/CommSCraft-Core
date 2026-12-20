@@ -395,3 +395,18 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   On the front end a tunnelled connection gets the same block list, connection limit, 32 s
   first-success timer and queue bound as a direct one (SRV-SR-07). The front end pings every
   15 s; a tunnel silent for 45 s is dropped together with its client connections.
+- **SRV-SR-31** Access tokens of an external identity provider (OAuth 2.0 / OpenID Connect; the
+  server is a resource server only, `commscraft-srv-token`): a JWT access token passes only with
+  `typ` `at+jwt` (RFC 9068 §4; other values only if the operator lists them), `iss` equal to the
+  configured issuer, the configured audience in `aud`, `exp` not passed and `nbf` reached (60 s
+  leeway), the identity claim and the required scopes present, and a signature from a key of the
+  provider's JWK set with an algorithm of the BSI profile – ES256, ES384 (TR-02102-1 2026-01
+  Table 5.5, p. 58) or PS256/PS384/PS512 with a modulus of at least 3000 bits (§5.3.1 Table 5.4,
+  p. 57). Never `none` or a MAC; RS256 only where the operator allows it as a documented deviation
+  (PKCS#1 v1.5 is a legacy method, §1.5, p. 24). Tokens must be bound to a DPoP key (`cnf.jkt`,
+  RFC 9449 §6.1), and a DPoP proof passes only after all twelve checks of RFC 9449 §4.3 (type
+  `dpop+jwt`, signature with the header key, no private key members, method, normalized target
+  URI, age within 60 s and at most 5 s ahead, `ath` of the token); its `jti` goes into a bounded
+  replay cache that fails closed when full. Compact forms are at most 8 KiB, base64url must be
+  canonical without padding, a `crit` header fails, a JWK set is at most 64 KiB and 32 keys and
+  may carry no private key.
