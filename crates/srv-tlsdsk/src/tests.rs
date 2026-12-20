@@ -158,11 +158,13 @@ fn hostile_tokens_end_the_handshake() {
     // TLS 1.3 only from the client side is refused (TLS 1.2 is required for the keys).
     let mut roots = RootCertStore::empty();
     roots.add(pki().server_ca.der().clone()).unwrap();
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let mut cc = rustls::ClientConnection::new(Arc::new(cfg), HOST.try_into().unwrap()).unwrap();
     let mut hello = Vec::new();
     cc.write_tls(&mut hello).unwrap();

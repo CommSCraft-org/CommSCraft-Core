@@ -185,9 +185,19 @@ fn tls(o: &Options) -> Result<rustls::ClientConfig, String> {
         .map_err(|e| format!("{}: {e}", o.cert))?;
     let key =
         PrivateKeyDer::from_pem_file(Path::new(&o.key)).map_err(|e| format!("{}: {e}", o.key))?;
-    // Same provider choice as the server (TR-02102-2 suites; see the server's tls.rs).
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
+    // Hybrid post-quantum groups first, like the server's profile (TR-02102-2 2026-01 p. 13).
+    let provider = {
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        rustls::crypto::CryptoProvider {
+            kx_groups: vec![
+                kx_group::SECP384R1MLKEM1024,
+                kx_group::SECP256R1MLKEM768,
+                kx_group::SECP384R1,
+                kx_group::SECP256R1,
+            ],
+            ..default_provider()
+        }
+    };
     let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .map_err(|e| e.to_string())?

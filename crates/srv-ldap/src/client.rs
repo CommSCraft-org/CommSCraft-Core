@@ -473,14 +473,13 @@ pub fn tls_config(ca_pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, Error> {
     if roots.is_empty() {
         return Err(Error::Tls("no CA certificate".into()));
     }
-    // Same provider choice as the SIP listener and the store (TR-02102-2 suites).
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| Error::Tls(e.to_string()))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    // The server's TLS profile (TR-02102-2 suites, hybrid post-quantum groups first).
+    let cfg =
+        rustls::ClientConfig::builder_with_provider(Arc::new(commscraft_srv_store::tls_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .map_err(|e| Error::Tls(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     Ok(Arc::new(cfg))
 }
 

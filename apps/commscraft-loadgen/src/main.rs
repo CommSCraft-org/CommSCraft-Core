@@ -661,8 +661,7 @@ async fn main() {
         }
     }
     // ring as in the server and the client: TR-02102-2 does not yet recommend a hybrid group.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let tls = match rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
     {
