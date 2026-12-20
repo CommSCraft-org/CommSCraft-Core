@@ -396,7 +396,10 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   On the front end a tunnelled connection gets the same block list, connection limit, 32 s
   first-success timer and queue bound as a direct one (SRV-SR-07). The edge never vouches for a
   user (IEC 62443-3-3 SR 5.2, NIST SP 800-207 §2.1): it passes the handshake's `Authorization`
-  and `DPoP` values on (at most four of each, 8 KiB each, visible characters; else 400) and
+  and `DPoP` values on (at most four of each, a token of 8 KiB each, visible characters; beyond,
+  the 401 the front end would give – `invalid_request` for too many `Authorization` values,
+  `invalid_token` for a bad one, `invalid_dpop_proof` for a bad `DPoP` header – or, where no
+  identity provider is named, the values are not passed on) and
   completes the handshake only after the front end has accepted them – a refusal becomes the
   401 of SRV-SR-31, no answer within 10 s or a closed connection becomes 503. Frames other than
   Data are bounded by 32 KiB, identity provider and URL texts by 512 visible characters; a tunnel
