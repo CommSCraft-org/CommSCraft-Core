@@ -184,6 +184,7 @@ sip = "sip:alice@example.org"
 # tunnel_listen = "0.0.0.0:5072"               # open only towards the front ends
 # tunnel_ca = "/etc/commscraft-server/tls/frontend-ca.pem"   # CA of the front ends' client certificates
 # max_per_source = 32
+# public_url = "wss://sip.example.org/sip"    # what /.well-known/commscraft names; default from fqdn
 
 # On each front end: the tunnels to the edges (opened from inside only).
 # [edge_link]

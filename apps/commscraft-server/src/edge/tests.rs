@@ -20,6 +20,7 @@ impl Harness {
             slots: Arc::new(Semaphore::new(2)),
             ids: Arc::new(AtomicU64::new(100)),
             blocked: Arc::new(move |ip| ip == blocked),
+            status: Arc::new(Mutex::new(Status::default())),
         };
         let link = tokio::spawn(async move { link(front, &ctx).await });
         Self {
@@ -193,4 +194,63 @@ fn per_source_limit_and_round_robin() {
     assert_eq!(picks, [true, false, true, false]);
     t.remove(&x);
     assert!(Arc::ptr_eq(&t.pick().unwrap(), &y));
+}
+
+fn upgrade(f: impl FnOnce(&mut Upgrade)) -> Upgrade {
+    let mut u = Upgrade {
+        method: "GET".into(),
+        path: "/sip".into(),
+        connection: vec!["keep-alive, Upgrade".into()],
+        version: Some("13".into()),
+        key: Some("dGhlIHNhbXBsZSBub25jZQ==".into()),
+        protocols: vec!["sip".into()],
+    };
+    f(&mut u);
+    u
+}
+
+/// RFC 6455 §4.2.1/§4.2.2 and RFC 7118 §4.1 on the edge's external listener; the accept value
+/// is the example of RFC 6455 §1.3.
+#[test]
+fn the_edge_checks_the_websocket_opening_handshake() {
+    assert_eq!(
+        check_upgrade(&upgrade(|_| {}), "/sip").as_deref(),
+        Ok("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.method = "POST".into()), "/sip"),
+        Err(405)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.connection = vec!["close".into()]), "/sip"),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.version = Some("8".into())), "/sip"),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.version = None), "/sip"),
+        Err(400)
+    );
+    assert_eq!(check_upgrade(&upgrade(|u| u.key = None), "/sip"), Err(400));
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.key = Some("short==".into())), "/sip"),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(
+            &upgrade(|u| u.key = Some("dGhlIHNhbXBsZSBub25j!Q==".into())),
+            "/sip"
+        ),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.path = "/other".into()), "/sip"),
+        Err(404)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.protocols.clear()), "/sip"),
+        Err(400)
+    );
 }

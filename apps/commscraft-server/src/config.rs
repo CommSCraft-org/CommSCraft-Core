@@ -871,6 +871,9 @@ pub struct Edge {
     /// Certificate and key the tunnel listener shows the front ends; default: `[server]`'s.
     pub tunnel_certificate: Option<PathBuf>,
     pub tunnel_private_key: Option<PathBuf>,
+    /// The URL `/.well-known/commscraft` on the edge names; default
+    /// `wss://<server.fqdn>[:port]<path>`.
+    pub public_url: Option<String>,
     /// Client connections from one source address at most.
     #[serde(default = "default_edge_per_source")]
     pub max_per_source: usize,
@@ -1051,8 +1054,9 @@ impl Config {
             if e.max_per_source == 0 {
                 return Err("edge.max_per_source must be at least 1".into());
             }
-            if self.store.is_some() || !self.users.is_empty() || self.admin.is_some() {
-                return Err("roles: an edge has no [store], [[users]] or [admin]".into());
+            self.edge_url()?;
+            if self.store.is_some() || !self.users.is_empty() {
+                return Err("roles: an edge has no [store] or [[users]]".into());
             }
         }
         if let Some(l) = &self.edge_link {
@@ -1199,7 +1203,8 @@ impl Config {
                     return Err("admin: names are 1 … 64 of A-Z a-z 0-9 - _ . @".into());
                 }
             }
-            if self.store.is_none() {
+            // Without the front end (edge, relay) the API shows status and metrics only.
+            if self.store.is_none() && self.roles().frontend {
                 return Err("admin needs a [store]".into());
             }
         }
@@ -1486,6 +1491,19 @@ impl Config {
         commscraft_srv_web::wellknown::check_url(&url)
             .map_err(|e| format!("websocket.public_url: {e}: {url}"))?;
         Ok(Some(url))
+    }
+
+    /// The URL the edge's `/.well-known/commscraft` names (SRV-SR-28, SRV-SR-30).
+    pub fn edge_url(&self) -> Result<String, String> {
+        let e = self.edge.as_ref().ok_or("no [edge]")?;
+        let url = match &e.public_url {
+            Some(u) => u.clone(),
+            None if e.listen.port() == 443 => format!("wss://{}{}", self.server.fqdn, e.path),
+            None => format!("wss://{}:{}{}", self.server.fqdn, e.listen.port(), e.path),
+        };
+        commscraft_srv_web::wellknown::check_url(&url)
+            .map_err(|x| format!("edge.public_url: {x}: {url}"))?;
+        Ok(url)
     }
 
     /// The Autodiscover service configuration (SRV-SR-17 checked).
@@ -1805,6 +1823,27 @@ sip = "sip:Alice@example.test"
         assert!(r.edge && !r.frontend && !r.web);
         let e = c.edge.as_ref().unwrap();
         assert_eq!((e.path.as_str(), e.max_per_source), ("/sip", 32));
+        assert_eq!(c.edge_url().unwrap(), "wss://edge.example.test/sip");
+        let announced = edge.replace(
+            "tunnel_ca",
+            "public_url = \"wss://sip.example.test/sip\"\ntunnel_ca",
+        );
+        let c = Config::parse(&format!("roles = [\"edge\"]\n{server}{announced}")).unwrap();
+        assert_eq!(c.edge_url().unwrap(), "wss://sip.example.test/sip");
+        for bad_url in [
+            "https://sip.example.test/sip",
+            "wss://192.0.2.1/sip",
+            "wss://u@sip.example.test/sip",
+        ] {
+            let t = edge.replace(
+                "tunnel_ca",
+                &format!("public_url = \"{bad_url}\"\ntunnel_ca"),
+            );
+            assert!(
+                Config::parse(&format!("roles = [\"edge\"]\n{server}{t}")).is_err(),
+                "{bad_url}"
+            );
+        }
         let ports = c.service_ports();
         assert!(ports.contains(&443) && ports.contains(&5072) && !ports.contains(&5061));
         let relay = "[relay]\nsecret_file = \"/r\"\naddress = \"192.0.2.50\"\n";
@@ -1812,6 +1851,13 @@ sip = "sip:Alice@example.test"
             "roles = [\"edge\", \"relay\"]\n{server}{edge}{relay}"
         ))
         .is_ok());
+        // Status and metrics through [admin] without a store, on nodes without the front end.
+        let admin = format!(
+            "[admin]\nlisten = \"127.0.0.1:8443\"\nclient_ca = \"/a.pem\"\n[[admin.admins]]\nname = \"ops\"\nfingerprint = \"{}\"\nroles = [\"read\"]\n",
+            "ab".repeat(32)
+        );
+        assert!(Config::parse(&format!("roles = [\"edge\"]\n{server}{edge}{admin}")).is_ok());
+        assert!(Config::parse(&format!("{GOOD}\n{admin}")).is_err());
         let bad =
             |head: &str, tail: &str| Config::parse(&format!("{head}\n{server}{tail}")).is_err();
         // Role and section go together.

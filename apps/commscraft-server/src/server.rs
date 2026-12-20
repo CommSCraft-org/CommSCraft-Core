@@ -356,8 +356,20 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         if let Ok(mut s) = shared.status.lock() {
             s.ready = true;
         }
+        // Without the core loop the uptime is kept here (status and metrics of the admin API).
+        let status = shared.status.clone();
+        tokio::spawn(async move {
+            let started = now();
+            let mut t = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                t.tick().await;
+                if let Ok(mut s) = status.lock() {
+                    s.uptime_seconds = now().saturating_sub(started);
+                }
+            }
+        });
         if roles.edge {
-            return crate::edge::run(cfg.clone()).await;
+            return crate::edge::run(cfg.clone(), shared.status.clone()).await;
         }
         std::future::pending::<()>().await;
         return Ok(());
@@ -604,6 +616,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 slots: slots.clone(),
                 ids: ids.clone(),
                 blocked: Arc::new(move |ip| is_blocked(&blocked, Source::from(ip), now())),
+                status: shared.status.clone(),
             },
         )?;
     }
