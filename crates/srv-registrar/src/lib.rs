@@ -473,6 +473,19 @@ impl Registrar {
         self.remove_where(|b| b.conn == conn)
     }
 
+    /// The bindings of connection `from` now go over `to` with security association `sa`
+    /// (make-before-break of a token sign-in): they stay registered, nobody sees them leave.
+    /// Returns how many moved.
+    pub fn move_connection(&mut self, from: ConnId, to: ConnId, sa: SaId) -> usize {
+        let mut n = 0;
+        for b in self.bindings.values_mut().filter(|b| b.conn == from) {
+            b.conn = to;
+            b.sa = sa;
+            n += 1;
+        }
+        n
+    }
+
     pub fn drop_sa(&mut self, sa: SaId) -> Vec<Binding> {
         self.remove_where(|b| b.sa == sa)
     }

@@ -192,6 +192,10 @@ pub enum Outcome {
         /// Other connections whose SA for the same endpoint was replaced; the transport closes
         /// them ([MS-CONMGMT] 20250520 §3.5.5, p. 20).
         replaced: Vec<ConnId>,
+        /// Connections authenticated by their transport (an access token) for the same endpoint
+        /// and principal that this one takes over (make-before-break before the token ends):
+        /// their bindings move here instead of ending, the transport closes them.
+        moved: Vec<ConnId>,
         /// This request established the SA (a sign-in, not a follow-up request).
         first: bool,
     },
@@ -475,6 +479,7 @@ impl Authenticator {
                 aor,
                 principal,
                 replaced: Vec::new(),
+                moved: Vec::new(),
                 first: false,
             };
         }
@@ -497,14 +502,25 @@ impl Authenticator {
                 principal: None,
             };
         }
-        let mut replaced: Vec<ConnId> = self
+        // The same endpoint on another connection: one signed in the same way by the same
+        // principal moves here (make-before-break, SRV-SR-31); any other is replaced.
+        let mut replaced: Vec<ConnId> = Vec::new();
+        let mut moved: Vec<ConnId> = Vec::new();
+        for s in self
             .sas
             .values()
             .filter(|s| s.aor == aor && s.epid == epid && s.conn != conn)
-            .map(|s| s.conn)
-            .collect();
-        replaced.sort_unstable();
-        replaced.dedup();
+        {
+            if s.mic.is_none() && s.principal == principal && self.bound.contains_key(&s.conn) {
+                moved.push(s.conn);
+            } else {
+                replaced.push(s.conn);
+            }
+        }
+        for v in [&mut replaced, &mut moved] {
+            v.sort_unstable();
+            v.dedup();
+        }
         self.sas.retain(|_, s| !(s.aor == aor && s.epid == epid));
         let opaque = self.unique_opaque(rng);
         let id = SaId(self.next);
@@ -534,6 +550,7 @@ impl Authenticator {
             aor,
             principal,
             replaced,
+            moved,
             first: true,
         }
     }
@@ -897,6 +914,7 @@ impl Authenticator {
             aor,
             principal,
             replaced,
+            moved: Vec::new(),
             first: true,
         }
     }
@@ -1102,6 +1120,7 @@ impl Authenticator {
             aor,
             principal,
             replaced,
+            moved: Vec::new(),
             first,
         }
     }
