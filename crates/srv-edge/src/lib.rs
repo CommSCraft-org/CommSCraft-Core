@@ -8,31 +8,137 @@
 //!
 //! ```text
 //! frame = length:u32 (big endian, of what follows) kind:u8 conn:u64 body
-//! Hello  (1)  conn 0, body: version:u8
-//! Open   (2)  body: family:u8 (4|6) address (4|16 octets) port:u16 – the client's address
-//! Data   (3)  body: one SIP message
-//! Close  (4)  body empty
-//! Ping   (5)  conn 0, body empty
-//! Pong   (6)  conn 0, body empty
+//! Hello    (1)  conn 0, front end → edge, body: version:u8
+//! Open     (2)  edge → front end, body: family:u8 (4|6) address (4|16 octets) port:u16 – the
+//!               client's address
+//! Data     (3)  body: one SIP message
+//! Close    (4)  body empty
+//! Ping     (5)  conn 0, body empty
+//! Pong     (6)  conn 0, body empty
+//! Announce (7)  conn 0, front end → edge, body empty (no identity provider) or
+//!               issuer, client_id, scope as text (each len:u16 octets) – for the edge's
+//!               `/.well-known/commscraft`
+//! Site     (8)  conn 0, edge → front end, body: the edge's WebSocket URL as text
+//! Auth     (9)  edge → front end, after Open: the handshake's credentials,
+//!               body: count of Authorization values:u8, count of DPoP values:u8, then each
+//!               value as len:u16 octets (Authorization values first)
+//! Accept  (10)  front end → edge, body: until:u64 (end of the token, Unix seconds; 0: none)
+//! Refuse  (11)  front end → edge, body: error:u8 (0 none, 1 invalid_request, 2 invalid_token,
+//!               3 invalid_dpop_proof)
 //! ```
+//!
+//! The edge never vouches for a user: it hands the credentials of the WebSocket handshake to the
+//! front end, which checks them and answers with Accept or Refuse before the edge completes the
+//! handshake (a Close instead: the front end cannot take the connection). A compromised edge
+//! thus cannot sign anybody in (IEC 62443-3-3 SR 5.2 zones, NIST SP 800-207 §2.1 tenet 6).
 //!
 //! Sans-I/O: [`encode`] writes a frame, [`Decoder`] takes bytes and hands out frames.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The tunnel version this build speaks.
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 /// Octets before the body: kind and connection number.
 const HEAD: usize = 1 + 8;
+/// The largest body of a frame other than Data.
+pub const MAX_CONTROL: usize = 32 * 1024;
+/// Text fields (issuer, client id, scope, URL) at most.
+pub const MAX_TEXT: usize = 512;
+/// Credential values (of each header) at most, and the length of one.
+pub const MAX_VALUES: usize = 4;
+pub const MAX_VALUE: usize = 8 * 1024 + 16;
+
+/// The identity provider a front end names to clients of the edge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Idp {
+    pub issuer: String,
+    pub client_id: String,
+    pub scope: String,
+}
+
+impl Idp {
+    /// Whether it fits an Announce frame (else the front end names none).
+    pub fn fits(&self) -> bool {
+        self.issuer.starts_with("https://")
+            && text(self.issuer.as_bytes(), MAX_TEXT, false).is_ok()
+            && text(self.client_id.as_bytes(), MAX_TEXT, false).is_ok()
+            && text(self.scope.as_bytes(), MAX_TEXT, true).is_ok()
+    }
+}
+
+/// The error a refused handshake names (RFC 9449 §7.1, RFC 6750 §3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthError {
+    InvalidRequest,
+    InvalidToken,
+    InvalidDpopProof,
+}
+
+impl AuthError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidToken => "invalid_token",
+            Self::InvalidDpopProof => "invalid_dpop_proof",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "invalid_request" => Some(Self::InvalidRequest),
+            "invalid_token" => Some(Self::InvalidToken),
+            "invalid_dpop_proof" => Some(Self::InvalidDpopProof),
+            _ => None,
+        }
+    }
+
+    fn code(e: Option<Self>) -> u8 {
+        match e {
+            None => 0,
+            Some(Self::InvalidRequest) => 1,
+            Some(Self::InvalidToken) => 2,
+            Some(Self::InvalidDpopProof) => 3,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    Hello { version: u8 },
-    Open { conn: u64, peer: SocketAddr },
-    Data { conn: u64, data: Vec<u8> },
-    Close { conn: u64 },
+    Hello {
+        version: u8,
+    },
+    Open {
+        conn: u64,
+        peer: SocketAddr,
+    },
+    Data {
+        conn: u64,
+        data: Vec<u8>,
+    },
+    Close {
+        conn: u64,
+    },
     Ping,
     Pong,
+    Announce {
+        idp: Option<Idp>,
+    },
+    Site {
+        url: String,
+    },
+    Auth {
+        conn: u64,
+        authorization: Vec<String>,
+        dpop: Vec<String>,
+    },
+    Accept {
+        conn: u64,
+        until: u64,
+    },
+    Refuse {
+        conn: u64,
+        error: Option<AuthError>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +176,30 @@ pub fn encode(f: &Frame) -> Vec<u8> {
         Frame::Close { conn } => (4, *conn, Vec::new()),
         Frame::Ping => (5, 0, Vec::new()),
         Frame::Pong => (6, 0, Vec::new()),
+        Frame::Announce { idp } => {
+            let mut b = Vec::new();
+            if let Some(i) = idp {
+                for t in [&i.issuer, &i.client_id, &i.scope] {
+                    put(&mut b, t);
+                }
+            }
+            (7, 0, b)
+        }
+        Frame::Site { url } => (8, 0, url.as_bytes().to_vec()),
+        Frame::Auth {
+            conn,
+            authorization,
+            dpop,
+        } => {
+            let count = |v: &Vec<String>| u8::try_from(v.len()).unwrap_or(u8::MAX);
+            let mut b = vec![count(authorization), count(dpop)];
+            for v in authorization.iter().chain(dpop) {
+                put(&mut b, v);
+            }
+            (9, *conn, b)
+        }
+        Frame::Accept { conn, until } => (10, *conn, until.to_be_bytes().to_vec()),
+        Frame::Refuse { conn, error } => (11, *conn, vec![AuthError::code(*error)]),
     };
     let len = HEAD.saturating_add(body.len());
     let mut out = Vec::with_capacity(4usize.saturating_add(len));
@@ -80,19 +210,26 @@ pub fn encode(f: &Frame) -> Vec<u8> {
     out
 }
 
+/// A text with its length in front.
+fn put(b: &mut Vec<u8>, t: &str) {
+    b.extend_from_slice(&u16::try_from(t.len()).unwrap_or(u16::MAX).to_be_bytes());
+    b.extend_from_slice(t.as_bytes());
+}
+
 /// Takes the bytes of a tunnel and hands out its frames; a frame above `max_frame` octets is an
 /// error before it is buffered.
 pub struct Decoder {
     buf: Vec<u8>,
-    max_frame: usize,
+    max_data: usize,
 }
 
 impl Decoder {
-    /// `max_data`: the largest SIP message a Data frame may carry.
+    /// `max_data`: the largest SIP message a Data frame may carry; other frames carry at most
+    /// [`MAX_CONTROL`] octets.
     pub fn new(max_data: usize) -> Self {
         Self {
             buf: Vec::new(),
-            max_frame: max_data.saturating_add(HEAD),
+            max_data,
         }
     }
 
@@ -107,7 +244,20 @@ impl Decoder {
             return Ok(None);
         };
         let len = usize::try_from(u32::from_be_bytes(len)).unwrap_or(usize::MAX);
-        if !(HEAD..=self.max_frame).contains(&len) {
+        let most = self.max_data.max(MAX_CONTROL).saturating_add(HEAD);
+        if !(HEAD..=most).contains(&len) {
+            return Err(Error::Length(len));
+        }
+        // The kind decides the limit, before the body is buffered.
+        let Some(&kind) = self.buf.get(4) else {
+            return Ok(None);
+        };
+        let body_max = if kind == 3 {
+            self.max_data
+        } else {
+            MAX_CONTROL
+        };
+        if len > body_max.saturating_add(HEAD) {
             return Err(Error::Length(len));
         }
         let Some(frame) = self.buf.get(4..4usize.saturating_add(len)) else {
@@ -172,7 +322,108 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
         5 if body.is_empty() => none(Frame::Ping),
         6 if body.is_empty() => none(Frame::Pong),
         4..=6 => Err(Error::Body),
+        7 if body.is_empty() => none(Frame::Announce { idp: None }),
+        7 => {
+            let mut r = Reader(body);
+            let issuer = r.text(MAX_TEXT, false)?;
+            let client_id = r.text(MAX_TEXT, false)?;
+            let scope = r.text(MAX_TEXT, true)?;
+            r.end()?;
+            if !issuer.starts_with("https://") {
+                return Err(Error::Body);
+            }
+            none(Frame::Announce {
+                idp: Some(Idp {
+                    issuer,
+                    client_id,
+                    scope,
+                }),
+            })
+        }
+        8 => {
+            let url = text(body, MAX_TEXT, false)?;
+            if !url.starts_with("wss://") {
+                return Err(Error::Body);
+            }
+            none(Frame::Site { url })
+        }
+        9 => {
+            let mut r = Reader(body);
+            let na = usize::from(r.byte()?);
+            let nd = usize::from(r.byte()?);
+            if na > MAX_VALUES || nd > MAX_VALUES {
+                return Err(Error::Body);
+            }
+            let authorization = (0..na)
+                .map(|_| r.text(MAX_VALUE, true))
+                .collect::<Result<Vec<_>, _>>()?;
+            let dpop = (0..nd)
+                .map(|_| r.text(MAX_VALUE, true))
+                .collect::<Result<Vec<_>, _>>()?;
+            r.end()?;
+            some(Frame::Auth {
+                conn,
+                authorization,
+                dpop,
+            })
+        }
+        10 => {
+            let until = u64::from_be_bytes(body.try_into().map_err(|_| Error::Body)?);
+            some(Frame::Accept { conn, until })
+        }
+        11 => {
+            let error = match body {
+                [0] => None,
+                [1] => Some(AuthError::InvalidRequest),
+                [2] => Some(AuthError::InvalidToken),
+                [3] => Some(AuthError::InvalidDpopProof),
+                _ => return Err(Error::Body),
+            };
+            some(Frame::Refuse { conn, error })
+        }
         k => Err(Error::Kind(k)),
+    }
+}
+
+/// Text of 1 … `max` visible ASCII characters (with `spaces`, also inner spaces): nothing that
+/// could break a header or a JSON document.
+fn text(b: &[u8], max: usize, spaces: bool) -> Result<String, Error> {
+    let ok = !b.is_empty()
+        && b.len() <= max
+        && b.iter()
+            .all(|&c| c.is_ascii_graphic() || (spaces && c == b' '))
+        && b.first() != Some(&b' ')
+        && b.last() != Some(&b' ');
+    if !ok {
+        return Err(Error::Body);
+    }
+    String::from_utf8(b.to_vec()).map_err(|_| Error::Body)
+}
+
+/// Reads the fields of a body in order.
+struct Reader<'a>(&'a [u8]);
+
+impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8, Error> {
+        let (&b, rest) = self.0.split_first().ok_or(Error::Body)?;
+        self.0 = rest;
+        Ok(b)
+    }
+
+    fn text(&mut self, max: usize, spaces: bool) -> Result<String, Error> {
+        let (len, rest) = self.0.split_at_checked(2).ok_or(Error::Body)?;
+        let len = usize::from(u16::from_be_bytes(len.try_into().map_err(|_| Error::Body)?));
+        let (t, rest) = rest.split_at_checked(len).ok_or(Error::Body)?;
+        self.0 = rest;
+        text(t, max, spaces)
+    }
+
+    fn end(&self) -> Result<(), Error> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Body)
+        }
     }
 }
 

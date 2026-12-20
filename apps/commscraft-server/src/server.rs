@@ -390,6 +390,21 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         "listening on {} (SIP over TLS) as {}",
         cfg.server.listen, cfg.server.fqdn
     ));
+    // Access tokens of the provider (SRV-SR-31), at our WebSocket and the edges': one verifier,
+    // so one replay cache; the key set is kept current.
+    let oidc = match &cfg.oidc {
+        Some(o) => {
+            let url = cfg.websocket_url()?;
+            let v = Arc::new(crate::oidc::Verifier::new(o, url.as_deref()));
+            tokio::spawn(crate::oidc::refresh(v.clone(), o.clone()));
+            audit::info(&format!(
+                "access tokens of {} accepted at the WebSocket",
+                o.issuer
+            ));
+            Some(v)
+        }
+        None => None,
+    };
     // SIP over secure WebSocket (RFC 7118), if configured.
     let websocket = match &cfg.websocket {
         Some(w) => {
@@ -406,20 +421,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 "listening on {} (SIP over secure WebSocket, path {})",
                 w.listen, w.path
             ));
-            // Access tokens of the provider (SRV-SR-31): the key set is kept current.
-            let oidc = match (&cfg.oidc, cfg.websocket_url()?) {
-                (Some(o), Some(url)) => {
-                    let v = Arc::new(crate::oidc::Verifier::new(o, &url));
-                    tokio::spawn(crate::oidc::refresh(v.clone(), o.clone()));
-                    audit::info(&format!(
-                        "access tokens of {} accepted at the WebSocket",
-                        o.issuer
-                    ));
-                    Some(v)
-                }
-                _ => None,
-            };
-            Some((l, tls, Arc::<str>::from(w.path.as_str()), oidc))
+            Some((l, tls, Arc::<str>::from(w.path.as_str()), oidc.clone()))
         }
         None => None,
     };
@@ -632,6 +634,12 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 ids: ids.clone(),
                 blocked: Arc::new(move |ip| is_blocked(&blocked, Source::from(ip), now())),
                 status: shared.status.clone(),
+                oidc: oidc.clone(),
+                idp: cfg.oidc.as_ref().map(|o| commscraft_srv_edge::Idp {
+                    issuer: o.issuer.clone(),
+                    client_id: o.client_id.clone(),
+                    scope: o.scope.clone(),
+                }),
             },
         )?;
     }

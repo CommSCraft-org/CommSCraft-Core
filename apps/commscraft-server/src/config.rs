@@ -1232,9 +1232,9 @@ impl Config {
         self.websocket_url()?;
         if let Some(o) = &self.oidc {
             o.check()?;
-            if self.websocket.is_none() {
+            if self.websocket.is_none() && self.edge_link.is_none() {
                 return Err(
-                    "[oidc] needs [websocket]: tokens come with the WebSocket handshake".into(),
+                    "[oidc] needs [websocket] or [edge_link]: tokens come with the WebSocket handshake".into(),
                 );
             }
         }
@@ -1813,7 +1813,8 @@ principal = "alice@CONTOSO.TEST"
 sip = "sip:Alice@example.test"
 "#;
 
-    /// SRV-SR-31: the provider settings are checked at start-up; tokens need a WebSocket.
+    /// SRV-SR-31: the provider settings are checked at start-up; tokens need a WebSocket (ours
+    /// or an edge's).
     #[test]
     fn the_oidc_section_is_checked() {
         let ws = "[websocket]\nlisten = \"0.0.0.0:8445\"\n";
@@ -1833,8 +1834,10 @@ sip = "sip:Alice@example.test"
         );
         assert!(
             Config::parse(&format!("{GOOD}\n{}", oidc(""))).is_err(),
-            "needs [websocket]"
+            "needs [websocket] or [edge_link]"
         );
+        let link = "[edge_link]\nedges = [\"edge.example.test:5072\"]\nca = \"/e.pem\"\ncertificate = \"/f.pem\"\nprivate_key = \"/f.key\"\n";
+        assert!(Config::parse(&format!("{GOOD}\n{link}{}", oidc(""))).is_ok());
         for bad in [
             "issuer = \"http://idp.example.test\"",
             "issuer = \"https://idp.example.test/?x\"",

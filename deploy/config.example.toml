@@ -74,7 +74,7 @@ sqlite = "/var/lib/commscraft-server/store.db"
 #                                              # or a reverse proxy).
 
 # Sign-in with access tokens of an OpenID Connect provider at the WebSocket (SRV-SR-31; needs
-# [websocket]). DPoP-bound JWT access tokens only; the user is the SIP address in identity_claim.
+# [websocket] or [edge_link]: the front end also checks the tokens its edges pass on). DPoP-bound JWT access tokens only; the user is the SIP address in identity_claim.
 # [oidc]
 # issuer = "https://idp.contoso.test/realms/commscraft"   # compared exactly with iss
 # audience = "commscraft"                  # expected in aud

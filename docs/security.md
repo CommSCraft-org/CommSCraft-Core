@@ -394,7 +394,13 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   for them; anything else is 404. Headers within 10 s, a connection is upgraded or closed
   within 30 s.
   On the front end a tunnelled connection gets the same block list, connection limit, 32 s
-  first-success timer and queue bound as a direct one (SRV-SR-07). The front end pings every
+  first-success timer and queue bound as a direct one (SRV-SR-07). The edge never vouches for a
+  user (IEC 62443-3-3 SR 5.2, NIST SP 800-207 §2.1): it passes the handshake's `Authorization`
+  and `DPoP` values on (at most four of each, 8 KiB each, visible characters; else 400) and
+  completes the handshake only after the front end has accepted them – a refusal becomes the
+  401 of SRV-SR-31, no answer within 10 s or a closed connection becomes 503. Frames other than
+  Data are bounded by 32 KiB, identity provider and URL texts by 512 visible characters; a tunnel
+  of another version is closed. The front end pings every
   15 s; a tunnel silent for 45 s is dropped together with its client connections.
 - **SRV-SR-31** Access tokens of an external identity provider (OAuth 2.0 / OpenID Connect; the
   server is a resource server only, `commscraft-srv-token`): a JWT access token passes only with
@@ -422,3 +428,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   provider's metadata and key set are fetched over HTTPS with configured trust anchors only (no
   redirects, 64 KiB, 10 s), the metadata's `issuer` must be identical (RFC 8414 §3.3); until a
   key set is loaded every token fails.
+  Through an edge (SRV-SR-30) the front end checks the token with the same verifier (one replay
+  cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
+  every token fails. The edge holds no key set and answers only as the front end decides; both
+  close the connection when the token expires.
