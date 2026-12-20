@@ -44,6 +44,13 @@ pub struct Config {
     pub relay: Option<Relay>,
     #[serde(default)]
     pub av: Option<Av>,
+    /// The edge in the DMZ (role `edge`): client connections from outside, carried to the front
+    /// ends over tunnels they open.
+    #[serde(default)]
+    pub edge: Option<Edge>,
+    /// The tunnels this front end opens to edges.
+    #[serde(default)]
+    pub edge_link: Option<EdgeLink>,
     /// Who may use which SIP address, in addition to the users in the store.
     #[serde(default)]
     pub users: Vec<User>,
@@ -840,6 +847,83 @@ pub enum Role {
     /// The web services (`[autodiscover]`: Autodiscover, `/.well-known/commscraft`, meeting
     /// links, address book, certificate service).
     Web,
+    /// The edge in the DMZ (`[edge]`): SIP over secure WebSocket from outside, carried to the
+    /// front ends over tunnels they open; no keytab, no store, no directory.
+    Edge,
+}
+
+/// `[edge]`: the edge's two listeners.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Edge {
+    /// SIP over secure WebSocket from outside, e.g. `0.0.0.0:443`.
+    pub listen: SocketAddr,
+    /// Request path of the WebSocket handshake.
+    #[serde(default = "default_ws_path")]
+    pub path: String,
+    /// Certificate and key for clients (a publicly trusted one); default: `[server]`'s.
+    pub certificate: Option<PathBuf>,
+    pub private_key: Option<PathBuf>,
+    /// The tunnels from the front ends, e.g. `0.0.0.0:5072` (open only towards them).
+    pub tunnel_listen: SocketAddr,
+    /// PEM: the CA of the front ends' client certificates (only these may open a tunnel).
+    pub tunnel_ca: PathBuf,
+    /// Certificate and key the tunnel listener shows the front ends; default: `[server]`'s.
+    pub tunnel_certificate: Option<PathBuf>,
+    pub tunnel_private_key: Option<PathBuf>,
+    /// Client connections from one source address at most.
+    #[serde(default = "default_edge_per_source")]
+    pub max_per_source: usize,
+}
+
+fn default_edge_per_source() -> usize {
+    32
+}
+
+/// `[edge_link]`: the edges this front end serves.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeLink {
+    /// `host:port` of each edge's tunnel listener; the host is checked against its certificate.
+    pub edges: Vec<String>,
+    /// PEM: the CA of the edges' tunnel certificates.
+    pub ca: PathBuf,
+    /// The front end's client certificate and key for the tunnels.
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+}
+
+impl EdgeLink {
+    /// The edges as (host, port), checked.
+    pub fn targets(&self) -> Result<Vec<(String, u16)>, String> {
+        if self.edges.is_empty() {
+            return Err("edge_link.edges: name at least one edge".into());
+        }
+        self.edges
+            .iter()
+            .map(|e| {
+                let (h, p) = e
+                    .rsplit_once(':')
+                    .ok_or_else(|| format!("edge_link.edges: {e}: host:port expected"))?;
+                let port: u16 = p
+                    .parse()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| format!("edge_link.edges: {e}: bad port"))?;
+                let ok = !h.is_empty()
+                    && h.len() <= 253
+                    && h.split('.').all(|l| {
+                        !l.is_empty()
+                            && l.len() <= 63
+                            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    });
+                if !ok {
+                    return Err(format!("edge_link.edges: {e}: a DNS name is needed"));
+                }
+                Ok((h.to_ascii_lowercase(), port))
+            })
+            .collect()
+    }
 }
 
 /// The effective roles of a node.
@@ -849,6 +933,7 @@ pub struct Roles {
     pub relay: bool,
     pub media: bool,
     pub web: bool,
+    pub edge: bool,
 }
 
 impl Roles {
@@ -859,6 +944,7 @@ impl Roles {
             ("relay", self.relay),
             ("media", self.media),
             ("web", self.web),
+            ("edge", self.edge),
         ]
         .into_iter()
         .filter_map(|(n, on)| on.then_some(n))
@@ -876,12 +962,14 @@ impl Config {
                 relay: list.contains(&Role::Relay),
                 media: list.contains(&Role::Media),
                 web: list.contains(&Role::Web),
+                edge: list.contains(&Role::Edge),
             },
             None => Roles {
                 frontend: true,
                 relay: self.relay.as_ref().is_some_and(|r| r.serve),
                 media: self.av.is_some(),
                 web: self.autodiscover.is_some(),
+                edge: false,
             },
         }
     }
@@ -898,6 +986,10 @@ impl Config {
         ports.extend(self.health.as_ref().map(|a| a.listen.port()));
         ports.extend(self.autodiscover.as_ref().map(|a| a.listen.port()));
         ports.extend(self.cluster.as_ref().map(|a| a.listen.port()));
+        if let Some(e) = &self.edge {
+            ports.push(e.listen.port());
+            ports.push(e.tunnel_listen.port());
+        }
         ports
     }
 
@@ -940,6 +1032,32 @@ impl Config {
                 "roles: [autodiscover] needs the web role".into()
             });
         }
+        if r.edge != self.edge.is_some() {
+            return Err(if r.edge {
+                "roles: edge needs [edge]".into()
+            } else {
+                "roles: [edge] needs the edge role".into()
+            });
+        }
+        if r.edge && (r.frontend || r.media || r.web) {
+            // The edge sits in the DMZ: nothing there may hold the keytab, the store or the
+            // user CA key.
+            return Err("roles: edge goes only with relay (the DMZ holds no keys)".into());
+        }
+        if let Some(e) = &self.edge {
+            if !e.path.starts_with('/') {
+                return Err(format!("edge.path must start with '/': {}", e.path));
+            }
+            if e.max_per_source == 0 {
+                return Err("edge.max_per_source must be at least 1".into());
+            }
+            if self.store.is_some() || !self.users.is_empty() || self.admin.is_some() {
+                return Err("roles: an edge has no [store], [[users]] or [admin]".into());
+            }
+        }
+        if let Some(l) = &self.edge_link {
+            l.targets()?;
+        }
         if !r.frontend {
             for (name, set) in [
                 ("websocket", self.websocket.is_some()),
@@ -947,6 +1065,7 @@ impl Config {
                 ("ldap", self.ldap.is_some()),
                 ("ntlm_test_mode", self.ntlm_test_mode.is_some()),
                 ("persistent_chat", self.persistent_chat.is_some()),
+                ("edge_link", self.edge_link.is_some()),
             ] {
                 if set {
                     return Err(format!("roles: [{name}] needs the frontend role"));
@@ -1621,7 +1740,8 @@ sip = "sip:Alice@example.test"
                 frontend: true,
                 relay: true,
                 media: false,
-                web: true
+                web: true,
+                edge: false
             }
         );
         let c = with("", &token_only).unwrap();
@@ -1648,7 +1768,6 @@ sip = "sip:Alice@example.test"
         for (roles, rest) in [
             ("roles = []", String::new()),
             ("roles = [\"frontend\", \"frontend\"]", String::new()),
-            ("roles = [\"edge\"]", String::new()),
             ("roles = [\"relay\"]", String::new()),
             ("roles = [\"relay\"]", token_only.clone()),
             ("roles = [\"frontend\"]", relay.to_string()),
@@ -1673,6 +1792,83 @@ sip = "sip:Alice@example.test"
         assert!(ports.contains(&5061) && ports.contains(&8445), "{ports:?}");
         let c = Config::parse(&format!("roles = [\"relay\"]\n{GOOD}\n{relay}")).unwrap();
         assert!(!c.service_ports().contains(&5061));
+    }
+
+    /// SRV-SR-30: an edge goes only with the relay, holds no users, store or admin API, and
+    /// front ends name their edges by DNS name.
+    #[test]
+    fn the_edge_stays_apart_from_everything_that_holds_keys() {
+        let server = "[server]\nfqdn = \"edge.example.test\"\nlisten = \"0.0.0.0:5061\"\ncertificate = \"/c\"\nprivate_key = \"/k\"\ndomains = [\"example.test\"]\n";
+        let edge = "[edge]\nlisten = \"0.0.0.0:443\"\ntunnel_listen = \"0.0.0.0:5072\"\ntunnel_ca = \"/fe-ca.pem\"\n";
+        let c = Config::parse(&format!("roles = [\"edge\"]\n{server}{edge}")).unwrap();
+        let r = c.roles();
+        assert!(r.edge && !r.frontend && !r.web);
+        let e = c.edge.as_ref().unwrap();
+        assert_eq!((e.path.as_str(), e.max_per_source), ("/sip", 32));
+        let ports = c.service_ports();
+        assert!(ports.contains(&443) && ports.contains(&5072) && !ports.contains(&5061));
+        let relay = "[relay]\nsecret_file = \"/r\"\naddress = \"192.0.2.50\"\n";
+        assert!(Config::parse(&format!(
+            "roles = [\"edge\", \"relay\"]\n{server}{edge}{relay}"
+        ))
+        .is_ok());
+        let bad =
+            |head: &str, tail: &str| Config::parse(&format!("{head}\n{server}{tail}")).is_err();
+        // Role and section go together.
+        assert!(bad("roles = [\"edge\"]", ""));
+        assert!(bad("roles = [\"relay\"]", &format!("{edge}{relay}")));
+        // Nothing that holds keys or users in the DMZ.
+        assert!(bad("roles = [\"edge\", \"frontend\"]", edge));
+        assert!(bad(
+            "roles = [\"edge\"]",
+            &format!(
+                "{edge}[[users]]\nprincipal = \"a@CONTOSO.TEST\"\nsip = \"sip:a@example.test\"\n"
+            )
+        ));
+        assert!(bad(
+            "roles = [\"edge\"]",
+            &format!("{edge}[websocket]\nlisten = \"0.0.0.0:8445\"\n")
+        ));
+        assert!(bad(
+            "roles = [\"edge\"]",
+            &edge.replace("tunnel_ca", "path = \"sip\"\ntunnel_ca")
+        ));
+        assert!(bad(
+            "roles = [\"edge\"]",
+            &format!("{edge}max_per_source = 0\n")
+        ));
+        // The front end's links: DNS names with ports, never on a node without the front end.
+        let link = |edges: &str| {
+            format!("[edge_link]\nedges = [{edges}]\nca = \"/e.pem\"\ncertificate = \"/f.pem\"\nprivate_key = \"/f.key\"\n")
+        };
+        let c = Config::parse(&format!(
+            "{GOOD}\n{}",
+            link("\"Edge1.example.test:5072\", \"edge2.example.test:5072\"")
+        ))
+        .unwrap();
+        assert_eq!(
+            c.edge_link.unwrap().targets().unwrap(),
+            [
+                ("edge1.example.test".to_string(), 5072),
+                ("edge2.example.test".to_string(), 5072)
+            ]
+        );
+        for edges in [
+            "",
+            "\"edge.example.test\"",
+            "\"edge.example.test:0\"",
+            "\"192.0.2.1:5072\"".replace("192.0.2.1", "a b").as_str(),
+            "\":5072\"",
+        ] {
+            assert!(
+                Config::parse(&format!("{GOOD}\n{}", link(edges))).is_err(),
+                "{edges}"
+            );
+        }
+        assert!(bad(
+            "roles = [\"relay\"]",
+            &format!("{relay}{}", link("\"edge.example.test:5072\""))
+        ));
     }
 
     #[test]

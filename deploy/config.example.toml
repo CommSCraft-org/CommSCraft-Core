@@ -2,7 +2,7 @@
 
 # What this node does; a node opens only the listeners of its roles (see deploy/README.md,
 # "Roles and network zones"). Without roles: a front end with what the sections configure.
-# roles = ["frontend", "web"]        # frontend, relay, media (with frontend), web
+# roles = ["frontend", "web"]        # frontend, relay, media (with frontend), web, edge
 
 [server]
 fqdn = "pool01.example.org"          # TLS certificate name; Kerberos service principal sip/<fqdn>
@@ -176,3 +176,18 @@ sqlite = "/var/lib/commscraft-server/store.db"
 [[users]]
 principal = "alice@EXAMPLE.ORG"
 sip = "sip:alice@example.org"
+
+# Edge in a DMZ (roles = ["edge"] or ["edge", "relay"]; see deploy/README.md, "Edge in a DMZ").
+# [edge]
+# listen = "0.0.0.0:443"                       # SIP over secure WebSocket from outside
+# path = "/sip"
+# tunnel_listen = "0.0.0.0:5072"               # open only towards the front ends
+# tunnel_ca = "/etc/commscraft-server/tls/frontend-ca.pem"   # CA of the front ends' client certificates
+# max_per_source = 32
+
+# On each front end: the tunnels to the edges (opened from inside only).
+# [edge_link]
+# edges = ["edge1.example.org:5072"]
+# ca = "/etc/commscraft-server/tls/edge-ca.pem"
+# certificate = "/etc/commscraft-server/tls/frontend-client.pem"
+# private_key = "/etc/commscraft-server/tls/frontend-client.key"

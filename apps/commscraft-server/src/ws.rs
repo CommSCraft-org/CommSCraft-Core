@@ -64,23 +64,25 @@ pub fn payload(m: &Ws) -> Option<&[u8]> {
     }
 }
 
-fn config(limits: &Limits) -> WebSocketConfig {
+pub fn config(limits: &Limits) -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(limits.max_message_len))
         .max_frame_size(Some(limits.max_message_len))
 }
 
-/// One client connection over secure WebSocket, from TLS handshake to close.
-pub async fn connection(
-    id: ConnId,
+/// The secure WebSocket of a client, once TLS and the handshake (§4.1) are done.
+pub type Socket = tokio_tungstenite::WebSocketStream<tokio_rustls::server::TlsStream<TcpStream>>;
+
+/// TLS and the WebSocket handshake of one client within [`HANDSHAKE_TIMEOUT`]; failures are
+/// audited and give `None`.
+pub async fn accept(
     peer: SocketAddr,
     tcp: TcpStream,
     tls: TlsAcceptor,
-    core: mpsc::Sender<ToCore>,
     path: Arc<str>,
-) {
+    limits: &Limits,
+) -> Option<Socket> {
     let _ = tcp.set_nodelay(true);
-    let limits = Limits::default();
     let accept = async {
         let stream = tls.accept(tcp).await.map_err(|e| e.to_string())?;
         let want = path.clone();
@@ -107,20 +109,35 @@ pub async fn connection(
                 }
             }
         };
-        tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config(&limits)))
+        tokio_tungstenite::accept_hdr_async_with_config(stream, check, Some(config(limits)))
             .await
             .map_err(|e| e.to_string())
     };
-    let ws = match tokio::time::timeout(HANDSHAKE_TIMEOUT, accept).await {
-        Ok(Ok(ws)) => ws,
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, accept).await {
+        Ok(Ok(ws)) => Some(ws),
         Ok(Err(e)) => {
             audit::warn(&format!("WebSocket handshake with {peer} failed: {e}"));
-            return;
+            None
         }
         Err(_) => {
             audit::warn(&format!("WebSocket handshake with {peer} timed out"));
-            return;
+            None
         }
+    }
+}
+
+/// One client connection over secure WebSocket, from TLS handshake to close.
+pub async fn connection(
+    id: ConnId,
+    peer: SocketAddr,
+    tcp: TcpStream,
+    tls: TlsAcceptor,
+    core: mpsc::Sender<ToCore>,
+    path: Arc<str>,
+) {
+    let limits = Limits::default();
+    let Some(ws) = accept(peer, tcp, tls, path, &limits).await else {
+        return;
     };
     let (tx, mut rx) = mpsc::channel::<ToConn>(QUEUE);
     let queued = Arc::new(AtomicUsize::new(0));

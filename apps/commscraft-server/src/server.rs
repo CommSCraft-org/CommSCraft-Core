@@ -15,7 +15,7 @@ use commscraft_srv_gssapi::KerberosAcceptor;
 use commscraft_srv_web::admin::Status;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -356,6 +356,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         if let Ok(mut s) = shared.status.lock() {
             s.ready = true;
         }
+        if roles.edge {
+            return crate::edge::run(cfg.clone()).await;
+        }
         std::future::pending::<()>().await;
         return Ok(());
     }
@@ -590,7 +593,20 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         }
     });
     let slots = Arc::new(Semaphore::new(cfg.limits.max_connections));
-    let mut next: ConnId = 1;
+    // Connection numbers for every transport, the edge tunnels included.
+    let ids = Arc::new(AtomicU64::new(1));
+    if let Some(link) = &cfg.edge_link {
+        let blocked = blocked.clone();
+        crate::edge::start_links(
+            link,
+            crate::edge::LinkContext {
+                core: core_tx.clone(),
+                slots: slots.clone(),
+                ids: ids.clone(),
+                blocked: Arc::new(move |ip| is_blocked(&blocked, Source::from(ip), now())),
+            },
+        )?;
+    }
     let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT: {e}"))?;
     // Draining (rolling update, maintenance): the deadline once a signal came.
@@ -612,8 +628,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     drop(tcp);
                     continue;
                 };
-                let conn = next;
-                next = next.saturating_add(1);
+                let conn: ConnId = ids.fetch_add(1, Ordering::Relaxed);
                 let tls = tls.clone();
                 let core_tx = core_tx.clone();
                 tokio::spawn(async move {
@@ -642,8 +657,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     drop(tcp);
                     continue;
                 };
-                let conn = next;
-                next = next.saturating_add(1);
+                let conn: ConnId = ids.fetch_add(1, Ordering::Relaxed);
                 let (tls, path, core_tx) = (tls.clone(), path.clone(), core_tx.clone());
                 tokio::spawn(async move {
                     crate::ws::connection(conn, peer, tcp, tls, core_tx, path).await;

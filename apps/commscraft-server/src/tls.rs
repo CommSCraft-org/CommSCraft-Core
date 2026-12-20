@@ -19,7 +19,7 @@ pub fn provider() -> CryptoProvider {
 
 type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
 
-fn identity(cert: &Path, key: &Path) -> Result<Identity, String> {
+pub(crate) fn identity(cert: &Path, key: &Path) -> Result<Identity, String> {
     let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert)
         .map_err(|e| format!("{}: {e}", cert.display()))?
         .collect::<Result<_, _>>()

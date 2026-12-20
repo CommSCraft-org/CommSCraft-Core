@@ -1,0 +1,13 @@
+[package]
+name = "commscraft-srv-edge"
+description = "Edge tunnel framing of the CommsCraft Server: client connections of the DMZ edge carried to the front ends over one connection the front end opens (sans-I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

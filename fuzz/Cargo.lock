@@ -233,6 +233,7 @@ dependencies = [
  "commscraft-srv-cluster",
  "commscraft-srv-conf",
  "commscraft-srv-core",
+ "commscraft-srv-edge",
  "commscraft-srv-ldap",
  "commscraft-srv-ntlm",
  "commscraft-srv-presence",
@@ -328,6 +329,10 @@ dependencies = [
  "commscraft-srv-registrar",
  "commscraft-srv-relay",
 ]
+
+[[package]]
+name = "commscraft-srv-edge"
+version = "0.1.0"
 
 [[package]]
 name = "commscraft-srv-ldap"
