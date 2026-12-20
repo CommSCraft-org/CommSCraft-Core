@@ -227,7 +227,9 @@ struct Sa {
     principal: String,
     client_version: u32,
     opaque: String,
-    mic: Box<dyn Mic + Send>,
+    /// `None`: an SA of a connection authenticated by its transport (SRV-SR-31); its messages
+    /// carry no MS-SIPAE signature, TLS protects them.
+    mic: Option<Box<dyn Mic + Send>>,
     conn: ConnId,
     expires_at: u64,
     idle_at: u64,
@@ -247,6 +249,9 @@ pub struct Authenticator {
     tls_dsk: Option<(Box<dyn TlsDskAcceptor>, String)>,
     ntlm: Option<Box<dyn NtlmAcceptor>>,
     pending: HashMap<String, Pending>,
+    /// Connections authenticated by their transport (an access token at the WebSocket
+    /// handshake, SRV-SR-31): principal and end of validity.
+    bound: HashMap<ConnId, (String, u64)>,
 }
 
 /// A response to `req` with the dialog-forming headers copied (RFC 3261 §8.2.6.2).
@@ -410,6 +415,126 @@ impl Authenticator {
             tls_dsk: None,
             ntlm: None,
             pending: HashMap::new(),
+            bound: HashMap::new(),
+        }
+    }
+
+    /// Marks `conn` as authenticated by its transport for `principal` until `until` (an access
+    /// token checked at the WebSocket handshake, SRV-SR-31). Requests on it need no MS-SIPAE
+    /// credentials; the principal must still be allowed to use the From address (SRV-SR-03).
+    pub fn bind(&mut self, conn: ConnId, principal: String, until: u64) {
+        self.bound.insert(conn, (principal, until));
+    }
+
+    /// True if `conn` is authenticated by its transport.
+    pub fn is_bound(&self, conn: ConnId) -> bool {
+        self.bound.contains_key(&conn)
+    }
+
+    /// A request without MS-SIPAE credentials on a connection authenticated by its transport:
+    /// the SA of its endpoint, created on the first request (SRV-SR-31, SRV-SR-03).
+    fn bound_request(
+        &mut self,
+        req: &Message,
+        conn: ConnId,
+        now: u64,
+        directory: &dyn Directory,
+        rng: &mut dyn Random,
+    ) -> Outcome {
+        let Some((principal, until)) = self.bound.get(&conn).cloned() else {
+            return self.reject(req, now, rng, Reason::NoCredentials);
+        };
+        if now >= until {
+            return self.reject(req, now, rng, Reason::TokenRejected);
+        }
+        // In-dialog requests may lack the `epid` (as in `authorized`); they need an SA of this
+        // connection for the From address.
+        let (aor, epid) = match endpoint(req) {
+            Ok((aor, epid)) => (aor, Some(epid)),
+            Err(Reason::MissingEndpointId) => match from_aor(req) {
+                Some(aor) => (aor, None),
+                None => return self.reject(req, now, rng, Reason::MissingEndpointId),
+            },
+            Err(r) => return self.reject(req, now, rng, r),
+        };
+        let found = self.sas.iter().find_map(|(id, s)| {
+            (s.mic.is_none()
+                && s.conn == conn
+                && s.aor == aor
+                && epid.as_ref().is_none_or(|e| s.epid == *e))
+            .then_some(*id)
+        });
+        if let Some(id) = found {
+            if let Some(sa) = self.sas.get_mut(&id) {
+                if !sa.idle_from_expires {
+                    sa.idle_at = now.saturating_add(IDLE_DEFAULT);
+                }
+            }
+            return Outcome::Authenticated {
+                sa: id,
+                aor,
+                principal,
+                replaced: Vec::new(),
+                first: false,
+            };
+        }
+        let Some(epid) = epid else {
+            return self.reject(req, now, rng, Reason::UnknownSa);
+        };
+        if !directory.may_use(&principal, &aor) {
+            return Outcome::Rejected {
+                reply: response(req, 403, "Forbidden", None),
+                reason: Reason::NotAuthorized,
+                principal: Some(principal),
+            };
+        }
+        if self.sas.len().saturating_add(self.pending.len()) >= self.cfg.max_sas {
+            let mut m = response(req, 503, "Service Unavailable", None);
+            m.push_header("Retry-After", "60");
+            return Outcome::Rejected {
+                reply: m,
+                reason: Reason::TooManySas,
+                principal: None,
+            };
+        }
+        let mut replaced: Vec<ConnId> = self
+            .sas
+            .values()
+            .filter(|s| s.aor == aor && s.epid == epid && s.conn != conn)
+            .map(|s| s.conn)
+            .collect();
+        replaced.sort_unstable();
+        replaced.dedup();
+        self.sas.retain(|_, s| !(s.aor == aor && s.epid == epid));
+        let opaque = self.unique_opaque(rng);
+        let id = SaId(self.next);
+        self.next = self.next.saturating_add(1);
+        self.sas.insert(
+            id,
+            Sa {
+                scheme: Scheme::Kerberos,
+                aor: aor.clone(),
+                epid,
+                principal: principal.clone(),
+                client_version: VERSION,
+                opaque,
+                mic: None,
+                conn,
+                expires_at: until.min(now.saturating_add(SA_LIFETIME)),
+                idle_at: now.saturating_add(IDLE_DEFAULT),
+                idle_from_expires: false,
+                snum: 0,
+                window: ReplayWindow::default(),
+                waiting: false,
+                fresh: false,
+            },
+        );
+        Outcome::Authenticated {
+            sa: id,
+            aor,
+            principal,
+            replaced,
+            first: true,
         }
     }
 
@@ -514,6 +639,9 @@ impl Authenticator {
     ) -> Outcome {
         let method = req.method().unwrap_or("");
         let ours = self.credentials(req);
+        if ours.is_empty() && self.bound.contains_key(&conn) {
+            return self.bound_request(req, conn, now, directory, rng);
+        }
         let Some((scheme, params)) = ours.first() else {
             if method.eq_ignore_ascii_case("ACK") || method.eq_ignore_ascii_case("CANCEL") {
                 return Outcome::Discard;
@@ -550,6 +678,18 @@ impl Authenticator {
     /// found by scheme, `opaque` and connection. Returns the SA that signed it.
     pub fn verify_response(&mut self, resp: &Message, conn: ConnId) -> Result<SaId, Reason> {
         let ours = self.credentials(resp);
+        // A connection authenticated by its transport: the SA of the answering endpoint (To).
+        if ours.is_empty() && self.bound.contains_key(&conn) {
+            let to = resp.to().ok().flatten().and_then(|t| normalise_aor(&t.uri));
+            return self
+                .sas
+                .iter()
+                .find_map(|(id, s)| {
+                    (s.mic.is_none() && s.conn == conn && Some(&s.aor) == to.as_ref())
+                        .then_some(*id)
+                })
+                .ok_or(Reason::UnknownSa);
+        }
         let [(scheme, params)] = ours.as_slice() else {
             return Err(if ours.is_empty() {
                 Reason::NoCredentials
@@ -674,7 +814,7 @@ impl Authenticator {
             principal: accepted.principal,
             client_version: version,
             opaque: String::new(),
-            mic: accepted.mic,
+            mic: Some(accepted.mic),
             conn,
             expires_at: now.saturating_add(
                 accepted
@@ -840,7 +980,7 @@ impl Authenticator {
                     principal: accepted.principal,
                     client_version: p.version,
                     opaque: opaque.clone(),
-                    mic: accepted.mic,
+                    mic: Some(accepted.mic),
                     conn,
                     expires_at: now.saturating_add(
                         accepted
@@ -1003,7 +1143,10 @@ impl Authenticator {
         let buffer =
             signature_buffer(&p, req, Direction::Outgoing).map_err(|_| Reason::BadSignature)?;
         sa.window.check(cnum).map_err(|_| Reason::Replay)?;
-        if !sa.mic.verify_mic(buffer.as_bytes(), &token) {
+        let Some(mic) = sa.mic.as_mut() else {
+            return Err(Reason::BadSignature);
+        };
+        if !mic.verify_mic(buffer.as_bytes(), &token) {
             return Err(Reason::BadSignature);
         }
         sa.window.record(cnum).map_err(|_| Reason::Replay)
@@ -1170,6 +1313,10 @@ impl Authenticator {
     ) -> Result<(), SignError> {
         let realm = self.cfg.realm.clone();
         let s = self.sas.get_mut(&sa).ok_or(SignError::UnknownSa)?;
+        // A connection authenticated by its transport: nothing to sign (SRV-SR-31).
+        if s.mic.is_none() {
+            return Ok(());
+        }
         let target = self.cfg.target(s.scheme);
         if !msg.is_response() && s.waiting {
             return Err(SignError::WaitingForSignature);
@@ -1195,6 +1342,8 @@ impl Authenticator {
             signature_buffer(&p, msg, Direction::Incoming).map_err(|_| SignError::Message)?;
         let token = s
             .mic
+            .as_mut()
+            .ok_or(SignError::Mic)?
             .get_mic(buffer.as_bytes())
             .map_err(|_| SignError::Mic)?;
         msg.push_header(
@@ -1231,6 +1380,7 @@ impl Authenticator {
     /// dropped after [`TLS_DSK_HANDSHAKE_TIME`].
     pub fn expire(&mut self, now: u64) -> Vec<SaId> {
         self.pending.retain(|_, p| now < p.deadline);
+        self.bound.retain(|_, (_, until)| now < *until);
         let gone: Vec<SaId> = self
             .sas
             .iter()
@@ -1251,6 +1401,7 @@ impl Authenticator {
     /// Removes all SAs of a connection; returns them.
     pub fn drop_connection(&mut self, conn: ConnId) -> Vec<SaId> {
         self.pending.retain(|_, p| p.conn != conn);
+        self.bound.remove(&conn);
         let gone: Vec<SaId> = self
             .sas
             .iter()

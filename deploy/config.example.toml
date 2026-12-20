@@ -73,6 +73,20 @@ sqlite = "/var/lib/commscraft-server/store.db"
 #                                              # for the SIP domain on the Autodiscover listener,
 #                                              # or a reverse proxy).
 
+# Sign-in with access tokens of an OpenID Connect provider at the WebSocket (SRV-SR-31; needs
+# [websocket]). DPoP-bound JWT access tokens only; the user is the SIP address in identity_claim.
+# [oidc]
+# issuer = "https://idp.contoso.test/realms/commscraft"   # compared exactly with iss
+# audience = "commscraft"                  # expected in aud
+# client_id = "commscraft-client"          # public client, named in /.well-known/commscraft
+# scope = "openid"
+# required_scopes = []
+# identity_claim = "sip"                   # "sip:" may be left out of the value
+# ca = "/etc/ssl/certs/ca-certificates.crt" # trust anchors for the provider's metadata and keys
+# accept_types = []                        # deviation: e.g. ["JWT"] for providers without at+jwt
+# allow_rs256 = false                      # deviation: RS256 (PKCS#1 v1.5, TR-02102-1 §1.5)
+# require = false                          # true: no WebSocket connection without a token
+
 # [autodiscover]
 # listen = "0.0.0.0:443"
 # certificate = "/etc/commscraft-server/tls/web.pem"     # default: the SIP certificate

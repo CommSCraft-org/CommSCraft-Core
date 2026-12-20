@@ -806,3 +806,87 @@ fn ntlm_is_offered_last_and_its_exchange_is_not_mixed_with_tls_dsk() {
     );
     assert_eq!(a.pending_handshakes(), 0);
 }
+
+/// SRV-SR-31: a connection authenticated by its transport (an access token at the WebSocket
+/// handshake) needs no MS-SIPAE credentials, but only on that connection, only for addresses the
+/// directory allows, and only until the token expires; nothing is signed on it.
+#[test]
+fn transport_bound_connections() {
+    let mut a = auth();
+    let mut rng = Seq(1);
+    let mut acc = TestAcceptor;
+    let reg = register(1, EPID);
+    // Not bound: the usual challenge.
+    assert!(matches!(
+        a.process(&reg, 1, NOW, &mut acc, &Dir, &mut rng),
+        Outcome::Rejected {
+            reason: Reason::NoCredentials,
+            ..
+        }
+    ));
+    a.bind(1, "alice@EXAMPLE.TEST".into(), NOW + 300);
+    assert!(a.is_bound(1) && !a.is_bound(2));
+    let Outcome::Authenticated {
+        sa,
+        aor,
+        first: true,
+        replaced,
+        ..
+    } = a.process(&reg, 1, NOW, &mut acc, &Dir, &mut rng)
+    else {
+        panic!("bound connection not accepted")
+    };
+    assert_eq!(aor, "sip:alice@example.test");
+    assert!(replaced.is_empty());
+    assert!(a.may_send_request(sa));
+    let mut ok = response(&reg, 200, "OK", None);
+    a.sign(sa, &mut ok, NOW, &mut rng).unwrap();
+    assert_eq!(ok.header_values("Authentication-Info").count(), 0);
+    // Follow-up request: the same SA.
+    assert!(matches!(
+        a.process(&register(2, EPID), 1, NOW + 1, &mut acc, &Dir, &mut rng),
+        Outcome::Authenticated { sa: s, first: false, .. } if s == sa
+    ));
+    // A response from the endpoint on its connection is accepted, on another it is not.
+    let mut answer = Message::response(200, "OK");
+    answer.push_header("From", "<sip:bob@example.test>;tag=1");
+    answer.push_header("To", "<sip:alice@example.test>;tag=2");
+    assert_eq!(a.verify_response(&answer, 1), Ok(sa));
+    assert!(a.verify_response(&answer, 2).is_err());
+    // Another connection is not bound.
+    assert!(matches!(
+        a.process(&register(3, EPID), 2, NOW, &mut acc, &Dir, &mut rng),
+        Outcome::Rejected {
+            reason: Reason::NoCredentials,
+            ..
+        }
+    ));
+    // The bound principal may not use another address.
+    let mut bob = register(4, EPID);
+    bob.headers.retain(|h| h.name != "From");
+    bob.push_header("From", &format!("<sip:bob@example.test>;tag=9;epid={EPID}"));
+    assert!(matches!(
+        a.process(&bob, 1, NOW, &mut acc, &Dir, &mut rng),
+        Outcome::Rejected {
+            reason: Reason::NotAuthorized,
+            ..
+        }
+    ));
+    // A second bound connection of the same endpoint replaces the first.
+    a.bind(3, "alice@EXAMPLE.TEST".into(), NOW + 600);
+    assert!(matches!(
+        a.process(&register(5, EPID), 3, NOW + 2, &mut acc, &Dir, &mut rng),
+        Outcome::Authenticated { first: true, replaced, .. } if replaced == vec![1]
+    ));
+    // At the token's expiry the binding and its SA end.
+    let gone = a.expire(NOW + 600);
+    assert_eq!(gone.len(), 1);
+    assert!(!a.is_bound(3));
+    assert!(matches!(
+        a.process(&register(6, EPID), 3, NOW + 600, &mut acc, &Dir, &mut rng),
+        Outcome::Rejected {
+            reason: Reason::NoCredentials,
+            ..
+        }
+    ));
+}

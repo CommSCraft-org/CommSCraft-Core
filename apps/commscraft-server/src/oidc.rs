@@ -1,0 +1,341 @@
+//! Sign-in with access tokens of an external OpenID Connect provider at the WebSocket handshake
+//! (SRV-SR-31). The server is a resource server only.
+//!
+//! - The client sends `Authorization: DPoP <access token>` and one `DPoP: <proof>` header with
+//!   the handshake request ([RFC 9449] §7.1); the proof is for `GET` and the `https` form of the
+//!   WebSocket URL the server announces (inference: RFC 9449 §4.2 names the HTTP target URI, and
+//!   [RFC 6455] §3 maps `wss` to `https`).
+//! - A bad token or proof is refused with 401 and `WWW-Authenticate: DPoP` naming the algorithms
+//!   and the error (`invalid_token`, `invalid_dpop_proof`; RFC 9449 §7.1, [RFC 6750] §3.1); a
+//!   request without credentials gets no error code (RFC 6750 §3.1). Without credentials the
+//!   connection still works with MS-SIPAE unless `oidc.require` is set.
+//! - The user is the SIP address in the configured claim; the directory must know it as an
+//!   enabled user (like a TLS-DSK certificate, SRV-SR-03). The connection ends when the token
+//!   expires; the client opens a new one with a fresh token.
+//! - The provider's key set comes from its metadata (`<issuer>/.well-known/openid-configuration`,
+//!   [RFC 8414] §5, pp. 11–12; the `issuer` in it must be identical, §3.3) over HTTPS with the
+//!   configured trust anchors; refreshed every 15 minutes, every minute after a failure. Until a
+//!   key set is loaded, every token fails (fail closed).
+//!
+//! [RFC 6455]: https://www.rfc-editor.org/rfc/rfc6455
+//! [RFC 6750]: https://www.rfc-editor.org/rfc/rfc6750
+//! [RFC 8414]: https://www.rfc-editor.org/rfc/rfc8414
+//! [RFC 9449]: https://www.rfc-editor.org/rfc/rfc9449
+
+use crate::audit;
+use crate::config::Oidc;
+use commscraft_srv_token as token;
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::body::Bytes;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+/// How old a proof may be and how far ahead of our clock (seconds; RFC 9449 §11.1).
+pub const PROOF_AGE: u64 = 60;
+pub const PROOF_AHEAD: u64 = 5;
+/// Proof identifiers remembered at most (more live ones: refused, fail closed).
+pub const REPLAY_ENTRIES: usize = 100_000;
+/// Largest metadata or key set document fetched, and the time a fetch may take.
+const MAX_DOCUMENT: usize = 64 * 1024;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+const REFRESH: Duration = Duration::from_secs(15 * 60);
+const RETRY: Duration = Duration::from_secs(60);
+
+/// An authenticated WebSocket connection: the SIP address and the token's expiry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub aor: String,
+    pub until: u64,
+}
+
+/// Why a handshake is refused: the `error` of the `WWW-Authenticate` header (none: no
+/// credentials were sent) and the reason for the security log (never the token).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub error: Option<&'static str>,
+    pub reason: String,
+}
+
+pub struct Verifier {
+    policy: token::Policy,
+    /// The `https` form of the WebSocket URL (the `htu` of the proofs).
+    htu: String,
+    require: bool,
+    jwks: RwLock<Arc<token::Jwks>>,
+    replay: Mutex<token::ReplayCache>,
+}
+
+/// The `https` form of a `wss` URL (RFC 6455 §3).
+pub fn https_form(wss: &str) -> String {
+    match wss.strip_prefix("wss://") {
+        Some(rest) => format!("https://{rest}"),
+        None => wss.to_string(),
+    }
+}
+
+impl Verifier {
+    pub fn new(cfg: &Oidc, websocket_url: &str) -> Self {
+        let mut policy = token::Policy::new(&cfg.issuer, &cfg.audience);
+        if cfg.allow_rs256 {
+            policy.algs.push(token::Alg::Rs256);
+        }
+        policy.types.extend(cfg.accept_types.iter().cloned());
+        policy.identity_claim = cfg.identity_claim.clone();
+        policy.scopes = cfg.required_scopes.clone();
+        Self {
+            policy,
+            htu: https_form(websocket_url),
+            require: cfg.require,
+            jwks: RwLock::new(Arc::new(token::Jwks::default())),
+            replay: Mutex::new(token::ReplayCache::new(REPLAY_ENTRIES)),
+        }
+    }
+
+    pub fn set_jwks(&self, jwks: token::Jwks) {
+        if let Ok(mut j) = self.jwks.write() {
+            *j = Arc::new(jwks);
+        }
+    }
+
+    /// The value of `WWW-Authenticate` for a refusal (RFC 9449 §7.1).
+    pub fn challenge(&self, error: Option<&str>) -> String {
+        let algs: Vec<&str> = token::Alg::PROFILE.iter().map(|a| a.name()).collect();
+        match error {
+            Some(e) => format!("DPoP algs=\"{}\", error=\"{e}\"", algs.join(" ")),
+            None => format!("DPoP algs=\"{}\"", algs.join(" ")),
+        }
+    }
+
+    /// Checks the handshake's `Authorization` and `DPoP` header values at `now`: `Ok(None)` for
+    /// a request without credentials where they are optional.
+    pub fn check(
+        &self,
+        authorization: &[&str],
+        dpop: &[&str],
+        now: u64,
+    ) -> Result<Option<Identity>, Refusal> {
+        let refuse = |error: &'static str, reason: String| Refusal {
+            error: Some(error),
+            reason,
+        };
+        let ours: Vec<&str> = authorization
+            .iter()
+            .filter_map(|v| {
+                let (scheme, rest) = v.trim().split_once(' ')?;
+                scheme.eq_ignore_ascii_case("DPoP").then_some(rest.trim())
+            })
+            .collect();
+        let at = match ours.as_slice() {
+            [] if dpop.is_empty() && !self.require => return Ok(None),
+            [] => {
+                return Err(Refusal {
+                    error: None,
+                    reason: "no DPoP access token".into(),
+                })
+            }
+            [one] => *one,
+            _ => return Err(refuse("invalid_request", "more than one DPoP token".into())),
+        };
+        // RFC 9449 §4.3 check 1: exactly one DPoP header with one value.
+        let [proof] = dpop else {
+            return Err(refuse(
+                "invalid_dpop_proof",
+                "not exactly one DPoP header".into(),
+            ));
+        };
+        let jwks = self
+            .jwks
+            .read()
+            .map(|j| j.clone())
+            .map_err(|_| refuse("invalid_token", "key set unavailable".into()))?;
+        let t = token::access_token(at, &jwks, &self.policy, now)
+            .map_err(|e| refuse("invalid_token", format!("access token: {e:?}")))?;
+        let req = token::Request {
+            method: "GET",
+            uri: &self.htu,
+            now,
+            max_age: PROOF_AGE,
+            max_ahead: PROOF_AHEAD,
+        };
+        let p = token::proof(proof.trim(), &req, Some(at), &self.policy.algs)
+            .map_err(|e| refuse("invalid_dpop_proof", format!("proof: {e:?}")))?;
+        if t.jkt.as_deref() != Some(p.jkt.as_str()) {
+            return Err(refuse("invalid_token", "token bound to another key".into()));
+        }
+        let fresh = self.replay.lock().is_ok_and(|mut c| {
+            c.check(
+                &p.jti,
+                now,
+                p.iat.saturating_add(PROOF_AGE).saturating_add(PROOF_AHEAD),
+            )
+        });
+        if !fresh {
+            return Err(refuse("invalid_dpop_proof", "proof replayed".into()));
+        }
+        let address = if t.identity.starts_with("sip:") {
+            t.identity.clone()
+        } else {
+            format!("sip:{}", t.identity)
+        };
+        let aor = commscraft_srv_auth::normalise_aor(&address)
+            .ok_or_else(|| refuse("invalid_token", "identity claim is no SIP address".into()))?;
+        Ok(Some(Identity {
+            aor,
+            until: t.expires,
+        }))
+    }
+}
+
+/// Keeps the provider's key set current (see the module documentation).
+pub async fn refresh(verifier: Arc<Verifier>, cfg: Oidc) {
+    let tls = match client_config(&cfg) {
+        Ok(t) => t,
+        Err(e) => {
+            audit::warn(&format!("oidc: {e}; no tokens are accepted"));
+            return;
+        }
+    };
+    loop {
+        let wait = match load(&cfg, &tls).await {
+            Ok(jwks) => {
+                audit::info(&format!(
+                    "oidc: {} signing keys of {} loaded",
+                    jwks.keys.len(),
+                    cfg.issuer
+                ));
+                verifier.set_jwks(jwks);
+                REFRESH
+            }
+            Err(e) => {
+                audit::warn(&format!("oidc: key set of {} not loaded: {e}", cfg.issuer));
+                RETRY
+            }
+        };
+        tokio::time::sleep(wait).await;
+    }
+}
+
+fn client_config(cfg: &Oidc) -> Result<Arc<rustls::ClientConfig>, String> {
+    let certs = CertificateDer::pem_file_iter(&cfg.ca)
+        .map_err(|e| format!("oidc.ca {}: {e}", cfg.ca.display()))?;
+    let mut roots = rustls::RootCertStore::empty();
+    for c in certs {
+        let c = c.map_err(|e| format!("oidc.ca: {e}"))?;
+        // Unusable anchors in a system bundle are skipped; at least one must work.
+        let _ = roots.add(c);
+    }
+    if roots.is_empty() {
+        return Err("oidc.ca holds no usable certificate".into());
+    }
+    let c = rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(Arc::new(c))
+}
+
+/// Metadata, then the key set (RFC 8414 §3.3: the issuer must be identical; `jwks_uri` https).
+async fn load(cfg: &Oidc, tls: &Arc<rustls::ClientConfig>) -> Result<token::Jwks, String> {
+    let meta_url = format!(
+        "{}/.well-known/openid-configuration",
+        cfg.issuer.trim_end_matches('/')
+    );
+    let meta = get(&meta_url, tls).await?;
+    let (issuer, jwks_uri) = metadata(&meta)?;
+    if issuer != cfg.issuer {
+        return Err(format!("metadata names issuer {issuer:?}"));
+    }
+    let doc = get(&jwks_uri, tls).await?;
+    token::Jwks::parse(&doc).map_err(|e| format!("key set: {e:?}"))
+}
+
+/// `issuer` and `jwks_uri` of an authorization server metadata document (RFC 8414 §2).
+pub fn metadata(doc: &[u8]) -> Result<(String, String), String> {
+    let v: serde_json::Value = serde_json::from_slice(doc).map_err(|_| "metadata is no JSON")?;
+    let issuer = v
+        .get("issuer")
+        .and_then(|i| i.as_str())
+        .ok_or("metadata without issuer")?;
+    let jwks = v
+        .get("jwks_uri")
+        .and_then(|i| i.as_str())
+        .filter(|u| u.starts_with("https://"))
+        .ok_or("metadata without an https jwks_uri")?;
+    Ok((issuer.to_string(), jwks.to_string()))
+}
+
+/// Host, port and path-with-query of an `https` URL.
+pub fn split_url(url: &str) -> Result<(String, u16, String), String> {
+    let rest = url.strip_prefix("https://").ok_or("not an https URL")?;
+    let rest = rest.split('#').next().unwrap_or("");
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(i) => rest.split_at(i),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err("bad authority".into());
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if !h.ends_with(']') || authority.starts_with('[') => {
+            (h, p.parse::<u16>().map_err(|_| "bad port")?)
+        }
+        _ => (authority, 443),
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let path = if path.starts_with('?') {
+        format!("/{path}")
+    } else {
+        path.to_string()
+    };
+    Ok((host.to_string(), port, path))
+}
+
+/// One HTTPS GET with server authentication, no redirects, bounded in size and time.
+async fn get(url: &str, tls: &Arc<rustls::ClientConfig>) -> Result<Vec<u8>, String> {
+    let (host, port, path) = split_url(url)?;
+    let fetch = async {
+        let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
+            .await
+            .map_err(|e| e.to_string())?;
+        let name = ServerName::try_from(host.clone()).map_err(|e| e.to_string())?;
+        let stream = tokio_rustls::TlsConnector::from(tls.clone())
+            .connect(name, tcp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (mut send, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let authority = if port == 443 {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        let req = hyper::Request::get(path)
+            .header("host", authority)
+            .header("accept", "application/json")
+            .body(Empty::<Bytes>::new())
+            .map_err(|e| e.to_string())?;
+        let resp = send.send_request(req).await.map_err(|e| e.to_string())?;
+        if resp.status() != hyper::StatusCode::OK {
+            return Err(format!("HTTP {}", resp.status().as_u16()));
+        }
+        let body = Limited::new(resp.into_body(), MAX_DOCUMENT)
+            .collect()
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(body.to_bytes().to_vec())
+    };
+    tokio::time::timeout(FETCH_TIMEOUT, fetch)
+        .await
+        .map_err(|_| "timed out".to_string())?
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

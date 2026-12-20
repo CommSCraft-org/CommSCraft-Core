@@ -267,7 +267,7 @@ async fn external_connection(
             if !wants_upgrade {
                 let r = match crate::web::read(req).await {
                     Some(r) if commscraft_srv_web::wellknown::is_service(&r) => {
-                        commscraft_srv_web::wellknown::handle(&r, Some(&site.websocket_url))
+                        commscraft_srv_web::wellknown::handle(&r, Some(&site.websocket_url), None)
                     }
                     Some(r) if commscraft_srv_web::meet::is_service(&r) => {
                         commscraft_srv_web::meet::handle(&r, &site.meet)
