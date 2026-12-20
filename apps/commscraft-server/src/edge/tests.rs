@@ -380,7 +380,7 @@ async fn required_tokens_and_unknown_urls_at_the_edge() {
 }
 
 /// The edge passes the credentials on bounded: at most four values per header, each a token's
-/// size, of visible characters.
+/// size, of visible characters; beyond, it names the error the front end would name.
 #[test]
 fn the_edge_bounds_the_credentials_it_passes_on() {
     let req = |auth: &[&str], dpop: &[&str]| {
@@ -393,18 +393,30 @@ fn the_edge_bounds_the_credentials_it_passes_on() {
         }
         Credentials::from_request(&b.body(()).unwrap())
     };
-    assert_eq!(req(&[], &[]), Some(Credentials::default()));
+    assert_eq!(req(&[], &[]), Ok(Credentials::default()));
     assert_eq!(
         req(&[" DPoP abc "], &["p"]),
-        Some(Credentials {
+        Ok(Credentials {
             authorization: vec!["DPoP abc".into()],
             dpop: vec!["p".into()]
         })
     );
-    assert_eq!(req(&["a"; 5], &[]), None);
-    assert_eq!(req(&[&"a".repeat(MAX_VALUE + 1)], &[]), None);
-    assert_eq!(req(&["DPoP a\tb"], &[]), None);
-    assert_eq!(req(&[], &[""]), None);
+    // A token of 8 KiB passes on; the front end decides.
+    let at = format!("DPoP {}", "a".repeat(commscraft_srv_token::MAX_TOKEN));
+    assert!(req(&[&at], &[]).is_ok());
+    // Beyond: the errors the front end gives for the same faults.
+    assert_eq!(req(&["a"; 5], &[]), Err(AuthError::InvalidRequest));
+    assert_eq!(
+        req(&[&"a".repeat(MAX_VALUE + 1)], &[]),
+        Err(AuthError::InvalidToken)
+    );
+    assert_eq!(req(&["DPoP a\tb"], &[]), Err(AuthError::InvalidToken));
+    assert_eq!(req(&[], &[""]), Err(AuthError::InvalidDpopProof));
+    assert_eq!(req(&[], &["p"; 5]), Err(AuthError::InvalidDpopProof));
+    assert_eq!(
+        req(&[], &[&"p".repeat(MAX_VALUE + 1)]),
+        Err(AuthError::InvalidDpopProof)
+    );
 }
 
 /// The edge's side of an answer: Accept and Refuse reach the waiting handshake; a Close or a

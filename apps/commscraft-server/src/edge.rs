@@ -326,14 +326,18 @@ async fn external_connection(
                 );
                 return Ok(empty(503));
             };
-            let Some(credentials) = Credentials::from_request(&req) else {
-                audit::warn(&format!(
-                    "edge: WebSocket handshake from {peer} refused (credential headers out of bounds)"
-                ));
-                note(&status, |s| {
-                    s.counters.edge_malformed = s.counters.edge_malformed.saturating_add(1)
-                });
-                return Ok(empty(400));
+            // Credentials beyond what the tunnel carries: refused as the front end would refuse
+            // them (SRV-SR-31), or not looked at where no identity provider is named.
+            let credentials = match Credentials::from_request(&req) {
+                Ok(c) => c,
+                Err(e) if site.idp.read().is_ok_and(|i| i.is_some()) => {
+                    refused(
+                        &status,
+                        &format!("edge: WebSocket handshake from {peer}: credential headers out of bounds ({})", e.as_str()),
+                    );
+                    return Ok(unauthorized(Some(e)));
+                }
+                Err(_) => Credentials::default(),
             };
             let id = ids.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = mpsc::channel::<Vec<u8>>(CLIENT_QUEUE);
@@ -435,26 +439,38 @@ struct Credentials {
 }
 
 impl Credentials {
-    /// `None`: more or longer values than the tunnel carries, or characters no token has.
-    fn from_request<B>(req: &hyper::Request<B>) -> Option<Self> {
-        let all = |n: &str| -> Option<Vec<String>> {
-            let v: Vec<String> = req
-                .headers()
-                .get_all(n)
+    /// The error the front end would refuse with for more or longer values than the tunnel
+    /// carries, or characters no token has: too many `Authorization` values `invalid_request`,
+    /// a bad one `invalid_token` (as a token above 8 KiB at the front end); any bad `DPoP`
+    /// header `invalid_dpop_proof` (RFC 9449 §4.3 check 1, §7.1).
+    fn from_request<B>(req: &hyper::Request<B>) -> Result<Self, AuthError> {
+        let all = |n: &str, many: AuthError, bad: AuthError| -> Result<Vec<String>, AuthError> {
+            let values = req.headers().get_all(n);
+            if values.iter().count() > MAX_VALUES {
+                return Err(many);
+            }
+            values
                 .iter()
                 .map(|v| {
-                    let t = v.to_str().ok()?.trim();
+                    let t = v.to_str().map_err(|_| bad)?.trim();
                     let ok = !t.is_empty()
                         && t.len() <= MAX_VALUE
                         && t.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
-                    ok.then(|| t.to_string())
+                    ok.then(|| t.to_string()).ok_or(bad)
                 })
-                .collect::<Option<_>>()?;
-            (v.len() <= MAX_VALUES).then_some(v)
+                .collect()
         };
-        Some(Self {
-            authorization: all("authorization")?,
-            dpop: all("dpop")?,
+        Ok(Self {
+            authorization: all(
+                "authorization",
+                AuthError::InvalidRequest,
+                AuthError::InvalidToken,
+            )?,
+            dpop: all(
+                "dpop",
+                AuthError::InvalidDpopProof,
+                AuthError::InvalidDpopProof,
+            )?,
         })
     }
 }
