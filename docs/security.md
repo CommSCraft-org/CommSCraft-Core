@@ -357,7 +357,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 - **SRV-SR-28** The discovery document `GET /.well-known/commscraft` ([RFC 8615] §3; on the
   Autodiscover listener, `srv-web::wellknown`) is public by nature (read before sign-in): it
   names only the configured `wss://` endpoint (and, with `[oidc]`, the provider's issuer,
-  public client id and scope: public data of the provider), no version, no user or deployment data, and is
+  public client id and scope: public data of the provider; with `[media] dtls_srtp` the flag of
+  SRV-SR-32), no version, no user or deployment data, and is
   404 while SIP over WebSocket is off. The URL (`websocket.public_url`, default from
   `server.fqdn`, the listen port and the path) is checked at start-up: `wss://`, a DNS host
   name (no IP literal, no user info), a valid port and a plain path without query, fragment or
@@ -443,3 +444,13 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-32** End-to-end media keys between CommSCraft clients: `/.well-known/commscraft`
+  announces `media.dtls_srtp` (`[media] dtls_srtp`, default on). Clients then offer DTLS-SRTP
+  (RFC 5764; SRTP with AEAD_AES_128/256_GCM, RFC 7714) beside the SDES key, and two CommSCraft
+  clients key their SRTP with a DTLS handshake on the media path, checked against the SHA-256
+  certificate fingerprint in the SDP (RFC 8122). The SRTP keys then never appear in SIP, so
+  neither the server, its logs, its store nor anyone who reads signalling sees them (BSI
+  IT-Grundschutz CON.1, NIST SP 800-53 SC-8/SC-12, IEC 62443-3-3 SR 4.1). The relay forwards
+  DTLS like any other datagram. Off: the member is left out and clients keep SDES. The server
+  does not change SDP; the fingerprint's integrity rests on the TLS-protected signalling
+  (inference: RFC 8122 §5 / RFC 8842 – an identity assertion is not used).

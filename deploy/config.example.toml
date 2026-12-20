@@ -186,6 +186,11 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # relay = false                    # also relayed candidates on this node's [relay]
 # max_legs = 200                   # 1 … 2000
 
+# Calls between CommSCraft clients (SRV-SR-32): /.well-known/commscraft announces DTLS-SRTP, so
+# the clients key SRTP end to end on the media path instead of SDES keys in SIP.
+# [media]
+# dtls_srtp = true                 # default; false: clients keep SDES
+
 # Users from this file, in addition to the store (the admin API manages the store).
 [[users]]
 principal = "alice@EXAMPLE.ORG"

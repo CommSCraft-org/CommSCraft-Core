@@ -302,6 +302,7 @@ async fn serve(
                                         &r,
                                         websocket.as_deref(),
                                         oidc.as_deref(),
+                                        shared.cfg.media.dtls_srtp,
                                     )
                                 }
                                 (Service::Autodiscover, Some(cfg), _)

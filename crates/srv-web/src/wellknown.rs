@@ -12,6 +12,13 @@
 //!                       "client_id": "commscraft", "scope": "openid", "dpop": true } } }
 //! ```
 //!
+//! `media.dtls_srtp` (**inference**, our own member) tells the client that calls between
+//! CommSCraft clients at this server may key SRTP with DTLS-SRTP ([RFC 5764], AES-GCM per
+//! [RFC 7714]) instead of SDES ([RFC 4568]): the keys then never pass through the server's SIP
+//! side, so neither the server nor its logs can see them (SRV-SR-32). Default on; `[media]
+//! dtls_srtp = false` leaves it out and clients keep SDES. A Skype for Business Server has no
+//! such document, so its clients and calls never see DTLS offers.
+//!
 //! `auth.oidc` names the identity provider whose DPoP-bound access tokens the WebSocket accepts
 //! (SRV-SR-31): the "preconfigured" authorization server of [RFC 8898] §1.4.2; the client finds
 //! the provider's endpoints in its metadata ([RFC 8414]). Only when `[oidc]` is configured.
@@ -25,6 +32,9 @@
 //! [RFC 8259]: https://www.rfc-editor.org/rfc/rfc8259
 //! [RFC 8414]: https://www.rfc-editor.org/rfc/rfc8414
 //! [RFC 8898]: https://www.rfc-editor.org/rfc/rfc8898
+//! [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
+//! [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
+//! [RFC 4568]: https://www.rfc-editor.org/rfc/rfc4568
 
 use crate::{Request, Response};
 
@@ -89,7 +99,12 @@ pub fn check_url(url: &str) -> Result<(), String> {
 
 /// The document for the configured endpoint (checked with [`check_url`] at start-up); 404 when
 /// SIP over WebSocket is off.
-pub fn handle(req: &Request, websocket: Option<&str>, oidc: Option<&Oidc>) -> Response {
+pub fn handle(
+    req: &Request,
+    websocket: Option<&str>,
+    oidc: Option<&Oidc>,
+    dtls_srtp: bool,
+) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return Response::error(405, "method not allowed");
     }
@@ -97,6 +112,9 @@ pub fn handle(req: &Request, websocket: Option<&str>, oidc: Option<&Oidc>) -> Re
         return Response::error(404, "not found");
     };
     let mut doc = serde_json::json!({ "version": VERSION, "sip": { "websocket": url } });
+    if let (true, Some(m)) = (dtls_srtp, doc.as_object_mut()) {
+        m.insert("media".into(), serde_json::json!({ "dtls_srtp": true }));
+    }
     if let (Some(o), Some(m)) = (oidc, doc.as_object_mut()) {
         m.insert(
             "auth".into(),
@@ -132,6 +150,7 @@ mod tests {
             &req("GET", PATH),
             Some("wss://pool.contoso.test:8445/sip"),
             None,
+            false,
         );
         assert_eq!((r.status, r.content_type), (200, "application/json"));
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
@@ -139,9 +158,15 @@ mod tests {
             v,
             serde_json::json!({"version": 1, "sip": {"websocket": "wss://pool.contoso.test:8445/sip"}})
         );
-        assert_eq!(handle(&req("GET", PATH), None, None).status, 404);
+        assert_eq!(handle(&req("GET", PATH), None, None, true).status, 404);
         assert_eq!(
-            handle(&req("POST", PATH), Some("wss://a.contoso.test/sip"), None).status,
+            handle(
+                &req("POST", PATH),
+                Some("wss://a.contoso.test/sip"),
+                None,
+                true
+            )
+            .status,
             405
         );
         assert!(is_service(&req("GET", PATH)));
@@ -160,6 +185,7 @@ mod tests {
             &req("GET", PATH),
             Some("wss://pool.contoso.test/sip"),
             Some(&o),
+            false,
         );
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
@@ -167,6 +193,22 @@ mod tests {
             serde_json::json!({"oidc": {"issuer": "https://idp.contoso.test/realms/cs",
                 "client_id": "commscraft", "scope": "openid", "dpop": true}})
         );
+    }
+
+    /// SRV-SR-32: DTLS-SRTP is announced unless the operator switched it off.
+    #[test]
+    fn announces_dtls_srtp_when_on() {
+        let doc = |on: bool| -> serde_json::Value {
+            let r = handle(
+                &req("GET", PATH),
+                Some("wss://pool.contoso.test/sip"),
+                None,
+                on,
+            );
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        assert_eq!(doc(true)["media"], serde_json::json!({"dtls_srtp": true}));
+        assert!(doc(false).get("media").is_none());
     }
 
     #[test]
