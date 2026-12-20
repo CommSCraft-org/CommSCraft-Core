@@ -200,13 +200,39 @@ between them:
 | `relay` | `[relay]` with `serve = true` | TURN (UDP 3478 and relay ports) | relay secret only |
 | `media` | `[av]` | media ports | – (on a front end for now) |
 | `web` | `[autodiscover]` (and `[tls_dsk]` for the certificate service) | HTTPS | TLS key; with `[tls_dsk]` the user CA key and the HTTP keytab |
+| `edge` | `[edge]` (with `relay` at most) | SIP over secure WebSocket from outside, tunnel listener towards the front ends | TLS keys only |
 
 Without `roles` a node is a front end with whatever its sections configure (as before). A
 relay-only node still needs `[server]` for its name and certificate, but opens no SIP
 listener. Example of a relay node in its own zone: `roles = ["relay"]` with `[relay]`, plus
 `[health]` for the load balancer. A front end that issues relay tokens for relays elsewhere
-keeps `[relay]` with `serve = false` and the same secret. The edge role for a DMZ (external
-SIP over WebSocket, connections opened only from inside) follows.
+keeps `[relay]` with `serve = false` and the same secret.
+
+### Edge in a DMZ
+
+```text
+ Internet ──443──▶ edge (DMZ) ◀──5072 mTLS── front ends (internal)
+                   no keytab, no store         open the tunnels outwards
+```
+
+The edge takes SIP over secure WebSocket from outside and hands every client connection to a
+front end through a tunnel the front end opens; the firewall between DMZ and internal network
+allows only front end → edge on the tunnel port, nothing in the other direction.
+
+- Edge node: `roles = ["edge"]` (or `["edge", "relay"]` for TURN in the same DMZ), `[server]`
+  for its name and certificate, `[edge]` with `listen` (e.g. `0.0.0.0:443`), `path`,
+  `tunnel_listen` and `tunnel_ca` (the CA of the front ends' client certificates); optionally a
+  publicly trusted `certificate`/`private_key` for clients and a separate
+  `tunnel_certificate`/`tunnel_private_key`. No `[store]`, `[[users]]`, `[admin]`.
+- Front end: `[edge_link]` with `edges = ["edge1.example.org:5072", …]`, `ca` (the CA of the
+  edges' tunnel certificates) and the front end's client `certificate`/`private_key` (extended
+  key usage client authentication). Each front end connects to every edge; the edge spreads new
+  clients over the connected front ends.
+- Clients outside: `.well-known/commscraft` on the SIP domain names
+  `wss://<edge name>/<path>` (`[websocket] public_url` on the web role, or a static file on the
+  reverse proxy).
+- Liveness: front ends ping every 15 s; a tunnel silent for 45 s is dropped and its clients
+  reconnect through another one. Without any tunnel the edge refuses clients at once.
 
 ## Cluster (several front-end nodes, P3 in progress)
 

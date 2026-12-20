@@ -9,6 +9,7 @@ publish.workspace = true
 
 
 [dependencies]
+commscraft-srv-edge = { path = "../../crates/srv-edge" }
 # Heap profile for capacity work only (`--features heap-profile`): writes dhat-heap.json at the
 # end of a run (Ctrl-C). Never in release packages.
 dhat = { version = "0.3", optional = true }

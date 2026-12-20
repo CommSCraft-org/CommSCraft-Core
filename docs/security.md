@@ -369,3 +369,21 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   `[ntlm_test_mode]` need `frontend`; `[relay]` with `serve`, `[av]` and `[autodiscover]` need
   their roles), an empty or repeated role stop the start. The relay never relays to any
   listener of its own node, the WebSocket listener included (SRV-SR-25).
+- **SRV-SR-30** Edge in a DMZ: a node with the role `edge` (alone or with `relay`; never with
+  `frontend`, `media` or `web`, and without `[store]`, `[[users]]`, `[admin]` or `[websocket]`)
+  holds no keytab, store, directory or user CA key. It takes SIP over secure WebSocket from
+  outside (RFC 7118 §4.1 handshake, one bounded SIP message per WebSocket message, §5) and
+  carries each client connection to a front end over a tunnel that the **front end** opens
+  (`[edge_link]`), so no connection is ever opened from the DMZ into the internal network (NIST
+  SP 800-53 SC-7 and SC-32, IEC 62443-3-3 SR 5.1/5.2, ISO/IEC 27001:2022 A.8.22, CIS Controls
+  v8.1 12.2 and 13.4, ENS mp.com.1 and mp.com.4). Tunnels use mutual TLS from the server profile
+  (SRV-SR-01): the edge accepts only client certificates from `tunnel_ca`, the front end checks
+  the edge's certificate against its name. The tunnel format (`commscraft-srv-edge`) bounds
+  every frame by the SIP message limit before it is buffered; a malformed frame, an unknown
+  kind, a connection number used twice or a frame only the other side may send closes the
+  tunnel. The edge refuses a client when no front end is connected, beyond `max_per_source`
+  connections per source address or beyond `limits.max_connections`, closes a client that
+  sends anything but well-formed SIP or does not read its messages, and audits every refusal.
+  On the front end a tunnelled connection gets the same block list, connection limit, 32 s
+  first-success timer and queue bound as a direct one (SRV-SR-07). The front end pings every
+  15 s; a tunnel silent for 45 s is dropped together with its client connections.

@@ -532,6 +532,7 @@ dependencies = [
  "commscraft-srv-cluster",
  "commscraft-srv-conf",
  "commscraft-srv-core",
+ "commscraft-srv-edge",
  "commscraft-srv-gssapi",
  "commscraft-srv-ldap",
  "commscraft-srv-ntlm",
@@ -711,6 +712,10 @@ dependencies = [
  "sha2",
  "zeroize",
 ]
+
+[[package]]
+name = "commscraft-srv-edge"
+version = "0.1.0"
 
 [[package]]
 name = "commscraft-srv-gssapi"
