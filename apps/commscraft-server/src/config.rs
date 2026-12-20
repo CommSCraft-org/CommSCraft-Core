@@ -557,6 +557,9 @@ pub struct WebSocket {
     /// Certificate and key for this listener; default: the SIP listener's.
     pub certificate: Option<PathBuf>,
     pub private_key: Option<PathBuf>,
+    /// The `wss://` URL clients use, named in `/.well-known/commscraft` (e.g. behind a reverse
+    /// proxy); default: `wss://<server.fqdn>:<listen port><path>`.
+    pub public_url: Option<String>,
 }
 
 fn default_ws_path() -> String {
@@ -875,6 +878,7 @@ impl Config {
         if !host_ok(&s.fqdn) {
             return Err("server.fqdn is not a host name".into());
         }
+        self.websocket_url()?;
         if s.domains.is_empty() || !s.domains.iter().all(|d| host_ok(d)) {
             return Err("server.domains must list SIP domains".into());
         }
@@ -1212,6 +1216,25 @@ impl Config {
             .collect()
     }
 
+    /// The `wss://` URL named in `/.well-known/commscraft` (SRV-SR-28 checked); `None` when SIP
+    /// over WebSocket is off.
+    pub fn websocket_url(&self) -> Result<Option<String>, String> {
+        let Some(w) = &self.websocket else {
+            return Ok(None);
+        };
+        if !w.path.starts_with('/') {
+            return Err(format!("websocket.path must start with '/': {}", w.path));
+        }
+        let url = match &w.public_url {
+            Some(u) => u.clone(),
+            None if w.listen.port() == 443 => format!("wss://{}{}", self.server.fqdn, w.path),
+            None => format!("wss://{}:{}{}", self.server.fqdn, w.listen.port(), w.path),
+        };
+        commscraft_srv_web::wellknown::check_url(&url)
+            .map_err(|e| format!("websocket.public_url: {e}: {url}"))?;
+        Ok(Some(url))
+    }
+
     /// The Autodiscover service configuration (SRV-SR-17 checked).
     pub fn autodiscover_config(&self) -> Result<commscraft_srv_web::autodiscover::Config, String> {
         use commscraft_srv_web::autodiscover::{AccessLocation, Config as Ad, SipAccess};
@@ -1415,6 +1438,37 @@ domains = ["example.test"]
 principal = "alice@CONTOSO.TEST"
 sip = "sip:Alice@example.test"
 "#;
+
+    /// SRV-SR-28: the URL of `/.well-known/commscraft` is checked when the file is read.
+    #[test]
+    fn the_websocket_url_is_checked_at_start_up() {
+        assert_eq!(Config::parse(GOOD).unwrap().websocket_url(), Ok(None));
+        let with = |ws: &str| Config::parse(&format!("{GOOD}\n[websocket]\n{ws}\n"));
+        let c = with("listen = \"0.0.0.0:8445\"").unwrap();
+        assert_eq!(
+            c.websocket_url().unwrap().as_deref(),
+            Some("wss://cs01.example.test:8445/sip")
+        );
+        let c = with("listen = \"0.0.0.0:443\"\npath = \"/ws\"").unwrap();
+        assert_eq!(
+            c.websocket_url().unwrap().as_deref(),
+            Some("wss://cs01.example.test/ws")
+        );
+        let c =
+            with("listen = \"0.0.0.0:8445\"\npublic_url = \"wss://sip.example.test/sip\"").unwrap();
+        assert_eq!(
+            c.websocket_url().unwrap().as_deref(),
+            Some("wss://sip.example.test/sip")
+        );
+        for bad in [
+            "listen = \"0.0.0.0:8445\"\npath = \"sip\"",
+            "listen = \"0.0.0.0:8445\"\npublic_url = \"ws://sip.example.test/sip\"",
+            "listen = \"0.0.0.0:8445\"\npublic_url = \"wss://192.0.2.1/sip\"",
+            "listen = \"0.0.0.0:8445\"\npath = \"/sip?x\"",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn a_good_file_parses_with_defaults() {

@@ -62,6 +62,12 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # path = "/sip"
 # certificate = "/etc/commscraft-server/ws.pem"
 # private_key = "/etc/commscraft-server/ws-key.pem"
+# public_url = "wss://sip.contoso.test/sip"   # named in /.well-known/commscraft; default from
+#                                              # server.fqdn, the listen port and the path. The
+#                                              # client fetches https://<SIP domain>/.well-known/
+#                                              # commscraft: serve it there (DNS and certificate
+#                                              # for the SIP domain on the Autodiscover listener,
+#                                              # or a reverse proxy).
 
 # [autodiscover]
 # listen = "0.0.0.0:443"
