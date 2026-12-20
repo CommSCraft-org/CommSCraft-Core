@@ -337,3 +337,12 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   media failed, muted, unmuted, audience muted, audience rules changed); metrics
   `commscraft_av_legs`, `commscraft_av_joined`, `…_ended`, `…_media_failed`,
   `…_mute_changes`.
+- **SRV-SR-27** SIP over WebSocket ([RFC 7118]; `[websocket]`, adapter `ws.rs`) is secure
+  WebSocket only (TLS 1.3/1.2 from the server's rustls configuration). The handshake must name
+  the configured path (else 404) and offer the `sip` subprotocol (else 400); the 101 reply
+  carries `sip` (§4.1). Handshake within 10 s. A WebSocket message or frame is at most the SIP
+  message limit; each WebSocket message must be exactly one SIP message (§5) – anything that
+  does not parse as one closes the connection and is audited. Connections over WebSocket count
+  against the same connection limit, block list, 32 s first-success timer, idle timer and
+  per-connection queue bound (SRV-SR-07) as SIP over TLS. No `received` parameter is added
+  to the top Via (§5.3), so addresses of proxies in front of the server are not disclosed.

@@ -23,6 +23,8 @@ pub struct Config {
     #[serde(default)]
     pub autodiscover: Option<Autodiscover>,
     #[serde(default)]
+    pub websocket: Option<WebSocket>,
+    #[serde(default)]
     pub health: Option<Health>,
     #[serde(default)]
     pub tls_dsk: Option<TlsDsk>,
@@ -541,6 +543,24 @@ pub struct AdminEntry {
 #[serde(deny_unknown_fields)]
 pub struct Health {
     pub listen: SocketAddr,
+}
+
+/// SIP over secure WebSocket (RFC 7118) for the CommSCraft client, e.g. behind an ingress on 443.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WebSocket {
+    /// e.g. `0.0.0.0:443` or a port behind a reverse proxy.
+    pub listen: SocketAddr,
+    /// Request path of the WebSocket handshake.
+    #[serde(default = "default_ws_path")]
+    pub path: String,
+    /// Certificate and key for this listener; default: the SIP listener's.
+    pub certificate: Option<PathBuf>,
+    pub private_key: Option<PathBuf>,
+}
+
+fn default_ws_path() -> String {
+    "/sip".to_string()
 }
 
 /// `lyncdiscoverinternal.<domain>` (and `lyncdiscover.<domain>`) of every served domain.

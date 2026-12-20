@@ -24,11 +24,11 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
-const CONNECTION_TIMER: Duration = Duration::from_secs(32);
-const IDLE_TIMER: Duration = Duration::from_secs(15 * 60 + 32);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CONNECTION_TIMER: Duration = Duration::from_secs(32);
+pub(crate) const IDLE_TIMER: Duration = Duration::from_secs(15 * 60 + 32);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting for one connection, at most (design; the byte bound below decides first).
-const QUEUE: usize = 4096;
+pub(crate) const QUEUE: usize = 4096;
 /// Bytes read from a connection at once.
 const READ_BUFFER: usize = 4096;
 /// Bytes waiting for one connection, at most: a client that does not read in time is closed
@@ -325,6 +325,26 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         "listening on {} (SIP over TLS) as {}",
         cfg.server.listen, cfg.server.fqdn
     ));
+    // SIP over secure WebSocket (RFC 7118), if configured.
+    let websocket = match &cfg.websocket {
+        Some(w) => {
+            let cert = w.certificate.as_ref().unwrap_or(&cfg.server.certificate);
+            let key = w.private_key.as_ref().unwrap_or(&cfg.server.private_key);
+            let tls = TlsAcceptor::from(crate::tls::https_config(cert, key, None)?);
+            if !w.path.starts_with('/') {
+                return Err(format!("websocket.path must start with '/': {}", w.path));
+            }
+            let l = TcpListener::bind(w.listen)
+                .await
+                .map_err(|e| format!("{}: {e}", w.listen))?;
+            audit::info(&format!(
+                "listening on {} (SIP over secure WebSocket, path {})",
+                w.listen, w.path
+            ));
+            Some((l, tls, Arc::<str>::from(w.path.as_str())))
+        }
+        None => None,
+    };
     if let Ok(mut s) = shared.status.lock() {
         s.ready = true;
     }
@@ -585,6 +605,35 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 let core_tx = core_tx.clone();
                 tokio::spawn(async move {
                     connection(conn, peer, tcp, tls, core_tx).await;
+                    drop(permit);
+                });
+            }
+            r = async {
+                match &websocket {
+                    Some((l, _, _)) => l.accept().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let (tcp, peer) = match r {
+                    Ok(v) => v,
+                    Err(e) => { audit::warn(&format!("accept failed (WebSocket): {e}")); continue; }
+                };
+                let Some((_, tls, path)) = &websocket else { continue };
+                if is_blocked(&blocked, Source::from(peer.ip()), now()) {
+                    drop(tcp);
+                    continue;
+                }
+                // One limit for both transports.
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    audit::warn("connection limit reached; connection refused");
+                    drop(tcp);
+                    continue;
+                };
+                let conn = next;
+                next = next.saturating_add(1);
+                let (tls, path, core_tx) = (tls.clone(), path.clone(), core_tx.clone());
+                tokio::spawn(async move {
+                    crate::ws::connection(conn, peer, tcp, tls, core_tx, path).await;
                     drop(permit);
                 });
             }
