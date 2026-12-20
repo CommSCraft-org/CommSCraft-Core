@@ -55,9 +55,32 @@ pub struct Config {
     /// The tunnels this front end opens to edges.
     #[serde(default)]
     pub edge_link: Option<EdgeLink>,
+    /// Media of calls between clients (`[media]`).
+    #[serde(default)]
+    pub media: Media,
     /// Who may use which SIP address, in addition to the users in the store.
     #[serde(default)]
     pub users: Vec<User>,
+}
+
+/// `[media]`: how calls between CommSCraft clients at this server are keyed.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Media {
+    /// Announce DTLS-SRTP in `/.well-known/commscraft` (SRV-SR-32): the clients then key SRTP
+    /// end to end with DTLS instead of SDES keys in the SIP signalling. Default on.
+    #[serde(default = "yes")]
+    pub dtls_srtp: bool,
+}
+
+impl Default for Media {
+    fn default() -> Self {
+        Self { dtls_srtp: true }
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Persistent chat ([MS-XCCOSIP]; `docs/architecture/persistent-chat.md`). Chats are stored
@@ -1812,6 +1835,37 @@ domains = ["example.test"]
 principal = "alice@CONTOSO.TEST"
 sip = "sip:Alice@example.test"
 "#;
+
+    /// SRV-SR-32: DTLS-SRTP is announced unless switched off; unknown keys are refused.
+    #[test]
+    fn the_media_section_defaults_to_dtls_srtp() {
+        assert!(Config::parse(GOOD).unwrap().media.dtls_srtp);
+        let off = Config::parse(&format!(
+            "{GOOD}
+[media]
+dtls_srtp = false
+"
+        ))
+        .unwrap();
+        assert!(!off.media.dtls_srtp);
+        assert!(
+            Config::parse(&format!(
+                "{GOOD}
+[media]
+"
+            ))
+            .unwrap()
+            .media
+            .dtls_srtp
+        );
+        assert!(Config::parse(&format!(
+            "{GOOD}
+[media]
+sdes = false
+"
+        ))
+        .is_err());
+    }
 
     /// SRV-SR-31: the provider settings are checked at start-up; tokens need a WebSocket (ours
     /// or an edge's).
