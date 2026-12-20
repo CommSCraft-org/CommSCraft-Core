@@ -14,6 +14,7 @@ pub mod certprov;
 pub mod dlx;
 pub mod health;
 pub mod meet;
+pub mod wellknown;
 
 /// Largest Negotiate token taken (base64 text): Kerberos AP-REQs with a PAC stay well below.
 pub const MAX_NEGOTIATE: usize = 48 * 1024;

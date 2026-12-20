@@ -216,6 +216,7 @@ async fn serve(
         Service::Autodiscover => Some(Arc::new(shared.cfg.autodiscover_config()?)),
         Service::Admin | Service::Health => None,
     };
+    let websocket: Option<Arc<str>> = shared.cfg.websocket_url()?.map(Arc::from);
     loop {
         let (tcp, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -232,6 +233,7 @@ async fn serve(
         let shared = shared.clone();
         let admins = admins.clone();
         let autodiscover = autodiscover.clone();
+        let websocket = websocket.clone();
         tokio::spawn(async move {
             let _ = tokio::time::timeout(CONNECTION_TIMEOUT, async move {
                 let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
@@ -250,6 +252,7 @@ async fn serve(
                     let shared = shared.clone();
                     let admins = admins.clone();
                     let autodiscover = autodiscover.clone();
+                    let websocket = websocket.clone();
                     let fingerprint = fingerprint.clone();
                     async move {
                         let r = match read(req).await {
@@ -273,6 +276,11 @@ async fn serve(
                                     if certprov::is_service(&r) =>
                                 {
                                     cert_request(r, svc.clone(), &shared, peer).await
+                                }
+                                (Service::Autodiscover, Some(_), _)
+                                    if commscraft_srv_web::wellknown::is_service(&r) =>
+                                {
+                                    commscraft_srv_web::wellknown::handle(&r, websocket.as_deref())
                                 }
                                 (Service::Autodiscover, Some(cfg), _)
                                     if commscraft_srv_web::meet::is_service(&r) =>

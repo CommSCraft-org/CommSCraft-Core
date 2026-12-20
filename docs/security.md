@@ -346,3 +346,11 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   against the same connection limit, block list, 32 s first-success timer, idle timer and
   per-connection queue bound (SRV-SR-07) as SIP over TLS. No `received` parameter is added
   to the top Via (§5.3), so addresses of proxies in front of the server are not disclosed.
+- **SRV-SR-28** The discovery document `GET /.well-known/commscraft` ([RFC 8615] §3; on the
+  Autodiscover listener, `srv-web::wellknown`) is public by nature (read before sign-in): it
+  names only the configured `wss://` endpoint, no version, no user or deployment data, and is
+  404 while SIP over WebSocket is off. The URL (`websocket.public_url`, default from
+  `server.fqdn`, the listen port and the path) is checked at start-up: `wss://`, a DNS host
+  name (no IP literal, no user info), a valid port and a plain path without query, fragment or
+  characters that could break JSON or a header; anything else stops the start. GET and HEAD
+  only. The client accepts the endpoint only inside the user's SIP domain.
