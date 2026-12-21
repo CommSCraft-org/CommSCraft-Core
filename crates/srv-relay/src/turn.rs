@@ -115,6 +115,9 @@ pub struct Config {
     /// The relay also has an IPv6 address (`Ports::open(true)`): clients of MS-Version 4 get
     /// IPv6 relayed addresses ([MS-TURN] §3.3.5.1, pp. 45–46).
     pub ipv6: bool,
+    /// Also serve TURN after RFC 8656 on the same listener (SRV-SR-33). Off: RFC-form requests
+    /// are dropped; existing RFC allocations run out.
+    pub rfc8656: bool,
 }
 
 impl Default for Config {
@@ -132,6 +135,7 @@ impl Default for Config {
             deny: Vec::new(),
             challenges_per_second: 20,
             ipv6: false,
+            rfc8656: true,
         }
     }
 }
@@ -248,6 +252,8 @@ struct Alloc {
     bytes_down: u64,
     responses: VecDeque<([u8; 16], Vec<u8>)>,
     denied_logged: u64,
+    /// The RFC 8656 state; `None` for an MS-TURN allocation.
+    rfc: Option<rfc::Rfc>,
 }
 
 struct Limiter {
@@ -512,6 +518,13 @@ impl Turn {
         ports: &mut dyn Ports,
         rng: &mut dyn Random,
     ) -> Vec<Out> {
+        // RFC 8656 (SRV-SR-33): a 5-tuple with an RFC allocation, or a new one in the RFC
+        // format. A 5-tuple with an MS-TURN allocation keeps its raw data raw (ICE checks to
+        // the active destination are RFC 5389 messages).
+        let ms = self.allocs.get(&client).is_some_and(|a| a.rfc.is_none());
+        if self.has_rfc(&client) || (self.cfg.rfc8656 && !ms && rfc::is_rfc_stun(p)) {
+            return self.rfc_from_client(client, p, now_ms, ports);
+        }
         if !is_turn(p) {
             return self.raw_from_client(client, p, now_ms);
         }
@@ -842,6 +855,7 @@ impl Turn {
             bytes_down: 0,
             responses: VecDeque::new(),
             denied_logged: 0,
+            rfc: None,
         };
         let mut m = Self::base(ALLOCATE_RESPONSE, req.transaction);
         m.push(stun::MS_VERSION, version.to_be_bytes().to_vec());
@@ -1073,6 +1087,9 @@ impl Turn {
         let Some(client) = self.by_relay.get(&relay).copied() else {
             return Vec::new();
         };
+        if self.has_rfc(&client) {
+            return self.rfc_to_client(client, peer, p, now_ms);
+        }
         let Some(a) = self.allocs.get_mut(&client) else {
             return Vec::new();
         };
@@ -1150,6 +1167,13 @@ impl Turn {
         for (c, a) in self.allocs.iter_mut() {
             if a.token_expires <= now_s {
                 gone.push((*c, "token expired"));
+            } else if let Some(r) = a.rfc.as_mut() {
+                // RFC 8656 §7.5: the lifetime is a hard expiry; only a Refresh extends it.
+                if a.timer_at <= now_s {
+                    gone.push((*c, "expired"));
+                } else {
+                    r.expire(now_s);
+                }
             } else if a.timer_at <= now_s {
                 if a.active_since_timer {
                     a.active_since_timer = false;
@@ -1185,6 +1209,9 @@ fn reason(code: u16) -> &'static str {
         _ => "Server Error",
     }
 }
+
+mod rfc;
+pub use rfc::{is_channel_data, is_rfc_stun};
 
 #[cfg(test)]
 mod tests;

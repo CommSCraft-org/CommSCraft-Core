@@ -106,6 +106,7 @@ fn client(password: &str) -> ClientRegistrar<ClientRng> {
         subnet: None,
         policy: Policy::default(),
         ntlm_legacy: false,
+        transport: commscraft_register::Transport::Tls,
     };
     ClientRegistrar::new(cfg, Password::new(password.into()), ClientRng(3)).unwrap()
 }

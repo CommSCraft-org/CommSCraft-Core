@@ -254,7 +254,9 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
     let service = cfg.service_ports();
     let mut nonce_key = [0u8; 32];
     getrandom::fill(&mut nonce_key).map_err(|_| "relay: no entropy")?;
-    let turn = commscraft_srv_relay::turn::Turn::new(r.turn_config(service), r.keys()?, nonce_key);
+    let mut turn_cfg = r.turn_config(service);
+    turn_cfg.rfc8656 = cfg.media.turn_rfc8656;
+    let turn = commscraft_srv_relay::turn::Turn::new(turn_cfg, r.keys()?, nonce_key);
     let at = crate::relay::At {
         bind: r.bind_ip(),
         announce: r.ip(),
@@ -558,6 +560,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                         server: std::net::SocketAddr::new(at, r.udp_port),
                         keys: Arc::new(r.keys()?),
                         minutes: r.lifetime_minutes,
+                        rfc8656: cfg.media.turn_rfc8656,
                     })
                 }
                 _ => None,

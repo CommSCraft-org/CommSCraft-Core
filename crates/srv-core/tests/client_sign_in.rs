@@ -125,6 +125,7 @@ fn client_with_epid(
         subnet: None,
         policy: Policy::default(),
         ntlm_legacy: false,
+        transport: commscraft_register::Transport::Tls,
     };
     let r = ClientRegistrar::new(cfg, Password::new(String::new()), ClientRng(3))
         .unwrap()

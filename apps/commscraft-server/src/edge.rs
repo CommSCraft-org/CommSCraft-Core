@@ -165,6 +165,8 @@ struct Site {
     idp: RwLock<Option<commscraft_srv_web::wellknown::Oidc>>,
     /// `[media] dtls_srtp`, for `/.well-known/commscraft` (SRV-SR-32).
     dtls_srtp: bool,
+    /// `[media] turn_rfc8656` (SRV-SR-33).
+    turn_rfc8656: bool,
 }
 
 /// Runs the edge: the external listener (SIP over secure WebSocket, `/.well-known/commscraft`,
@@ -197,6 +199,7 @@ pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
         },
         idp: RwLock::new(None),
         dtls_srtp: cfg.media.dtls_srtp,
+        turn_rfc8656: cfg.media.turn_rfc8656,
     });
     let clients = TcpListener::bind(e.listen)
         .await
@@ -298,7 +301,10 @@ async fn external_connection(
                             &r,
                             Some(&site.websocket_url),
                             idp.as_ref(),
-                            site.dtls_srtp,
+                            commscraft_srv_web::wellknown::Media {
+                                dtls_srtp: site.dtls_srtp,
+                                turn_rfc8656: site.turn_rfc8656,
+                            },
                         )
                     }
                     Some(r) if commscraft_srv_web::meet::is_service(&r) => {

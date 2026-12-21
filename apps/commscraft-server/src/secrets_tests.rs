@@ -109,6 +109,7 @@ fn client(password: &str) -> Registrar<Rng> {
             subnet: None,
             policy: commscraft_sipae::Policy::default(),
             ntlm_legacy: false,
+            transport: commscraft_register::Transport::Tls,
         },
         Password::new(password.into()),
         Rng(3),

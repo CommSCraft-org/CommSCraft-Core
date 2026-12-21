@@ -53,6 +53,8 @@ pub struct OwnRelay {
     pub keys: std::sync::Arc<commscraft_srv_relay::token::Keys>,
     /// Token lifetime; the allocations end with it.
     pub minutes: u32,
+    /// The relay serves RFC 8656 TURN (`[media] turn_rfc8656`): the legs use it (SRV-SR-33).
+    pub rfc8656: bool,
 }
 
 /// How long a join may wait for the relayed candidates (the relay is local: milliseconds).
@@ -157,6 +159,7 @@ impl AvMedia for Av {
                     username: t.username.into_bytes(),
                     password: zeroize::Zeroizing::new(t.password.as_bytes().to_vec()),
                     ipv4_only: true,
+                    rfc8656: r.rfc8656,
                 })
             })
         };
@@ -623,6 +626,7 @@ mod tests {
             server: std::net::SocketAddr::new(ip, udp),
             keys: Arc::new(commscraft_srv_relay::token::Keys::new(&[&secret]).unwrap()),
             minutes: 60,
+            rfc8656: true,
         };
         let range = (base + 10, base + 19);
         // On the only worker, as the core task does (no spawn_blocking): the relay task needs

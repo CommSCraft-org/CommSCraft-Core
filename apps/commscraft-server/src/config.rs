@@ -71,11 +71,19 @@ pub struct Media {
     /// end to end with DTLS instead of SDES keys in the SIP signalling. Default on.
     #[serde(default = "yes")]
     pub dtls_srtp: bool,
+    /// Serve TURN after RFC 8656 on the relay next to MS-TURN and announce it in
+    /// `/.well-known/commscraft` (SRV-SR-33): CommSCraft clients then use it at this server.
+    /// Default on.
+    #[serde(default = "yes")]
+    pub turn_rfc8656: bool,
 }
 
 impl Default for Media {
     fn default() -> Self {
-        Self { dtls_srtp: true }
+        Self {
+            dtls_srtp: true,
+            turn_rfc8656: true,
+        }
     }
 }
 
@@ -1848,6 +1856,17 @@ dtls_srtp = false
         ))
         .unwrap();
         assert!(!off.media.dtls_srtp);
+        // SRV-SR-33: RFC 8656 TURN is on by default and can be switched off on its own.
+        assert!(off.media.turn_rfc8656);
+        assert!(Config::parse(GOOD).unwrap().media.turn_rfc8656);
+        let no_turn = Config::parse(&format!(
+            "{GOOD}
+[media]
+turn_rfc8656 = false
+"
+        ))
+        .unwrap();
+        assert!(!no_turn.media.turn_rfc8656 && no_turn.media.dtls_srtp);
         assert!(
             Config::parse(&format!(
                 "{GOOD}
