@@ -444,6 +444,21 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-33** Standard TURN for CommSCraft clients: the relay also serves TURN after RFC 8656
+  (UDP, relayed UDP) on the MS-TURN listener, told apart per 5-tuple (a 5-tuple with an MS-TURN
+  allocation keeps its raw data raw; otherwise a message in the RFC 5389 form is an RFC 8656
+  request). `/.well-known/commscraft` announces `media.turn_rfc8656` (`[media] turn_rfc8656`,
+  default on; off: neither announced nor served). The same MRAS tokens are the long-term
+  credentials, with SHA-256 only (RFC 8489 §9.2): the challenge offers PASSWORD-ALGORITHMS with
+  SHA-256 alone and a nonce with the "obMatJos2" cookie (bid-down prevention), bound to the
+  client's address and expiring; requests need MESSAGE-INTEGRITY-SHA256 with that algorithm
+  list unchanged (SHA-1 integrity is challenged again, another algorithm is 400), answers are
+  signed with it and carry FINGERPRINT. The MS-TURN peer policy (SRV-SR-25), the limits per
+  user and in all, the permission cap and the bandwidth buckets apply unchanged; permissions
+  last 300 s, channels 600 s (at most 16), and the allocation's lifetime is a hard expiry that
+  only a Refresh extends (RFC 8656 §7.5, §9, §12). Send indications and ChannelData without a
+  permission or binding, and peer packets without a permission, are dropped. (BSI
+  IT-Grundschutz NET.1.1/APP.3.x, NIST SP 800-53 SC-7/SC-8/IA-5, IEC 62443-3-3 SR 1.5/5.2.)
 - **SRV-SR-32** End-to-end media keys between CommSCraft clients: `/.well-known/commscraft`
   announces `media.dtls_srtp` (`[media] dtls_srtp`, default on). Clients then offer DTLS-SRTP
   (RFC 5764; SRTP with AEAD_AES_128/256_GCM, RFC 7714) beside the SDES key, and two CommSCraft

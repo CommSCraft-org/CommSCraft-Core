@@ -485,10 +485,17 @@ fn malformed_input_is_ignored_and_challenges_are_rate_limited() {
     );
     let mut truncated = raw_allocate(Some(3), &[], 3);
     truncated.truncate(30);
+    // An Allocate in the RFC 5389 form is an RFC 8656 request now (SRV-SR-33): the SHA-256
+    // challenge, never an MS-TURN answer.
+    let out = s.on_client(from, &rfc, T0 - 5_000, &mut p, &mut Counter(1));
+    let [Out::ToClient(_, b)] = out.as_slice() else {
+        panic!("{out:?}")
+    };
+    assert!(is_rfc_stun(b));
+    assert_eq!(code_of(b), Some(401));
     for bad in [
         vec![],
         vec![0xff; 40],
-        rfc,
         no_cookie_first.encode().unwrap(),
         truncated,
         vec![0u8; 1501],
@@ -946,4 +953,735 @@ fn version_3_requests_get_ipv4_whatever_they_ask() {
         "{out:?}"
     );
     assert_eq!(p.open.len(), 1);
+}
+
+// ---- TURN after RFC 8656 (SRV-SR-33) ----
+
+use client::rfc8656 as rfc_client;
+
+fn new_rfc_client(c: client::Credentials) -> rfc_client::Client {
+    let mut n = 0u8;
+    rfc_client::Client::new(
+        c,
+        Box::new(move |b: &mut [u8]| {
+            for x in b.iter_mut() {
+                n = n.wrapping_add(29);
+                *x = n;
+            }
+        }),
+    )
+}
+
+/// As `run`, for the RFC 8656 client.
+fn run_rfc(
+    s: &mut Turn,
+    c: &mut rfc_client::Client,
+    from: Client,
+    wires: Vec<Vec<u8>>,
+    now: u64,
+    p: &mut FakePorts,
+) -> (Vec<client::Event>, Vec<Out>) {
+    let mut events = Vec::new();
+    let mut other = Vec::new();
+    let mut queue: std::collections::VecDeque<Vec<u8>> = wires.into();
+    let mut rounds = 0;
+    // In sending order, as UDP delivers them without loss or reordering.
+    while let Some(w) = queue.pop_front() {
+        rounds += 1;
+        assert!(rounds < 20);
+        for o in s.on_client(from, &w, now, p, &mut Counter(1)) {
+            match o {
+                Out::ToClient(to, b) => {
+                    assert_eq!(to, from);
+                    let (ws, es) = c.on_packet(&b, now);
+                    queue.extend(ws);
+                    events.extend(es);
+                }
+                o => other.push(o),
+            }
+        }
+    }
+    (events, other)
+}
+
+fn rfc_allocated(
+    s: &mut Turn,
+    p: &mut FakePorts,
+    keys: &Keys,
+    from: Client,
+) -> (rfc_client::Client, SocketAddr) {
+    let mut c = new_rfc_client(creds(keys, ALICE, T0 / 1000 + 7200));
+    let first = c.start(T0).unwrap();
+    let (events, other) = run_rfc(s, &mut c, from, vec![first], T0, p);
+    let relay = allocated(&events).expect("allocated");
+    assert!(
+        matches!(other.as_slice(), [Out::Audit(Event::Allocated { .. })]),
+        "{other:?}"
+    );
+    (c, relay)
+}
+
+fn to_client(outs: &[Out]) -> Vec<Vec<u8>> {
+    outs.iter()
+        .filter_map(|o| match o {
+            Out::ToClient(_, b) => Some(b.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// SRV-SR-33: the CommSCraft RFC 8656 client allocates with SHA-256 credentials, installs a
+/// permission, sends and receives indications, binds a channel, refreshes and deletes – on the
+/// same listener as MS-TURN.
+#[test]
+fn the_rfc_8656_client_allocates_relays_binds_and_deletes() {
+    let keys = Keys::new(&[SECRET]).unwrap();
+    let mut s = server();
+    let mut p = ports();
+    let from = udp(CLIENT);
+    let (mut c, relay) = rfc_allocated(&mut s, &mut p, &keys, from);
+    assert_eq!(relay.ip(), "192.0.2.50".parse::<IpAddr>().unwrap());
+    assert_eq!(s.allocations(), 1);
+
+    // CreatePermission, then the Send indication to the peer.
+    let wires = c.send(addr(PEER), b"hello", T0 + 10);
+    assert_eq!(wires.len(), 2);
+    let (ev, other) = run_rfc(&mut s, &mut c, from, wires, T0 + 10, &mut p);
+    assert!(ev.is_empty(), "{ev:?}");
+    assert_eq!(
+        other,
+        vec![Out::ToPeer {
+            relay,
+            peer: addr(PEER),
+            data: b"hello".to_vec()
+        }]
+    );
+    // The peer's answer comes as a Data indication; another IP is not permitted.
+    assert!(s
+        .on_peer(relay, addr("198.51.100.8:50000"), b"x", T0 + 20)
+        .is_empty());
+    let out = s.on_peer(relay, addr("198.51.100.7:50001"), b"hi", T0 + 20);
+    let ev = deliver_rfc(&mut c, out, T0 + 20);
+    assert_eq!(
+        ev,
+        vec![client::Event::Data {
+            from: Some(addr("198.51.100.7:50001")),
+            data: b"hi".to_vec()
+        }]
+    );
+
+    // ChannelBind to the active destination, then ChannelData both ways.
+    let w = c.set_active(addr(PEER), T0 + 30).unwrap();
+    let (ev, _) = run_rfc(&mut s, &mut c, from, vec![w], T0 + 30, &mut p);
+    assert_eq!(ev, vec![client::Event::ActiveDestination(addr(PEER))]);
+    let w = c.send_raw(b"rtp").unwrap();
+    assert_eq!(w, b"\x40\x00\x00\x03rtp");
+    assert_eq!(
+        s.on_client(from, &w, T0 + 40, &mut p, &mut Counter(1)),
+        vec![Out::ToPeer {
+            relay,
+            peer: addr(PEER),
+            data: b"rtp".to_vec()
+        }]
+    );
+    // UDP ChannelData may carry padding (§12.5).
+    assert_eq!(
+        s.on_client(
+            from,
+            b"\x40\x00\x00\x03rtp\x00",
+            T0 + 41,
+            &mut p,
+            &mut Counter(1)
+        )
+        .len(),
+        1
+    );
+    let out = s.on_peer(relay, addr(PEER), b"rtp back", T0 + 50);
+    assert_eq!(
+        out,
+        vec![Out::ToClient(from, b"\x40\x00\x00\x08rtp back".to_vec())]
+    );
+    assert_eq!(
+        deliver_rfc(&mut c, out, T0 + 50),
+        vec![client::Event::Data {
+            from: Some(addr(PEER)),
+            data: b"rtp back".to_vec()
+        }]
+    );
+    // An unbound channel number: dropped.
+    assert!(s
+        .on_client(from, b"\x40\x01\x00\x01x", T0 + 51, &mut p, &mut Counter(1))
+        .is_empty());
+
+    // The client's timers: permission (240 s), refresh (450 s), channel (480 s) – all answered.
+    for at in [240_100u64, 450_100, 480_100] {
+        let (wires, ev) = c.on_tick(T0 + at);
+        assert!(!wires.is_empty(), "{at}");
+        assert!(ev.is_empty());
+        let (ev, _) = run_rfc(&mut s, &mut c, from, wires, T0 + at, &mut p);
+        assert!(ev.is_empty(), "{at}: {ev:?}");
+    }
+    // Still relaying after 600 s thanks to the refreshes.
+    assert_eq!(
+        s.on_client(
+            from,
+            b"\x40\x00\x00\x01y",
+            T0 + 610_000,
+            &mut p,
+            &mut Counter(1)
+        )
+        .len(),
+        1
+    );
+    assert!(s.tick(T0 + 700_000, &mut p).is_empty());
+
+    // Delete: Refresh with LIFETIME 0.
+    let w = c.close(T0 + 701_000).unwrap();
+    let (_, other) = run_rfc(&mut s, &mut c, from, vec![w], T0 + 701_000, &mut p);
+    assert!(
+        matches!(
+            other.as_slice(),
+            [Out::Audit(Event::Freed { why: "deleted", .. })]
+        ),
+        "{other:?}"
+    );
+    assert!(c.relayed().is_none());
+    assert_eq!(s.allocations(), 0);
+    assert!(p.open.is_empty());
+}
+
+fn deliver_rfc(c: &mut rfc_client::Client, outs: Vec<Out>, now: u64) -> Vec<client::Event> {
+    let mut ev = Vec::new();
+    for b in to_client(&outs) {
+        ev.extend(c.on_packet(&b, now).1);
+    }
+    ev
+}
+
+/// User, nonce, key, PASSWORD-ALGORITHMS, PASSWORD-ALGORITHM.
+type Auth<'a> = (&'a [u8], &'a [u8], &'a [u8], Vec<u8>, Vec<u8>);
+
+/// A hand-made RFC 8656 request; `auth`: user, nonce, key and the two algorithm values.
+fn rfc_request(
+    kind: u16,
+    t: u8,
+    attrs: &[(u16, Vec<u8>)],
+    auth: Option<Auth<'_>>,
+    sha1: bool,
+) -> Vec<u8> {
+    let mut m = Message::new(kind, Message::rfc5389_transaction([t; 12]));
+    for (k, v) in attrs {
+        m.push(*k, v.clone());
+    }
+    let Some((user, nonce, key, algs, alg)) = auth else {
+        return m.encode().unwrap();
+    };
+    m.push(stun::USERNAME, user.to_vec());
+    m.push(stun::REALM, b"commscraft".to_vec());
+    m.push(stun::NONCE, nonce.to_vec());
+    m.push(stun::PASSWORD_ALGORITHMS, algs);
+    m.push(stun::PASSWORD_ALGORITHM, alg);
+    let integrity = if sha1 {
+        Integrity::Rfc5389(key)
+    } else {
+        Integrity::Sha256(key)
+    };
+    stun::with_integrity(m.encode().unwrap(), integrity).unwrap()
+}
+
+fn code_of(b: &[u8]) -> Option<u16> {
+    let m = Message::decode(b).ok()?;
+    stun::decode_error(m.get(stun::ERROR_CODE)?)
+        .ok()
+        .map(|(c, _)| c)
+}
+
+fn udp_transport() -> Vec<(u16, Vec<u8>)> {
+    vec![(stun::REQUESTED_TRANSPORT, vec![17, 0, 0, 0])]
+}
+
+/// SRV-SR-33: SHA-256 only and bid-down prevention; wrong, foreign or expired credentials,
+/// stale nonces and another user on the 5-tuple get no relay.
+#[test]
+fn rfc_8656_credentials_are_checked_without_bid_down() {
+    let keys = Keys::new(&[SECRET]).unwrap();
+    let mut s = server();
+    let mut p = ports();
+    let from = udp(CLIENT);
+    let t = keys.issue(ALICE, T0 / 1000 + 3600).unwrap();
+    let user = t.username.as_bytes();
+    let key = stun::long_term_key_sha256(user, b"commscraft", t.password.as_bytes());
+    let sha = vec![0, 2, 0, 0];
+    // The challenge: realm, a nonce with the cookie and Password algorithms, SHA-256 only.
+    let out = s.on_client(
+        from,
+        &rfc_request(ALLOCATE, 1, &udp_transport(), None, false),
+        T0,
+        &mut p,
+        &mut Counter(1),
+    );
+    let ch = to_client(&out);
+    let m = Message::decode(&ch[0]).unwrap();
+    assert_eq!(code_of(&ch[0]), Some(401));
+    assert_eq!(m.get(stun::PASSWORD_ALGORITHMS), Some(&[0, 2, 0, 0][..]));
+    let nonce = m.get(stun::NONCE).unwrap().to_vec();
+    assert_eq!(rfc_client::nonce_features(&nonce), Some(1));
+    // SHA-1 MESSAGE-INTEGRITY only: challenged again, never accepted.
+    let r = rfc_request(
+        ALLOCATE,
+        2,
+        &udp_transport(),
+        Some((user, &nonce, &key, sha.clone(), sha.clone())),
+        true,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(401));
+    // MD5 chosen, or the algorithm list changed: 400.
+    let r = rfc_request(
+        ALLOCATE,
+        3,
+        &udp_transport(),
+        Some((user, &nonce, &key, sha.clone(), vec![0, 1, 0, 0])),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(400));
+    let r = rfc_request(
+        ALLOCATE,
+        4,
+        &udp_transport(),
+        Some((
+            user,
+            &nonce,
+            &key,
+            vec![0, 1, 0, 0, 0, 2, 0, 0],
+            sha.clone(),
+        )),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(400));
+    // A nonce without our cookie: 438 with a fresh one.
+    let r = rfc_request(
+        ALLOCATE,
+        5,
+        &udp_transport(),
+        Some((user, &nonce[13..], &key, sha.clone(), sha.clone())),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(438));
+    // The wrong password: 401.
+    let bad = stun::long_term_key_sha256(user, b"commscraft", b"guess");
+    let r = rfc_request(
+        ALLOCATE,
+        6,
+        &udp_transport(),
+        Some((user, &nonce, &bad, sha.clone(), sha.clone())),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(401));
+    // The nonce of another client address: 438.
+    let r = rfc_request(
+        ALLOCATE,
+        7,
+        &udp_transport(),
+        Some((user, &nonce, &key, sha.clone(), sha.clone())),
+        false,
+    );
+    assert_eq!(
+        ask1(&mut s, &mut p, r, udp("192.0.2.11:40000"), T0),
+        Some(438)
+    );
+    // An expired nonce (with a token still valid): 438.
+    let long = keys.issue(ALICE, T0 / 1000 + 7200).unwrap();
+    let lkey = stun::long_term_key_sha256(
+        long.username.as_bytes(),
+        b"commscraft",
+        long.password.as_bytes(),
+    );
+    let r = rfc_request(
+        ALLOCATE,
+        8,
+        &udp_transport(),
+        Some((
+            long.username.as_bytes(),
+            &nonce,
+            &lkey,
+            sha.clone(),
+            sha.clone(),
+        )),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0 + 3_601_000), Some(438));
+    // An expired token: 401.
+    let old = keys.issue(ALICE, T0 / 1000 - 1).unwrap();
+    let okey = stun::long_term_key_sha256(
+        old.username.as_bytes(),
+        b"commscraft",
+        old.password.as_bytes(),
+    );
+    let r = rfc_request(
+        ALLOCATE,
+        9,
+        &udp_transport(),
+        Some((
+            old.username.as_bytes(),
+            &nonce,
+            &okey,
+            sha.clone(),
+            sha.clone(),
+        )),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(401));
+    assert_eq!(s.allocations(), 0);
+    // Right: allocated; the answer verifies with the key.
+    let r = rfc_request(
+        ALLOCATE,
+        10,
+        &udp_transport(),
+        Some((user, &nonce, &key, sha.clone(), sha.clone())),
+        false,
+    );
+    let out = s.on_client(from, &r, T0, &mut p, &mut Counter(1));
+    let ok = to_client(&out);
+    assert_eq!(
+        stun::verify_integrity(&ok[0], Integrity::Sha256(&key)),
+        Ok(())
+    );
+    assert_eq!(stun::verify_fingerprint(&ok[0]), Ok(()));
+    // A retransmission gets the same answer, no second allocation.
+    let again = to_client(&s.on_client(from, &r, T0 + 100, &mut p, &mut Counter(1)));
+    assert_eq!(again, ok);
+    assert_eq!(s.allocations(), 1);
+    // Another user on the same 5-tuple: 441.
+    let bob = keys
+        .issue("sip:bob@example.test", T0 / 1000 + 3600)
+        .unwrap();
+    let bkey = stun::long_term_key_sha256(
+        bob.username.as_bytes(),
+        b"commscraft",
+        bob.password.as_bytes(),
+    );
+    let r = rfc_request(
+        rfc::REFRESH,
+        11,
+        &[],
+        Some((
+            bob.username.as_bytes(),
+            &nonce,
+            &bkey,
+            sha.clone(),
+            sha.clone(),
+        )),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(441));
+    // A second Allocate on the 5-tuple: 437.
+    let r = rfc_request(
+        ALLOCATE,
+        12,
+        &udp_transport(),
+        Some((user, &nonce, &key, sha.clone(), sha.clone())),
+        false,
+    );
+    assert_eq!(ask1(&mut s, &mut p, r, from, T0), Some(437));
+}
+
+/// SRV-SR-33: the peer policy, transports, families, channel rules and the RFC timers.
+#[test]
+fn rfc_8656_policy_channels_and_timers() {
+    let keys = Keys::new(&[SECRET]).unwrap();
+    let mut s = server();
+    let mut p = ports();
+    let from = udp(CLIENT);
+    let t = keys.issue(ALICE, T0 / 1000 + 7200).unwrap();
+    let user = t.username.as_bytes();
+    let key = stun::long_term_key_sha256(user, b"commscraft", t.password.as_bytes());
+    let sha = vec![0, 2, 0, 0];
+    let ch = to_client(&s.on_client(
+        from,
+        &rfc_request(ALLOCATE, 1, &udp_transport(), None, false),
+        T0,
+        &mut p,
+        &mut Counter(1),
+    ));
+    let nonce = Message::decode(&ch[0])
+        .unwrap()
+        .get(stun::NONCE)
+        .unwrap()
+        .to_vec();
+    let auth = || {
+        Some((
+            user,
+            nonce.as_slice(),
+            key.as_slice(),
+            sha.clone(),
+            sha.clone(),
+        ))
+    };
+    // Refresh, CreatePermission and ChannelBind without an allocation: 437.
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(rfc::REFRESH, 2, &[], auth(), false),
+            T0
+        ),
+        Some(Some(437))
+    );
+    // TCP: 442; no transport: 400; IPv6 without IPv6 relays: 440; unknown attribute: 420.
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(
+                ALLOCATE,
+                3,
+                &[(stun::REQUESTED_TRANSPORT, vec![6, 0, 0, 0])],
+                auth(),
+                false
+            ),
+            T0
+        ),
+        Some(Some(442))
+    );
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(ALLOCATE, 4, &[], auth(), false),
+            T0
+        ),
+        Some(Some(400))
+    );
+    let mut v6 = udp_transport();
+    v6.push((stun::REQUESTED_ADDRESS_FAMILY, vec![2, 0, 0, 0]));
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(ALLOCATE, 5, &v6, auth(), false),
+            T0
+        ),
+        Some(Some(440))
+    );
+    let mut even = udp_transport();
+    even.push((stun::EVEN_PORT, vec![0x80, 0, 0, 0]));
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(ALLOCATE, 6, &even, auth(), false),
+            T0
+        ),
+        Some(Some(420))
+    );
+    // Allocated, lifetime 60 s.
+    let mut a = udp_transport();
+    a.push((stun::LIFETIME, 60u32.to_be_bytes().to_vec()));
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(ALLOCATE, 7, &a, auth(), false),
+            T0
+        ),
+        Some(None)
+    );
+    let relay = SocketAddr::new("192.0.2.50".parse().unwrap(), 50_001);
+    let xor = |peer: &str, t: u8| {
+        (
+            stun::XOR_PEER_ADDRESS,
+            stun::encode_xor_address(addr(peer), &Message::rfc5389_transaction([t; 12])),
+        )
+    };
+    // Forbidden peers: 403 (loopback, the relay's service port, denied network); IPv6: 443.
+    for (i, peer) in ["127.0.0.1:5000", "192.0.2.50:5061", "10.200.1.1:5000"]
+        .iter()
+        .enumerate()
+    {
+        let tid = 20 + i as u8;
+        let out = s.on_client(
+            from,
+            &rfc_request(
+                rfc::CREATE_PERMISSION,
+                tid,
+                &[xor(peer, tid)],
+                auth(),
+                false,
+            ),
+            T0,
+            &mut p,
+            &mut Counter(1),
+        );
+        assert_eq!(code_of(&to_client(&out)[0]), Some(403), "{peer}");
+    }
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(
+                rfc::CREATE_PERMISSION,
+                30,
+                &[xor("[2001:db8::7]:5000", 30)],
+                auth(),
+                false
+            ),
+            T0
+        ),
+        Some(Some(443))
+    );
+    // A Send indication without a permission and peer data without one: dropped.
+    let send = |t: u8| {
+        let mut m = Message::new(rfc::SEND_INDICATION, Message::rfc5389_transaction([t; 12]));
+        m.push(
+            stun::XOR_PEER_ADDRESS,
+            stun::encode_xor_address(addr(PEER), &m.transaction),
+        );
+        m.push(stun::DATA, b"x".to_vec());
+        m.encode().unwrap()
+    };
+    assert!(s
+        .on_client(from, &send(31), T0, &mut p, &mut Counter(1))
+        .is_empty());
+    assert!(s.on_peer(relay, addr(PEER), b"x", T0).is_empty());
+    // Channel numbers out of range and bad bindings: 400.
+    let bind = |n: u16, peer: &str, t: u8| {
+        rfc_request(
+            rfc::CHANNEL_BIND,
+            t,
+            &[
+                (stun::CHANNEL_NUMBER, [n.to_be_bytes(), [0, 0]].concat()),
+                xor(peer, t),
+            ],
+            auth(),
+            false,
+        )
+    };
+    assert_eq!(
+        ask2(&mut s, &mut p, from, bind(0x3fff, PEER, 32), T0),
+        Some(Some(400))
+    );
+    assert_eq!(
+        ask2(&mut s, &mut p, from, bind(0x5000, PEER, 33), T0),
+        Some(Some(400))
+    );
+    assert_eq!(
+        ask2(&mut s, &mut p, from, bind(0x4000, PEER, 34), T0),
+        Some(None)
+    );
+    assert_eq!(
+        ask2(&mut s, &mut p, from, bind(0x4000, "198.51.100.9:1", 35), T0),
+        Some(Some(400)),
+        "number taken"
+    );
+    assert_eq!(
+        ask2(&mut s, &mut p, from, bind(0x4001, PEER, 36), T0),
+        Some(Some(400)),
+        "peer bound"
+    );
+    // The binding installed the permission: indications pass now.
+    assert_eq!(
+        s.on_client(from, &send(37), T0 + 1, &mut p, &mut Counter(1))
+            .len(),
+        1
+    );
+    // A Refresh at 50 s extends the allocation to 650 s.
+    let mut l = vec![(stun::LIFETIME, 600u32.to_be_bytes().to_vec())];
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(rfc::REFRESH, 38, &l, auth(), false),
+            T0 + 50_000
+        ),
+        Some(None)
+    );
+    // The permission ends after 300 s (the channel would last 600 s but needs it, §12).
+    assert!(s.tick(T0 + 301_000, &mut p).is_empty());
+    assert!(s.on_peer(relay, addr(PEER), b"x", T0 + 301_000).is_empty());
+    assert!(s
+        .on_client(
+            from,
+            b"\x40\x00\x00\x01x",
+            T0 + 301_000,
+            &mut p,
+            &mut Counter(1)
+        )
+        .is_empty());
+    // The lifetime is a hard expiry: traffic does not extend it, only a Refresh (which ended at
+    // 650 s).
+    assert!(s.tick(T0 + 640_000, &mut p).is_empty());
+    let out = s.tick(T0 + 651_000, &mut p);
+    assert!(
+        matches!(
+            out.as_slice(),
+            [Out::Audit(Event::Freed { why: "expired", .. })]
+        ),
+        "{out:?}"
+    );
+    assert!(p.open.is_empty());
+    l.clear();
+}
+
+/// SRV-SR-33: a 5-tuple with an MS-TURN allocation keeps raw RFC 5389 data (ICE checks to the
+/// active destination) raw; it is never taken for an RFC 8656 request.
+#[test]
+fn ms_turn_raw_stun_stays_raw() {
+    let keys = Keys::new(&[SECRET]).unwrap();
+    let mut s = server();
+    let mut p = ports();
+    let mut c = new_client(creds(&keys, ALICE, T0 / 1000 + 3600));
+    let from = udp(CLIENT);
+    let first = c.start(T0).unwrap();
+    let (events, _) = run(&mut s, &mut c, from, vec![first], T0, &mut p);
+    let relay = allocated(&events).unwrap();
+    let w = c.send(addr(PEER), b"hello").unwrap();
+    s.on_client(from, &w, T0 + 10, &mut p, &mut Counter(1));
+    let w = c.set_active(addr(PEER), T0 + 20).unwrap();
+    run(&mut s, &mut c, from, vec![w], T0 + 20, &mut p);
+    let binding = Message::new(0x0001, Message::rfc5389_transaction([3; 12]))
+        .encode()
+        .unwrap();
+    assert!(is_rfc_stun(&binding));
+    assert_eq!(
+        s.on_client(from, &binding, T0 + 30, &mut p, &mut Counter(1)),
+        vec![Out::ToPeer {
+            relay,
+            peer: addr(PEER),
+            data: binding.clone()
+        }]
+    );
+    // Another 5-tuple without an allocation: an RFC Binding request is no TURN request – dropped.
+    assert!(s
+        .on_client(
+            udp("192.0.2.12:40000"),
+            &binding,
+            T0,
+            &mut p,
+            &mut Counter(1)
+        )
+        .is_empty());
+}
+
+fn ask1(s: &mut Turn, p: &mut FakePorts, req: Vec<u8>, from: Client, now: u64) -> Option<u16> {
+    let out = s.on_client(from, &req, now, p, &mut Counter(1));
+    to_client(&out).first().and_then(|b| code_of(b))
+}
+
+fn ask2(
+    s: &mut Turn,
+    p: &mut FakePorts,
+    from: Client,
+    req: Vec<u8>,
+    now: u64,
+) -> Option<Option<u16>> {
+    let out = s.on_client(from, &req, now, p, &mut Counter(1));
+    to_client(&out).first().map(|b| code_of(b))
 }
