@@ -67,13 +67,23 @@ pub enum Client {
         remote: SocketAddr,
         local: SocketAddr,
     },
+    /// One message of a TLS-over-TCP connection (RFC 8656 §3.1): RFC 8656 only, ChannelData
+    /// padded (§12.5); the adapter cuts the stream with [`frame_len`].
+    Tls {
+        remote: SocketAddr,
+        local: SocketAddr,
+    },
 }
 
 impl Client {
     fn remote(&self) -> SocketAddr {
         match self {
-            Client::Udp { remote, .. } => *remote,
+            Client::Udp { remote, .. } | Client::Tls { remote, .. } => *remote,
         }
+    }
+
+    fn is_stream(&self) -> bool {
+        matches!(self, Client::Tls { .. })
     }
 }
 
@@ -522,6 +532,14 @@ impl Turn {
         // format. A 5-tuple with an MS-TURN allocation keeps its raw data raw (ICE checks to
         // the active destination are RFC 5389 messages).
         let ms = self.allocs.get(&client).is_some_and(|a| a.rfc.is_none());
+        // A TLS connection carries RFC 8656 only (SRV-SR-33); without it, nothing.
+        if client.is_stream() {
+            if !self.cfg.rfc8656 {
+                self.stats.dropped += 1;
+                return Vec::new();
+            }
+            return self.rfc_from_client(client, p, now_ms, ports);
+        }
         if self.has_rfc(&client) || (self.cfg.rfc8656 && !ms && rfc::is_rfc_stun(p)) {
             return self.rfc_from_client(client, p, now_ms, ports);
         }
@@ -1133,6 +1151,13 @@ impl Turn {
         }
     }
 
+    /// The client's TLS connection ended: its allocation goes with it (inference from RFC 8656
+    /// §5: an allocation is identified by its 5-tuple, which ends with the connection; design:
+    /// no relay port outlives the client that can still use it).
+    pub fn on_closed(&mut self, client: Client, ports: &mut dyn Ports) -> Vec<Out> {
+        self.free(client, "connection closed", ports)
+    }
+
     fn free(&mut self, client: Client, why: &'static str, ports: &mut dyn Ports) -> Vec<Out> {
         let Some(a) = self.allocs.remove(&client) else {
             return Vec::new();
@@ -1211,7 +1236,7 @@ fn reason(code: u16) -> &'static str {
 }
 
 mod rfc;
-pub use rfc::{is_channel_data, is_rfc_stun};
+pub use rfc::{frame_len, is_channel_data, is_rfc_stun, Frame};
 
 #[cfg(test)]
 mod tests;

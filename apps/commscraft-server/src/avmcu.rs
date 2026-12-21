@@ -618,6 +618,7 @@ mod tests {
             announce6: None,
             udp_port: udp,
             ports: relay_ports,
+            tls: None,
         };
         let status = Arc::new(Mutex::new(commscraft_srv_web::admin::Status::default()));
         tokio::spawn(crate::relay::run(turn, at, status));

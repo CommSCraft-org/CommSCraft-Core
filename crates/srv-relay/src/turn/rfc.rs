@@ -1,12 +1,14 @@
 //! TURN after RFC 8656 on the same relay and port as MS-TURN (SRV-SR-33): the CommSCraft client
-//! uses it at this server instead of MS-TURN. UDP to the server, relayed UDP.
+//! uses it at this server instead of MS-TURN. UDP or TLS-over-TCP to the server (§3.1, for
+//! networks that block UDP; the adapter cuts the stream with [`frame_len`]), relayed UDP.
 //!
 //! Evidence: [RFC 8656] §7.2 (receiving an Allocate: REQUESTED-TRANSPORT, 437, 442, 440,
 //! XOR-RELAYED-ADDRESS, LIFETIME, XOR-MAPPED-ADDRESS), §7.5 (Refresh, LIFETIME 0 deletes, the
 //! lifetime is a hard expiry), §9 (permissions per IP address, 300 s), §10.2 (CreatePermission,
 //! 403), §11.2 (Send indication: dropped without a permission), §11.3 (Data indication),
 //! §12.2 (ChannelBind: 0x4000–0x4FFF, one peer per channel and one channel per peer, 600 s,
-//! installs the permission), §12.4 and §12.5 (ChannelData); [RFC 8489] §6.3.4 (unknown
+//! installs the permission), §12.4 and §12.5 (ChannelData; padded to four over a stream);
+//! [RFC 8489] §6.3 (the message length is a multiple of four), §6.3.4 (unknown
 //! comprehension-required attributes → 420), §9.2 (long-term credentials: nonce cookie,
 //! PASSWORD-ALGORITHMS, 400 on a bid-down, 438 Stale Nonce, 441 Wrong Credentials), §14.6
 //! (MESSAGE-INTEGRITY-SHA256).
@@ -746,10 +748,14 @@ impl Turn {
                 self.stats.dropped += 1;
                 return Vec::new();
             };
-            let mut w = Vec::with_capacity(p.len().saturating_add(4));
+            let mut w = Vec::with_capacity(p.len().saturating_add(7));
             w.extend_from_slice(&n.to_be_bytes());
             w.extend_from_slice(&len.to_be_bytes());
             w.extend_from_slice(p);
+            // Over a stream ChannelData is padded to a multiple of four (§12.5).
+            if client.is_stream() {
+                w.resize(w.len().next_multiple_of(4), 0);
+            }
             return vec![Out::ToClient(client, w)];
         }
         // A transaction ID from the byte counter and the relay address (no answer expected).
@@ -770,6 +776,41 @@ impl Turn {
                 Vec::new()
             }
         }
+    }
+}
+
+/// Where the next message of a TURN stream ends (RFC 8656 §12.5, [RFC 8489] §6.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    /// Not enough bytes yet.
+    Incomplete,
+    /// The first `n` bytes are one message (ChannelData with its padding).
+    Len(usize),
+    /// Neither a STUN nor a ChannelData message: the connection is closed (fail closed).
+    Invalid,
+}
+
+/// Cuts a TURN stream: a STUN message (first two bits 00, 20-byte header, length a multiple of
+/// four) or ChannelData (first two bits 01, channel 0x4000–0x4FFF, padded to four). At most
+/// 65 535 + 20 bytes per message.
+pub fn frame_len(buf: &[u8]) -> Frame {
+    let (Some(&b0), Some(&b1), Some(&l0), Some(&l1)) =
+        (buf.first(), buf.get(1), buf.get(2), buf.get(3))
+    else {
+        return Frame::Incomplete;
+    };
+    let len = usize::from(u16::from_be_bytes([l0, l1]));
+    let n = match b0 & 0xC0 {
+        0x00 if len % 4 == 0 => 20 + len,
+        0x40 if (0x4000..=0x4FFF).contains(&u16::from_be_bytes([b0, b1])) => {
+            (4 + len).next_multiple_of(4)
+        }
+        _ => return Frame::Invalid,
+    };
+    if buf.len() >= n {
+        Frame::Len(n)
+    } else {
+        Frame::Incomplete
     }
 }
 

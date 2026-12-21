@@ -256,6 +256,17 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
     getrandom::fill(&mut nonce_key).map_err(|_| "relay: no entropy")?;
     let mut turn_cfg = r.turn_config(service);
     turn_cfg.rfc8656 = cfg.media.turn_rfc8656;
+    // RFC 8656 over TLS on the relay's TCP port (§3.1, SRV-SR-33), with the server's certificate
+    // (it must name the relay's host as well); silence ends a connection once the longest
+    // allocation lifetime is over.
+    let tls = match (cfg.media.turn_rfc8656, r.tcp_port) {
+        (true, Some(port)) => Some((
+            port,
+            crate::tls::server_config(&cfg.server.certificate, &cfg.server.private_key)?,
+            Duration::from_secs(u64::from(turn_cfg.max_lifetime).saturating_add(60)),
+        )),
+        _ => None,
+    };
     let turn = commscraft_srv_relay::turn::Turn::new(turn_cfg, r.keys()?, nonce_key);
     let at = crate::relay::At {
         bind: r.bind_ip(),
@@ -263,11 +274,15 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
         announce6: r.address6,
         udp_port: r.udp_port,
         ports: r.ports,
+        tls,
     };
     audit::info(&format!(
-        "relay: TURN on {}:{}/udp (bound to {}), relay ports {}-{}, IPv6 {}",
+        "relay: TURN on {}:{}/udp{} (bound to {}), relay ports {}-{}, IPv6 {}",
         at.announce,
         at.udp_port,
+        at.tls
+            .as_ref()
+            .map_or_else(String::new, |(p, _, _)| format!(" and {p}/tls")),
         at.bind,
         at.ports.0,
         at.ports.1,

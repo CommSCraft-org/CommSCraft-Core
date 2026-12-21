@@ -448,7 +448,14 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   (UDP, relayed UDP) on the MS-TURN listener, told apart per 5-tuple (a 5-tuple with an MS-TURN
   allocation keeps its raw data raw; otherwise a message in the RFC 5389 form is an RFC 8656
   request). `/.well-known/commscraft` announces `media.turn_rfc8656` (`[media] turn_rfc8656`,
-  default on; off: neither announced nor served). The same MRAS tokens are the long-term
+  default on; off: neither announced nor served). With `[relay] tcp_port` set, the relay also
+  serves RFC 8656 over TLS there (§3.1, for clients whose network blocks UDP): the server's
+  certificate (it must name the relay's `host`), TLS 1.3/1.2; a TLS connection carries RFC 8656
+  only (MS-TURN is not answered on it), cut only into STUN and ChannelData messages (anything
+  else, more than one maximal message unframed, or no message within 10 s of the connection
+  ends it), ChannelData to it padded to four (§12.5); at most 4096 connections, one write queue
+  of 256 messages each (full: dropped), silence longer than the longest allocation lifetime
+  plus a minute closes it, and its allocation ends with the connection. The same MRAS tokens are the long-term
   credentials, with SHA-256 only (RFC 8489 §9.2): the challenge offers PASSWORD-ALGORITHMS with
   SHA-256 alone and a nonce with the "obMatJos2" cookie (bid-down prevention), bound to the
   client's address and expiring; requests need MESSAGE-INTEGRITY-SHA256 with that algorithm
