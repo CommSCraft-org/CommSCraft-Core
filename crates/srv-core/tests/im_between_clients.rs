@@ -131,6 +131,7 @@ fn session(
             subnet: None,
             policy: Policy::default(),
             ntlm_legacy: false,
+            transport: commscraft_register::Transport::Tls,
         },
         Password::new(String::new()),
         ClientRng(seed),

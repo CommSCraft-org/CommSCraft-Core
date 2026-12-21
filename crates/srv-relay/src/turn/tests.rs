@@ -1044,7 +1044,7 @@ fn the_rfc_8656_client_allocates_relays_binds_and_deletes() {
     assert_eq!(s.allocations(), 1);
 
     // CreatePermission, then the Send indication to the peer.
-    let wires = c.send(addr(PEER), b"hello", T0 + 10);
+    let wires = c.send(addr(PEER), b"hello");
     assert_eq!(wires.len(), 2);
     let (ev, other) = run_rfc(&mut s, &mut c, from, wires, T0 + 10, &mut p);
     assert!(ev.is_empty(), "{ev:?}");
@@ -1118,8 +1118,15 @@ fn the_rfc_8656_client_allocates_relays_binds_and_deletes() {
         let (wires, ev) = c.on_tick(T0 + at);
         assert!(!wires.is_empty(), "{at}");
         assert!(ev.is_empty());
-        let (ev, _) = run_rfc(&mut s, &mut c, from, wires, T0 + at, &mut p);
+        let (ev, other) = run_rfc(&mut s, &mut c, from, wires, T0 + at, &mut p);
         assert!(ev.is_empty(), "{at}: {ev:?}");
+        // Every refresh is accepted (a refused permission refresh gives the client no event).
+        assert!(other.is_empty(), "{at}: {other:?}");
+        // Between the permission's first expiry (300 s) and the channel refresh (480 s) the
+        // peer still gets through: the permission refresh worked.
+        if at == 240_100 {
+            assert_eq!(s.on_peer(relay, addr(PEER), b"p", T0 + 350_000).len(), 1);
+        }
     }
     // Still relaying after 600 s thanks to the refreshes.
     assert_eq!(

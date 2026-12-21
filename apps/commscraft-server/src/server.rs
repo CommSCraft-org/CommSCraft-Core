@@ -560,6 +560,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                         server: std::net::SocketAddr::new(at, r.udp_port),
                         keys: Arc::new(r.keys()?),
                         minutes: r.lifetime_minutes,
+                        rfc8656: cfg.media.turn_rfc8656,
                     })
                 }
                 _ => None,

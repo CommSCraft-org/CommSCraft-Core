@@ -399,6 +399,7 @@ async fn connection(
             subnet: None,
             policy: commscraft_sipae::Policy::default(),
             ntlm_legacy: false,
+            transport: commscraft_register::Transport::Tls,
         },
         Password::new(a.password.to_string()),
         OsRandom,

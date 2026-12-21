@@ -457,7 +457,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   user and in all, the permission cap and the bandwidth buckets apply unchanged; permissions
   last 300 s, channels 600 s (at most 16), and the allocation's lifetime is a hard expiry that
   only a Refresh extends (RFC 8656 §7.5, §9, §12). Send indications and ChannelData without a
-  permission or binding, and peer packets without a permission, are dropped. (BSI
+  permission or binding, and peer packets without a permission, are dropped. The node's A/V MCU allocates its legs' relayed candidates with RFC 8656 too while it is on. (BSI
   IT-Grundschutz NET.1.1/APP.3.x, NIST SP 800-53 SC-7/SC-8/IA-5, IEC 62443-3-3 SR 1.5/5.2.)
 - **SRV-SR-32** End-to-end media keys between CommSCraft clients: `/.well-known/commscraft`
   announces `media.dtls_srtp` (`[media] dtls_srtp`, default on). Clients then offer DTLS-SRTP

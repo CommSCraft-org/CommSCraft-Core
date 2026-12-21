@@ -18,6 +18,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "aead"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
+dependencies = [
+ "crypto-common",
+ "inout",
+]
+
+[[package]]
 name = "aes"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -38,6 +48,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -46,7 +62,7 @@ dependencies = [
  "asn1-rs-derive",
  "asn1-rs-impl",
  "displaydoc",
- "nom",
+ "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
  "thiserror",
@@ -231,12 +247,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccm"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0be9b34d99d395af800e996c5784f810f8400ccd64202f91859dc677825b5378"
+dependencies = [
+ "aead",
+ "cipher",
+ "ctr",
+ "ctutils",
+]
+
+[[package]]
 name = "cexpr"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -262,6 +290,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
+ "block-buffer",
  "crypto-common",
  "inout",
 ]
@@ -294,16 +323,16 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "commscraft-abs"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "regex",
 ]
 
 [[package]]
 name = "commscraft-avedgea"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-xml",
  "zeroize",
@@ -311,25 +340,28 @@ dependencies = [
 
 [[package]]
 name = "commscraft-call-media"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
+ "aws-lc-rs",
  "commscraft-h264uc",
  "commscraft-ice",
  "commscraft-ice-agent",
  "commscraft-media",
  "commscraft-rtp",
  "commscraft-sdp",
+ "commscraft-srtp",
  "commscraft-turn",
  "commscraft-turn-bwm",
+ "dimpl",
  "getrandom 0.4.4",
  "zeroize",
 ]
 
 [[package]]
 name = "commscraft-conf"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-presence",
  "commscraft-sip-msg",
@@ -338,53 +370,54 @@ dependencies = [
 
 [[package]]
 name = "commscraft-discovery"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-url",
  "commscraft-xml",
+ "serde_json",
 ]
 
 [[package]]
 name = "commscraft-dlx"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-ft"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-g711"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-g722"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-h264uc"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-ice"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-ice-agent"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-ice",
  "commscraft-stun",
@@ -392,8 +425,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-im"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-sipae",
@@ -418,8 +451,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-media"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-g711",
  "commscraft-g722",
@@ -432,8 +465,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ntlm"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "hmac",
  "md-5",
@@ -444,8 +477,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ocauthws"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-sipae",
  "commscraft-xml",
@@ -453,8 +486,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ocer"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-xml",
@@ -462,8 +495,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-presence"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-xml",
@@ -471,8 +504,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-provisioning"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-url",
@@ -481,16 +514,16 @@ dependencies = [
 
 [[package]]
 name = "commscraft-qoe"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-register"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-ntlm",
  "commscraft-sip-identity",
@@ -502,13 +535,13 @@ dependencies = [
 
 [[package]]
 name = "commscraft-rtp"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-sdp"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-sipae",
  "zeroize",
@@ -578,8 +611,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-session"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-avedgea",
  "commscraft-conf",
@@ -598,21 +631,21 @@ dependencies = [
 
 [[package]]
 name = "commscraft-sip-identity"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "commscraft-sip-msg"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-sipae"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-ntlm",
  "commscraft-sip-msg",
@@ -622,10 +655,11 @@ dependencies = [
 
 [[package]]
 name = "commscraft-srtp"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "aes",
+ "aws-lc-rs",
  "hmac",
  "sha1",
  "zeroize",
@@ -874,8 +908,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-stun"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-ice",
  "hmac",
@@ -887,8 +921,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-tlsdsk"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-register",
  "commscraft-sipae",
@@ -905,8 +939,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-turn"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-stun",
  "zeroize",
@@ -914,31 +948,31 @@ dependencies = [
 
 [[package]]
 name = "commscraft-turn-bwm"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-url"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-video-payload"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "commscraft-xccos"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-xml"
-version = "1.8.4"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.8.4#17df80c352a078866e12c5866f83b58a5313d05c"
+version = "1.9.0"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
 
 [[package]]
 name = "const-oid"
@@ -1004,6 +1038,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ctr"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "baaca1c4b237092596f64d571e9db6ce4109c4ef9742e27590f1709594461f21"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1025,7 +1068,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
 dependencies = [
  "const-oid 0.9.6",
- "der_derive",
+ "der_derive 0.7.3",
  "flagset",
  "zeroize",
 ]
@@ -1037,6 +1080,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
  "const-oid 0.10.3",
+ "der_derive 0.8.0",
+ "flagset",
  "pem-rfc7468",
  "zeroize",
 ]
@@ -1049,7 +1094,7 @@ checksum = "07da5016415d5a3c4dd39b11ed26f915f52fc4e0dc197d87908bc916e51bc1a6"
 dependencies = [
  "asn1-rs",
  "displaydoc",
- "nom",
+ "nom 7.1.3",
  "num-bigint",
  "num-traits",
  "rusticata-macros",
@@ -1060,6 +1105,17 @@ name = "der_derive"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8034092389675178f570469e6c3b0465d3d30b4505c294a6550db47f3c17ad18"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "der_derive"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "59600e2c2d636fde9b65e99cc6445ac770c63d3628195ff39932b8d6d7409903"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1099,6 +1155,31 @@ dependencies = [
  "crypto-common",
  "ctutils",
  "zeroize",
+]
+
+[[package]]
+name = "dimpl"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de"
+dependencies = [
+ "aes",
+ "arrayvec",
+ "aws-lc-rs",
+ "ccm",
+ "der 0.8.3",
+ "log",
+ "nom 8.0.0",
+ "once_cell",
+ "pkcs8",
+ "rand",
+ "rcgen",
+ "sec1",
+ "signature",
+ "spki 0.8.1",
+ "subtle",
+ "time",
+ "x509-cert 0.3.2",
 ]
 
 [[package]]
@@ -1568,6 +1649,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nom"
+version = "8.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df9761775871bdef83bee530e60050f7e54b1105350d6884eb0fb4f46c2f9405"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1834,6 +1924,7 @@ version = "0.14.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "583c44c2a24fa99b42f798a62fb22a13ec819d1d381d58a424453ebfda8e724e"
 dependencies = [
+ "aws-lc-rs",
  "pem",
  "ring",
  "rustls-pki-types",
@@ -1962,7 +2053,7 @@ version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf0c4a6ece9950b9abdb62b1cfcf2a68b3b67a10ba445b3bb85be2a293d0632"
 dependencies = [
- "nom",
+ "nom 7.1.3",
 ]
 
 [[package]]
@@ -1973,7 +2064,6 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -2012,6 +2102,18 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "sec1"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
+dependencies = [
+ "base16ct",
+ "der 0.8.3",
+ "hybrid-array",
+ "zeroize",
+]
 
 [[package]]
 name = "serde"
@@ -2384,7 +2486,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
- "x509-cert",
+ "x509-cert 0.2.5",
 ]
 
 [[package]]
@@ -2763,16 +2865,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "x509-cert"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f475459b263c01a885f4bae7ebff1d4a936bc24a82e0e96188e4c4c70b92704d"
+dependencies = [
+ "const-oid 0.10.3",
+ "der 0.8.3",
+ "spki 0.8.1",
+]
+
+[[package]]
 name = "x509-parser"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d43b0f71ce057da06bc0851b23ee24f3f86190b07203dd8f567d0b706a185202"
 dependencies = [
  "asn1-rs",
+ "aws-lc-rs",
  "data-encoding",
  "der-parser",
  "lazy_static",
- "nom",
+ "nom 7.1.3",
  "oid-registry",
  "ring",
  "rusticata-macros",
