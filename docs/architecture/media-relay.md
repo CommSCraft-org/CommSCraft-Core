@@ -120,5 +120,8 @@ ports of `address`, chosen at random from `ports` (default 49152–65535).
   back, tears down and prints the round trip; exit code 1 on any failure. It uses the
   CommSCraft client's own TURN state machine; the allocations appear in the audit log like
   any other.
-- **Not implemented:** TCP and pseudo-TLS (§2.1.1, §2.1.4; edge role), multiplexed TURN (5/6, not used by SfB clients), bandwidth management ([MS-TURNBWM]: its
+- **RFC 8656 over TLS** (§3.1) on `tcp_port` for CommSCraft clients without UDP (SRV-SR-33):
+  one task per connection cuts the stream into STUN and ChannelData messages for the same state
+  machine; the allocation ends with the connection.
+- **Not implemented:** MS-TURN over TCP and pseudo-TLS (§2.1.1, §2.1.4; edge role), multiplexed TURN (5/6, not used by SfB clients), bandwidth management ([MS-TURNBWM]: its
   Allocate is answered as a refresh).

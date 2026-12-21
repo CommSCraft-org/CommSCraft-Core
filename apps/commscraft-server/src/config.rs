@@ -185,8 +185,8 @@ pub struct Relay {
     pub host: Option<String>,
     #[serde(default = "default_turn_udp")]
     pub udp_port: u16,
-    /// The TCP port of a relay that serves TCP (announced only when set; this relay serves
-    /// UDP, TCP comes with the edge role).
+    /// The relay's TCP port (announced only when set): with `[media] turn_rfc8656` this relay
+    /// serves RFC 8656 over TLS there (§3.1, SRV-SR-33); MS-TURN over TCP is not served.
     pub tcp_port: Option<u16>,
     /// Token lifetime in minutes (1 … 480).
     #[serde(default = "default_relay_minutes")]

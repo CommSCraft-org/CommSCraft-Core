@@ -1692,3 +1692,108 @@ fn ask2(
     let out = s.on_client(from, &req, now, p, &mut Counter(1));
     to_client(&out).first().map(|b| code_of(b))
 }
+
+fn tls(remote: &str) -> Client {
+    Client::Tls {
+        remote: addr(remote),
+        local: addr("192.0.2.50:443"),
+    }
+}
+
+/// SRV-SR-33: RFC 8656 over TLS (§3.1) – the same allocation and relaying as over UDP;
+/// ChannelData to the client is padded to four (§12.5); MS-TURN is not taken on a TLS
+/// connection; the allocation ends with the connection.
+#[test]
+fn rfc_8656_over_tls() {
+    let keys = Keys::new(&[SECRET]).unwrap();
+    let mut s = server();
+    let mut p = ports();
+    let from = tls(CLIENT);
+    // MS-TURN on a TLS connection: not answered.
+    assert!(s
+        .on_client(
+            from,
+            &raw_allocate(Some(3), &[], 1),
+            T0 - 5000,
+            &mut p,
+            &mut Counter(1)
+        )
+        .is_empty());
+    let (mut c, relay) = rfc_allocated(&mut s, &mut p, &keys, from);
+    assert_eq!(s.allocations(), 1);
+    // Five bytes of peer data: 4 + 5 = 9 bytes, padded to 12 for the stream.
+    let w = c.set_active(addr(PEER), T0 + 30).unwrap();
+    let (ev, _) = run_rfc(&mut s, &mut c, from, vec![w], T0 + 30, &mut p);
+    assert_eq!(ev, vec![client::Event::ActiveDestination(addr(PEER))]);
+    let out = s.on_peer(relay, addr(PEER), b"hello", T0 + 40);
+    let b = to_client(&out);
+    assert_eq!(b, vec![b"\x40\x00\x00\x05hello\x00\x00\x00".to_vec()]);
+    assert_eq!(frame_len(&b[0]), Frame::Len(12));
+    // The client's padded ChannelData is taken as well.
+    assert_eq!(
+        s.on_client(
+            from,
+            b"\x40\x00\x00\x03rtp\x00",
+            T0 + 41,
+            &mut p,
+            &mut Counter(1)
+        ),
+        vec![Out::ToPeer {
+            relay,
+            peer: addr(PEER),
+            data: b"rtp".to_vec()
+        }]
+    );
+    // The connection ends: so does the allocation and its relay port.
+    let out = s.on_closed(from, &mut p);
+    assert!(
+        matches!(
+            out.as_slice(),
+            [Out::Audit(Event::Freed {
+                why: "connection closed",
+                ..
+            })]
+        ),
+        "{out:?}"
+    );
+    assert_eq!(s.allocations(), 0);
+    assert!(p.open.is_empty());
+    assert!(s.on_closed(from, &mut p).is_empty());
+
+    // With RFC 8656 switched off, a TLS connection gets nothing at all.
+    let mut off = Turn::new(
+        Config {
+            rfc8656: false,
+            ..cfg()
+        },
+        Keys::new(&[SECRET]).unwrap(),
+        [7; 32],
+    );
+    let mut c = new_rfc_client(creds(&keys, ALICE, T0 / 1000 + 7200));
+    let first = c.start(T0).unwrap();
+    assert!(off
+        .on_client(from, &first, T0, &mut p, &mut Counter(1))
+        .is_empty());
+}
+
+/// SRV-SR-33: the TLS stream is cut only into STUN and ChannelData messages; anything else
+/// closes the connection.
+#[test]
+fn tls_stream_framing_is_strict() {
+    assert_eq!(frame_len(&[]), Frame::Incomplete);
+    let mut stun = vec![0x00, 0x03, 0x00, 0x04];
+    stun.resize(23, 0);
+    assert_eq!(frame_len(&stun), Frame::Incomplete);
+    stun.push(0);
+    stun.extend_from_slice(&[0x40, 0x00]);
+    assert_eq!(frame_len(&stun), Frame::Len(24));
+    assert_eq!(frame_len(&[0x00, 0x03, 0x00, 0x06]), Frame::Invalid);
+    assert_eq!(frame_len(&[0x40, 0x00, 0x00, 0x01, 1]), Frame::Incomplete);
+    assert_eq!(
+        frame_len(&[0x40, 0x00, 0x00, 0x01, 1, 0, 0, 0]),
+        Frame::Len(8)
+    );
+    assert_eq!(frame_len(&[0x50, 0x00, 0x00, 0x00]), Frame::Invalid);
+    assert_eq!(frame_len(&[0x80, 0x00, 0x00, 0x00]), Frame::Invalid);
+    assert_eq!(frame_len(&[0xC0, 0x00, 0x00, 0x00]), Frame::Invalid);
+}

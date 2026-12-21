@@ -1,6 +1,8 @@
 //! The TURN relay of this node (SRV-SR-25): the UDP listener and the relay ports around the
 //! sans-I/O state machine `commscraft_srv_relay::turn`. One task owns the state; socket readers
 //! feed it through a bounded queue (full: packets are dropped, media tolerates loss).
+//! RFC 8656 also over TLS-over-TCP (§3.1, SRV-SR-33): one task per connection cuts the stream
+//! into messages; bounded connections, handshake and idle time, and write queue.
 
 use crate::audit;
 use commscraft_srv_relay::turn::{Client, Event, Out, Ports, Random, Turn};
@@ -9,17 +11,31 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 /// Largest datagram read (MS-TURN messages are at most 1500 bytes; media fits).
 const MAX_DATAGRAM: usize = 2048;
 const QUEUE: usize = 8192;
+/// Most TLS connections at once (each holds at most one allocation).
+const MAX_TLS_CONNECTIONS: usize = 4096;
+/// The TLS handshake and the first message must come within this time.
+const TLS_FIRST: Duration = Duration::from_secs(10);
+/// Messages waiting to be written to one TLS connection (full: dropped, as UDP would lose them).
+const TLS_WRITE_QUEUE: usize = 256;
+/// Unframed bytes kept from one connection (one maximal message and a bit).
+const MAX_TLS_INBUF: usize = 2 * (65_535 + 20);
 
 enum In {
     Client(SocketAddr, Vec<u8>),
     Peer(SocketAddr, SocketAddr, Vec<u8>),
+    /// A TLS connection is up: where to write to it.
+    TlsOpen(SocketAddr, mpsc::Sender<Vec<u8>>),
+    /// One message of a TLS connection.
+    Tls(SocketAddr, Vec<u8>),
+    TlsClosed(SocketAddr),
 }
 
 struct OsRandom;
@@ -42,6 +58,67 @@ pub struct At {
     pub announce6: Option<IpAddr>,
     pub udp_port: u16,
     pub ports: (u16, u16),
+    /// RFC 8656 over TLS (§3.1): the TCP port, the server's TLS configuration, and how long a
+    /// connection may stay silent (longer than the longest allocation lifetime).
+    pub tls: Option<(u16, Arc<rustls::ServerConfig>, Duration)>,
+}
+
+/// One TLS connection: messages in, the core's answers out. Ends on EOF, a TLS or framing
+/// error, a full read buffer, or silence (fail closed).
+async fn tls_connection(
+    acceptor: tokio_rustls::TlsAcceptor,
+    tcp: TcpStream,
+    remote: SocketAddr,
+    idle: Duration,
+    tx: mpsc::Sender<In>,
+) {
+    let _ = tcp.set_nodelay(true);
+    let Ok(Ok(stream)) = tokio::time::timeout(TLS_FIRST, acceptor.accept(tcp)).await else {
+        return;
+    };
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (otx, mut orx) = mpsc::channel::<Vec<u8>>(TLS_WRITE_QUEUE);
+    if tx.send(In::TlsOpen(remote, otx)).await.is_err() {
+        return;
+    }
+    let writer = tokio::spawn(async move {
+        while let Some(b) = orx.recv().await {
+            if wr.write_all(&b).await.is_err() {
+                break;
+            }
+        }
+        let _ = wr.shutdown().await;
+    });
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    let mut wait = TLS_FIRST;
+    'read: loop {
+        let n = match tokio::time::timeout(wait, rd.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => break,
+        };
+        buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        loop {
+            match commscraft_srv_relay::turn::frame_len(&buf) {
+                commscraft_srv_relay::turn::Frame::Incomplete => {
+                    if buf.len() > MAX_TLS_INBUF {
+                        break 'read;
+                    }
+                    break;
+                }
+                commscraft_srv_relay::turn::Frame::Invalid => break 'read,
+                commscraft_srv_relay::turn::Frame::Len(k) => {
+                    let msg: Vec<u8> = buf.drain(..k.min(buf.len())).collect();
+                    if tx.send(In::Tls(remote, msg)).await.is_err() {
+                        break 'read;
+                    }
+                    wait = idle;
+                }
+            }
+        }
+    }
+    writer.abort();
+    let _ = tx.send(In::TlsClosed(remote)).await;
 }
 
 struct UdpPorts {
@@ -203,6 +280,37 @@ pub async fn run(mut turn: Turn, at: At, status: Arc<Mutex<Status>>) -> Result<(
         sockets: HashMap::new(),
         tx,
     };
+    // RFC 8656 over TLS (§3.1).
+    let tls_local = at
+        .tls
+        .as_ref()
+        .map(|(p, _, _)| SocketAddr::new(at.announce, *p));
+    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if let Some((port, config, idle)) = at.tls.clone() {
+        let bind = SocketAddr::new(at.bind, port);
+        let listener = TcpListener::bind(bind)
+            .await
+            .map_err(|e| format!("relay: TLS {bind}: {e}"))?;
+        let acceptor = tokio_rustls::TlsAcceptor::from(config);
+        let (ttx, open) = (ports.tx.clone(), open.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, remote)) = listener.accept().await else {
+                    continue;
+                };
+                if open.load(std::sync::atomic::Ordering::Relaxed) >= MAX_TLS_CONNECTIONS {
+                    continue;
+                }
+                open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (acceptor, ttx, open) = (acceptor.clone(), ttx.clone(), open.clone());
+                tokio::spawn(async move {
+                    tls_connection(acceptor, tcp, remote, idle, ttx).await;
+                    open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                });
+            }
+        });
+    }
+    let mut conns: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut rng = OsRandom;
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -216,6 +324,27 @@ pub async fn run(mut turn: Turn, at: At, status: Arc<Mutex<Status>>) -> Result<(
                     &mut rng,
                 ),
                 Some(In::Peer(relay, peer, data)) => turn.on_peer(relay, peer, &data, now_ms()),
+                Some(In::TlsOpen(remote, w)) => {
+                    conns.insert(remote, w);
+                    Vec::new()
+                }
+                Some(In::Tls(remote, data)) => match tls_local {
+                    Some(local) => turn.on_client(
+                        Client::Tls { remote, local },
+                        &data,
+                        now_ms(),
+                        &mut ports,
+                        &mut rng,
+                    ),
+                    None => Vec::new(),
+                },
+                Some(In::TlsClosed(remote)) => {
+                    conns.remove(&remote);
+                    match tls_local {
+                        Some(local) => turn.on_closed(Client::Tls { remote, local }, &mut ports),
+                        None => Vec::new(),
+                    }
+                }
                 None => return Err("relay: queue closed".into()),
             },
             _ = tick.tick() => {
@@ -235,6 +364,11 @@ pub async fn run(mut turn: Turn, at: At, status: Arc<Mutex<Status>>) -> Result<(
                 // UDP sends do not wait: a full socket buffer drops the packet.
                 Out::ToClient(Client::Udp { remote, .. }, b) => {
                     let _ = sock.try_send_to(&b, remote);
+                }
+                Out::ToClient(Client::Tls { remote, .. }, b) => {
+                    if let Some(w) = conns.get(&remote) {
+                        let _ = w.try_send(b);
+                    }
                 }
                 Out::ToPeer { relay, peer, data } => {
                     if let Some((s, _)) = ports.sockets.get(&relay) {
@@ -444,4 +578,124 @@ pub async fn check(r: &crate::config::Relay) -> Result<String, String> {
         avg / 1000,
         avg % 1000
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+    use super::*;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+
+    const CA: &[u8] = include_bytes!("testdata/test-ca.pem");
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    async fn read_msg<R: AsyncReadExt + Unpin>(r: &mut R) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            if let commscraft_srv_relay::turn::Frame::Len(n) =
+                commscraft_srv_relay::turn::frame_len(&buf)
+            {
+                return Some(buf[..n].to_vec());
+            }
+            let n = tokio::time::timeout(Duration::from_secs(5), r.read(&mut chunk))
+                .await
+                .ok()?
+                .ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// SRV-SR-33: RFC 8656 over TLS on the relay (§3.1): the CommSCraft client's allocation
+    /// completes over the stream with the relay's certificate verified; a stream that is no
+    /// TURN ends the connection.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rfc_8656_over_tls_end_to_end() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata");
+        let config =
+            crate::tls::server_config(&dir.join("test-cert.pem"), &dir.join("test-key.pem"))
+                .unwrap();
+        let secret = [7u8; 32];
+        let turn = Turn::new(
+            commscraft_srv_relay::turn::Config::default(),
+            commscraft_srv_relay::token::Keys::new(&[&secret]).unwrap(),
+            [1u8; 32],
+        );
+        let (udp, tcp) = (free_port(), free_port());
+        let base = free_port().clamp(20_000, 60_000);
+        let at = At {
+            bind: "127.0.0.1".parse().unwrap(),
+            announce: "127.0.0.1".parse().unwrap(),
+            announce6: None,
+            udp_port: udp,
+            ports: (base + 200, base + 299),
+            tls: Some((tcp, config, Duration::from_secs(60))),
+        };
+        let status = Arc::new(Mutex::new(Status::default()));
+        tokio::spawn(run(turn, at, status));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(CA).unwrap())
+            .unwrap();
+        let client_cfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let connect = || async {
+            let s = TcpStream::connect(("127.0.0.1", tcp)).await.unwrap();
+            tokio_rustls::TlsConnector::from(client_cfg.clone())
+                .connect(ServerName::try_from("localhost").unwrap(), s)
+                .await
+                .unwrap()
+        };
+
+        // The allocation over the stream: challenge, authenticated Allocate, relayed address.
+        let mut stream = connect().await;
+        let keys = commscraft_srv_relay::token::Keys::new(&[&secret]).unwrap();
+        let t = keys.issue("tls-test", now_ms() / 1000 + 600).unwrap();
+        let mut c = commscraft_turn::rfc8656::Client::new(
+            commscraft_turn::Credentials {
+                username: t.username.into_bytes(),
+                password: zeroize::Zeroizing::new(t.password.as_bytes().to_vec()),
+            },
+            Box::new(|b: &mut [u8]| getrandom::fill(b).unwrap()),
+        );
+        let mut wire = c.start(now_ms());
+        let mut relayed = None;
+        for _ in 0..4 {
+            let Some(w) = wire.take() else { break };
+            stream.write_all(&w).await.unwrap();
+            let msg = read_msg(&mut stream).await.expect("an answer");
+            let (ws, events) = c.on_packet(&msg, now_ms());
+            wire = ws.into_iter().next();
+            for e in events {
+                if let commscraft_turn::Event::Allocated { relayed: r, .. } = e {
+                    relayed = Some(r);
+                }
+            }
+        }
+        let relayed = relayed.expect("allocated over TLS");
+        assert_eq!(relayed.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+
+        // Not TURN: the relay closes the connection.
+        let mut bad = connect().await;
+        bad.write_all(&[0x80, 0, 0, 4, 1, 2, 3, 4]).await.unwrap();
+        assert!(read_msg(&mut bad).await.is_none());
+    }
 }

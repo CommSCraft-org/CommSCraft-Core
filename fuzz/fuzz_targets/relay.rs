@@ -99,6 +99,26 @@ fuzz_target!(|data: &[u8]| {
                 assert!(!peer.ip().is_loopback() && peer.port() != 0);
             }
         }
+        // The TLS stream (RFC 8656 §3.1): cut into messages, each to the core, then closed.
+        let tls = turn::Client::Tls {
+            remote: std::net::SocketAddr::from(([192, 0, 2, 2], 4001)),
+            local: std::net::SocketAddr::from(([192, 0, 2, 50], 443)),
+        };
+        let mut rest = data;
+        for _ in 0..64 {
+            let turn::Frame::Len(n) = turn::frame_len(rest) else {
+                break;
+            };
+            assert!(n >= 4 && n <= rest.len() && n % 4 == 0);
+            let (msg, tail) = rest.split_at(n);
+            for o in t.on_client(tls, msg, 1_800_000_000_000, &mut ports, &mut R) {
+                if let turn::Out::ToPeer { peer, .. } = o {
+                    assert!(!peer.ip().is_loopback() && peer.port() != 0);
+                }
+            }
+            rest = tail;
+        }
+        let _ = t.on_closed(tls, &mut ports);
     }
     // Raw user names as the relay receives them.
     if let Some(v) = cfg.keys.verify(body, 0) {

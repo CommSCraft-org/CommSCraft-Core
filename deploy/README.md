@@ -175,7 +175,9 @@ Clients behind NAT or firewalls send audio and video through the relay
 2. Add `[relay]` (see `config.example.toml`): `secret_file`, the relay's `address` (the one
    clients reach) and `host`.
 3. Open UDP `udp_port` (3478) and the relay `ports` (default 49152–65535) towards the clients
-   in the firewall; keep management networks in `deny`.
+   in the firewall; keep management networks in `deny`. With `tcp_port` (e.g. 5349) clients
+   whose network blocks UDP reach the relay over TLS (RFC 8656): open that TCP port as well,
+   and let the server certificate name the relay's `host`.
 4. After the restart: `sudo -u commscraft commscraft-server --check-relay
    /etc/commscraft-server/config.toml` must print `relay ok: …`.
 

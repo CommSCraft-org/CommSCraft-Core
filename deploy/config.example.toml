@@ -170,6 +170,8 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # address6 = "2001:db8::10"        # IPv6 relay addresses too (MS-Version 4 clients), on this host
 # host = "relay.example.org"       # its DNS name (default: the address)
 # udp_port = 3478
+# tcp_port = 5349                  # RFC 8656 over TLS here too (with [media] turn_rfc8656; the
+#                                  # server certificate must name `host`), for clients without UDP
 # lifetime_minutes = 480           # 1 … 480
 # serve = true                     # run the TURN relay here (UDP address:udp_port)
 # ports = [49152, 65535]           # relay ports (UDP)
