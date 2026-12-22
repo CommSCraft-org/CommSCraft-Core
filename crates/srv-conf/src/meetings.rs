@@ -150,6 +150,7 @@ impl Conference {
             join: Conference::join_xml(&r.organizer, &r.uri_id, join_base),
             av: av && r.views.iter().any(|(t, _)| t == crate::AV),
             av_rules: crate::av::Rules::default(),
+            decided: std::collections::BTreeMap::new(),
             meeting: Some(Box::new(Schedule {
                 is_static: r.is_static,
                 version: r.version,
@@ -958,6 +959,8 @@ impl Conferencing {
     pub(crate) fn activate(&mut self, k: &Key, now: u64) -> Option<Out> {
         let c = self.conferences.get_mut(k)?;
         c.created = now;
+        // SRV-SR-35: role decisions belong to one run; a new run starts from the preset.
+        c.decided.clear();
         let s = c.meeting.as_deref_mut()?;
         s.activated = Some(now);
         Some(Out::Persist(Persist::Activated {
