@@ -277,6 +277,14 @@ pub fn event(a: &AuditEvent, peer: Option<SocketAddr>) {
                         ("room", room.clone()),
                     ],
                 ),
+                Audit::NotStored { aor, what } => line(
+                    "audit",
+                    &[
+                        ("event", "change-not-stored".into()),
+                        ("aor", aor.clone()),
+                        ("what", (*what).into()),
+                    ],
+                ),
                 Audit::ChatRefused { aor, room, why } => line(
                     "audit",
                     &[

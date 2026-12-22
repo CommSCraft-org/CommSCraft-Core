@@ -209,6 +209,10 @@ struct World {
     persisted: Vec<commscraft_srv_conf::Persist>,
     /// Room changes announced by another node.
     rooms_changed: usize,
+    /// The store refuses every change with a ticket (SRV-SR-38).
+    store_fails: bool,
+    /// The store does not answer changes with a ticket.
+    store_silent: bool,
     /// Disabled addresses (the directory, SRV-SR-34).
     disabled: Vec<String>,
     /// Directory revisions announced by another node, per node.
@@ -260,6 +264,8 @@ impl World {
             audit: Vec::new(),
             persisted: Vec::new(),
             rooms_changed: 0,
+            store_fails: false,
+            store_silent: false,
             disabled: Vec::new(),
             users_changed: vec![Vec::new(); 2],
             rng: Lcg(11),
@@ -338,7 +344,16 @@ impl World {
                         self.take(i, outs, &mut to_core);
                     }
                     Output::Audit(a) => self.audit.push(a),
-                    Output::Persist(p) => self.persisted.push(p),
+                    // As the app: written at once; a ticket is confirmed unless the store
+                    // is set to fail (SRV-SR-38).
+                    Output::Persist(p, ticket) => {
+                        self.persisted.push(p);
+                        if let Some(t) = ticket.filter(|_| !self.store_silent) {
+                            let ok = !self.store_fails;
+                            let outs = self.cores[n].persisted(t, ok, self.now, &mut Lcg(5));
+                            pending.push((n, outs));
+                        }
+                    }
                     Output::RoomsChanged => self.rooms_changed += 1,
                     // As the app: load the directory, then revoke.
                     Output::UsersChanged(rev) => {
@@ -1050,7 +1065,7 @@ fn a_meeting_scheduled_by_the_client_is_kept_joined_changed_and_cancelled() {
         },
     );
     assert!(
-        matches!(w.persisted.last(), Some(Persist::Replace { expected: 1, meeting }) if meeting.version == 2),
+        matches!(w.persisted.last(), Some(Persist::Replace { expected: 1, meeting, .. }) if meeting.version == 2),
         "{:?} / {:?}",
         w.persisted,
         w.events[0]
@@ -1364,7 +1379,7 @@ fn chats_from_other_nodes_are_checked_again() {
     );
     assert!(!out
         .iter()
-        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(_))));
+        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(..))));
     // Carol is no member: refused and audited on the owner.
     let out = node1.on_cluster(
         PEER,
@@ -1380,7 +1395,7 @@ fn chats_from_other_nodes_are_checked_again() {
     )));
     assert!(!out
         .iter()
-        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(_))));
+        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(..))));
     // Alice (at home on node 0) may: the owner gives ID 1, keeps it and hands it on.
     let out = node1.on_cluster(
         PEER,
@@ -1394,7 +1409,7 @@ fn chats_from_other_nodes_are_checked_again() {
         panic!("{out:?}")
     };
     assert_eq!((c.chat_id, c.at, c.origin), (1, NOW, (5, 1)));
-    assert!(out.iter().any(|o| matches!(o, Output::Persist(_))));
+    assert!(out.iter().any(|o| matches!(o, Output::Persist(..))));
     // Node 0 does not own the room (and alice is at home there): a post there is dropped.
     assert!(!node0
         .on_cluster(
@@ -1404,7 +1419,7 @@ fn chats_from_other_nodes_are_checked_again() {
             &mut rng
         )
         .iter()
-        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(_))));
+        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(..))));
     // SRV-SR-36: an "accepted" chat from a node that does not own the room is refused.
     let out = node1.on_cluster(PEER, ClusterMsg::Chat(c.clone()), NOW, &mut rng);
     assert!(
@@ -1524,4 +1539,133 @@ fn a_disabled_account_loses_its_session_on_every_node() {
         "{:?}",
         w.events[1]
     );
+}
+
+/// SRV-SR-38 with the real client: when the store does not take a change, the organizer gets
+/// a failure (no "scheduled", no "changed", no "cancelled") and the server holds the state
+/// before – no meeting after a refused creation, the former subject after a refused change,
+/// the meeting still there after a refused cancellation. Confirmed changes answer as before.
+#[test]
+fn a_change_the_store_does_not_take_is_refused_and_undone() {
+    use commscraft_conf::schedule::{Admission, Extras};
+    use commscraft_srv_conf::Persist;
+    let schedule = |w: &mut World, subject: &str| {
+        w.command(
+            0,
+            Command::ScheduleMeeting {
+                subject: subject.into(),
+                minutes: 60,
+                admission: Admission::OpenAuthenticated,
+                extras: Extras::default(),
+            },
+        );
+    };
+    let scheduled = |w: &World| {
+        w.events[0].iter().rev().find_map(|e| match e {
+            Event::MeetingScheduled(m) => Some(m.clone()),
+            _ => None,
+        })
+    };
+    let mut w = World::new();
+    w.sign_in();
+    // Creation refused: no meeting, the client is told.
+    w.store_fails = true;
+    schedule(&mut w, "Refused");
+    assert!(scheduled(&w).is_none(), "{:?}", w.events[0]);
+    assert!(matches!(w.persisted.as_slice(), [Persist::Insert(_)]));
+    assert_eq!(w.conferences(), (0, 0));
+    assert!(w.audit.iter().any(|a| matches!(a,
+        AuditEvent::Conference(commscraft_srv_conf::Audit::NotStored { what, .. }) if what.contains("not created"))));
+    // Creation stored.
+    w.store_fails = false;
+    schedule(&mut w, "Planning");
+    let meeting = scheduled(&w).expect("scheduled");
+    assert_eq!(w.conferences(), (1, 0));
+    // A change refused: the client sees no change; the listing still has the old subject.
+    w.store_fails = true;
+    let before = w.events[0].len();
+    w.command(
+        0,
+        Command::ChangeMeeting {
+            conference_id: meeting.conference_id.clone(),
+            subject: "Moved".into(),
+            minutes: 120,
+            admission: Admission::OpenAuthenticated,
+            extras: Extras::default(),
+        },
+    );
+    assert!(
+        !w.events[0][before..]
+            .iter()
+            .any(|e| matches!(e, Event::MeetingScheduled(_))),
+        "{:?}",
+        &w.events[0][before..]
+    );
+    w.store_fails = false;
+    w.command(
+        0,
+        Command::ListMeetings {
+            static_meetings: false,
+        },
+    );
+    let listed = w.events[0]
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            Event::Meetings(l) => Some(l.clone()),
+            _ => None,
+        })
+        .expect("listed");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].subject.as_deref(), Some("Planning"));
+    // A cancellation refused: the meeting stays and can be joined.
+    w.store_fails = true;
+    w.command(
+        0,
+        Command::CancelMeeting {
+            conference_id: meeting.conference_id.clone(),
+            static_meeting: false,
+        },
+    );
+    assert!(!w.events[0]
+        .iter()
+        .any(|e| matches!(e, Event::MeetingCancelled { .. })));
+    assert_eq!(w.conferences(), (1, 0));
+    w.store_fails = false;
+    w.command(
+        1,
+        Command::JoinConference {
+            focus: meeting.focus.clone().expect("focus"),
+        },
+    );
+    assert_eq!(w.conferences(), (1, 1));
+}
+
+/// SRV-SR-38: a store that does not answer: after the deadline the change counts as not
+/// stored – the organizer gets a failure and no meeting is left.
+#[test]
+fn a_change_the_store_does_not_confirm_in_time_is_undone() {
+    use commscraft_conf::schedule::{Admission, Extras};
+    let mut w = World::new();
+    w.sign_in();
+    w.store_silent = true;
+    w.command(
+        0,
+        Command::ScheduleMeeting {
+            subject: "Silent".into(),
+            minutes: 60,
+            admission: Admission::OpenAuthenticated,
+            extras: Extras::default(),
+        },
+    );
+    assert_eq!(w.conferences(), (1, 0), "held, not yet undone");
+    w.advance(61);
+    assert_eq!(w.conferences(), (0, 0));
+    assert!(!w.events[0]
+        .iter()
+        .any(|e| matches!(e, Event::MeetingScheduled(_))));
+    assert!(w.audit.iter().any(|a| matches!(
+        a,
+        AuditEvent::Conference(commscraft_srv_conf::Audit::NotStored { .. })
+    )));
 }

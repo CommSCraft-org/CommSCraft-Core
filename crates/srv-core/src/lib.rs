@@ -122,6 +122,22 @@ fn room_chat(c: conf::ChatRecord, origin: (u64, u64)) -> RoomChat {
     }
 }
 
+/// The failure answer for a held answer whose change the store did not take (SRV-SR-38): the
+/// same response with 500 and without a body.
+fn not_stored(m: &Message) -> Message {
+    let mut f = m.clone();
+    f.start = commscraft_sip_msg::StartLine::Response {
+        code: 500,
+        reason: "Server Internal Error".to_string(),
+    };
+    f.headers.retain(|h| {
+        !h.name.eq_ignore_ascii_case("Content-Type")
+            && !h.name.eq_ignore_ascii_case("Content-Length")
+    });
+    f.body.clear();
+    f
+}
+
 fn chat_record(c: RoomChat) -> conf::ChatRecord {
     conf::ChatRecord {
         room: c.room,
@@ -148,8 +164,10 @@ pub enum Output {
     /// A presence message for another node (its connection).
     Cluster(ConnId, ClusterMsg),
     Audit(AuditEvent),
-    /// A meeting change for the store (the app writes these in order).
-    Persist(conf::Persist),
+    /// A meeting or room change for the store (the app writes these in order). With a ticket
+    /// (SRV-SR-38) the app reports the outcome with [`Core::persisted`]: the answer to the user
+    /// waits for it.
+    Persist(conf::Persist, Option<u64>),
     /// Another node says an administrator changed the persistent chat rooms: the app reads
     /// them from the store again.
     RoomsChanged,
@@ -217,7 +235,51 @@ pub struct Env<'a> {
     pub rng: &'a mut dyn Random,
 }
 
+/// Where the answers of a conference request go (SRV-SR-38 may hold them).
+#[derive(Debug, Clone)]
+enum ReplyTo {
+    Nobody,
+    /// An endpoint signed in here (answers signed with its SA).
+    Endpoint {
+        conn: ConnId,
+        sa: SaId,
+        aor: String,
+    },
+    /// A user at home on another node: answers go back unsigned over the node link.
+    Node {
+        conn: ConnId,
+        aor: String,
+    },
+}
+
+impl ReplyTo {
+    fn aor(&self) -> Option<&str> {
+        match self {
+            ReplyTo::Nobody => None,
+            ReplyTo::Endpoint { aor, .. } | ReplyTo::Node { aor, .. } => Some(aor),
+        }
+    }
+}
+
+/// A change the store has not confirmed yet, with the answer it holds back (SRV-SR-38).
+struct Held {
+    change: conf::Persist,
+    to: ReplyTo,
+    /// The answer to the request, and what goes to the requesting user's endpoints.
+    reply: Option<Message>,
+    sends: Vec<conf::Out>,
+    since: u64,
+}
+
+/// Changes waiting for the store, at most; beyond, a change is refused at once.
+const MAX_HELD: usize = 4096;
+/// A change the store has not confirmed within this many seconds counts as not stored.
+const PERSIST_TIMEOUT: u64 = 60;
+
 pub struct Core {
+    /// SRV-SR-38: changes waiting for the store, by ticket.
+    held: std::collections::BTreeMap<u64, Held>,
+    next_ticket: u64,
     auth: Authenticator,
     registrar: Registrar,
     sources: HashMap<ConnId, Source>,
@@ -362,6 +424,8 @@ impl Core {
             auth: Authenticator::new(auth),
             registrar: Registrar::new(registrar),
             sources: HashMap::new(),
+            held: std::collections::BTreeMap::new(),
+            next_ticket: 0,
             by_source: Lockout::new(SOURCE_POLICY, MAX_TRACKED),
             by_principal: Lockout::new(PRINCIPAL_POLICY, MAX_TRACKED),
             next_sweep: 0,
@@ -446,7 +510,7 @@ impl Core {
     /// The media of A/V leg `leg` failed: its dialog ends.
     pub fn av_failed(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Output> {
         let outs = self.conferencing.av_failed(leg, now, rng);
-        self.conf_out(outs, None, now, rng)
+        self.conf_out(outs, ReplyTo::Nobody, now, rng)
     }
 
     /// A/V legs on this node.
@@ -663,7 +727,7 @@ impl Core {
                 let outs = self
                     .conferencing
                     .chat_from_node(chat_record(c), origin, now, rng);
-                out.extend(self.conf_out(outs, None, now, rng));
+                out.extend(self.conf_out(outs, ReplyTo::Nobody, now, rng));
             }
             ClusterMsg::Chat(c) => {
                 // SRV-SR-36: an accepted chat comes only from the room's owner node.
@@ -685,7 +749,7 @@ impl Core {
                 let outs = self
                     .conferencing
                     .chat_from_owner(chat_record(c), origin, now, rng);
-                out.extend(self.conf_out(outs, None, now, rng));
+                out.extend(self.conf_out(outs, ReplyTo::Nobody, now, rng));
             }
             ClusterMsg::RoomsChanged => out.push(Output::RoomsChanged),
             ClusterMsg::UsersChanged { revision } => out.push(Output::UsersChanged(revision)),
@@ -693,7 +757,7 @@ impl Core {
                 let outs = self
                     .conferencing
                     .room_users_from_node(conn, &room, users, now, rng);
-                out.extend(self.conf_out(outs, None, now, rng));
+                out.extend(self.conf_out(outs, ReplyTo::Nobody, now, rng));
             }
             // Link-level messages are the adapter's.
             _ => {}
@@ -772,7 +836,7 @@ impl Core {
             return match self.auth.verify_response(msg, conn) {
                 Ok(_) if Conferencing::owns_response(msg) => {
                     let outs = self.conferencing.on_response(msg, now, &mut *env.rng);
-                    self.conf_out(outs, None, now, &mut *env.rng)
+                    self.conf_out(outs, ReplyTo::Nobody, now, &mut *env.rng)
                 }
                 Ok(_) => {
                     let sends = self.proxy.on_response(msg, conn, now);
@@ -913,7 +977,12 @@ impl Core {
             let outs = self
                 .conferencing
                 .on_request(&t, msg, &who, now, &mut *env.rng);
-            out.extend(self.conf_out(outs, Some((conn, sa)), now, &mut *env.rng));
+            let to = ReplyTo::Endpoint {
+                conn,
+                sa,
+                aor: aor.clone(),
+            };
+            out.extend(self.conf_out(outs, to, now, &mut *env.rng));
             return out;
         }
         // The Media Relay Authentication Service of our domains (SRV-SR-24): every method to
@@ -1063,7 +1132,7 @@ impl Core {
         if msg.is_response() {
             if Conferencing::owns_response(msg) {
                 let outs = self.conferencing.on_response(msg, now, &mut *env.rng);
-                return self.conf_out(outs, None, now, &mut *env.rng);
+                return self.conf_out(outs, ReplyTo::Nobody, now, &mut *env.rng);
             }
             let sends = self.proxy.on_response(msg, conn, now);
             return self.signed(sends, now, &mut *env.rng);
@@ -1120,17 +1189,12 @@ impl Core {
             let outs = self
                 .conferencing
                 .on_request(&t, msg, &who, now, &mut *env.rng);
-            let mut out = Vec::new();
-            let mut rest = Vec::new();
-            for o in outs {
-                match o {
-                    // The answer goes back unsigned over the link (mutual TLS, SRV-SR-21).
-                    conf::Out::Reply(m) => out.push(Output::Send(conn, m)),
-                    o => rest.push(o),
-                }
-            }
-            out.extend(self.conf_out(rest, None, now, &mut *env.rng));
-            return out;
+            // The answer goes back unsigned over the link (mutual TLS, SRV-SR-21).
+            let to = ReplyTo::Node {
+                conn,
+                aor: aor.clone(),
+            };
+            return self.conf_out(outs, to, now, &mut *env.rng);
         }
         let method = msg.method().unwrap_or("").to_ascii_uppercase();
         if matches!(
@@ -1339,17 +1403,123 @@ impl Core {
                     .endpoint_gone(&b.aor, &b.epid, &b.instance, last, now),
             );
         }
-        let mut out = self.conf_out(confs, None, now, rng);
+        let mut out = self.conf_out(confs, ReplyTo::Nobody, now, rng);
         out.extend(self.deliver(notifies, now, rng));
         out
     }
 
     /// Carries out what the conferencing answered: the reply signed for the requester on its
     /// connection, requests to endpoints signed with their SA, audit events.
+    /// SRV-SR-38: the store's answer for `ticket`. Confirmed: the held answer goes out.
+    /// Not stored: the state before the change comes back, the user gets a failure (500) and
+    /// only the ends of dialogs that already ended are delivered.
+    pub fn persisted(
+        &mut self,
+        ticket: u64,
+        stored: bool,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Output> {
+        let Some(h) = self.held.remove(&ticket) else {
+            return Vec::new();
+        };
+        self.release(h, stored, now, rng)
+    }
+
+    fn release(&mut self, h: Held, stored: bool, now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let mut outs = Vec::new();
+        if stored {
+            outs.extend(h.reply.map(conf::Out::Reply));
+            outs.extend(h.sends);
+        } else {
+            outs.extend(self.conferencing.revert(&h.change));
+            outs.extend(h.reply.map(|m| conf::Out::Reply(not_stored(&m))));
+            outs.extend(h.sends.into_iter().filter(
+                |o| matches!(o, conf::Out::Send { msg, .. } if msg.method() == Some("BYE")),
+            ));
+        }
+        let mut out = self.conf_out(outs, h.to, now, rng);
+        out.extend(self.flush_sync());
+        out
+    }
+
+    /// Changes the store did not confirm in time count as not stored.
+    fn expire_held(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let late: Vec<u64> = self
+            .held
+            .iter()
+            .filter(|(_, h)| h.since.saturating_add(PERSIST_TIMEOUT) <= now)
+            .map(|(t, _)| *t)
+            .collect();
+        let mut out = Vec::new();
+        for t in late {
+            if let Some(h) = self.held.remove(&t) {
+                out.extend(self.release(h, false, now, rng));
+            }
+        }
+        out
+    }
+
     fn conf_out(
         &mut self,
         outs: Vec<conf::Out>,
-        requester: Option<(ConnId, SaId)>,
+        to: ReplyTo,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Output> {
+        // SRV-SR-38: a change that needs the store's confirmation holds back the answer and
+        // what goes to the requesting user; everything else goes now.
+        let guarded = outs
+            .iter()
+            .position(|o| matches!(o, conf::Out::Persist(p) if p.needs_confirmation()));
+        let mut outs = outs;
+        if let Some(i) = guarded {
+            let change = match outs.remove(i) {
+                conf::Out::Persist(p) => p,
+                o => {
+                    outs.insert(i, o);
+                    return self.conf_out_now(outs, to, now, rng);
+                }
+            };
+            let mut held = Held {
+                change: change.clone(),
+                to: to.clone(),
+                reply: None,
+                sends: Vec::new(),
+                since: now,
+            };
+            let requester = to.aor().map(str::to_string);
+            let mut rest = Vec::new();
+            for o in outs {
+                match o {
+                    conf::Out::Reply(m) => held.reply = Some(m),
+                    conf::Out::Send { ref aor, .. }
+                        if requester.as_deref() == Some(aor.as_str()) =>
+                    {
+                        held.sends.push(o)
+                    }
+                    o => rest.push(o),
+                }
+            }
+            let mut out = self.conf_out_now(rest, to, now, rng);
+            if self.held.len() >= MAX_HELD {
+                // Too many changes waiting: refused at once (fail closed).
+                out.extend(self.release(held, false, now, rng));
+                return out;
+            }
+            self.next_ticket = self.next_ticket.wrapping_add(1).max(1);
+            let ticket = self.next_ticket;
+            self.held.insert(ticket, held);
+            out.push(Output::Persist(change, Some(ticket)));
+            return out;
+        }
+        self.conf_out_now(outs, to, now, rng)
+    }
+
+    fn conf_out_now(
+        &mut self,
+        outs: Vec<conf::Out>,
+        to: ReplyTo,
         now: u64,
         rng: &mut dyn Random,
     ) -> Vec<Output> {
@@ -1357,13 +1527,15 @@ impl Core {
         let mut sends = Vec::new();
         for o in outs {
             match o {
-                conf::Out::Reply(mut m) => {
-                    if let Some((conn, sa)) = requester {
-                        if self.auth.sign(sa, &mut m, now, rng).is_ok() {
-                            out.push(Output::Send(conn, m));
+                conf::Out::Reply(mut m) => match &to {
+                    ReplyTo::Endpoint { conn, sa, .. } => {
+                        if self.auth.sign(*sa, &mut m, now, rng).is_ok() {
+                            out.push(Output::Send(*conn, m));
                         }
                     }
-                }
+                    ReplyTo::Node { conn, .. } => out.push(Output::Send(*conn, m)),
+                    ReplyTo::Nobody => {}
+                },
                 conf::Out::Send { aor, epid, msg } => {
                     let local = self
                         .registrar
@@ -1378,7 +1550,7 @@ impl Core {
                     }
                 }
                 conf::Out::Audit(a) => out.push(Output::Audit(AuditEvent::Conference(a))),
-                conf::Out::Persist(p) => out.push(Output::Persist(p)),
+                conf::Out::Persist(p) => out.push(Output::Persist(p, None)),
                 conf::Out::ChatToOwner(uri, c, origin) => {
                     // Not connected to the owner (it just went down): the chat is lost like
                     // an unanswered INFO; the client shows it as not delivered.
@@ -1522,7 +1694,7 @@ impl Core {
             });
             // Its users leave the rooms they were joined to there.
             let outs = self.conferencing.node_gone(conn, now, rng);
-            out.extend(self.conf_out(outs, None, now, rng));
+            out.extend(self.conf_out(outs, ReplyTo::Nobody, now, rng));
         }
         out.extend(self.on_closed_inner(conn, now, rng));
         out.extend(self.flush_sync());
@@ -1549,6 +1721,7 @@ impl Core {
     /// Timers: binding and SA expiry, presence instances and subscriptions.
     pub fn tick(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
         let mut out = self.tick_inner(now, rng);
+        out.extend(self.expire_held(now, rng));
         if self.hand_over_per_tick > 0 {
             out.extend(self.hand_over(self.hand_over_per_tick, now, rng).0);
         }
@@ -1590,7 +1763,7 @@ impl Core {
         let sends = self.proxy.tick(now);
         out.extend(self.signed(sends, now, rng));
         let confs = self.conferencing.tick(now, rng);
-        out.extend(self.conf_out(confs, None, now, rng));
+        out.extend(self.conf_out(confs, ReplyTo::Nobody, now, rng));
         out
     }
 }

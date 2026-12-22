@@ -343,7 +343,7 @@ impl World {
                     }
                     Output::Close(_)
                     | Output::SourceBlocked { .. }
-                    | Output::Persist(_)
+                    | Output::Persist(..)
                     | Output::RoomsChanged
                     | Output::UsersChanged(_) => {
                         panic!("closed, blocked or meeting")

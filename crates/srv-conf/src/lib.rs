@@ -202,6 +202,8 @@ pub enum Audit {
     },
     /// A manager changed a persistent chat room over XCCOS (cmd:updatenode).
     RoomChanged { aor: String, room: String },
+    /// SRV-SR-38: the store did not take a change; the state before it is back.
+    NotStored { aor: String, what: &'static str },
     /// A presenter's control command took effect (lock, options, roles, removal, lobby, end).
     Control {
         organizer: String,

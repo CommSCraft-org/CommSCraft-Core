@@ -450,6 +450,25 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-38** Security-relevant changes are confirmed only after the store committed them.
+  - Covered: creating, changing or deleting a meeting (admission, presenters, options) and a
+    manager's change of a persistent chat room (members, managers, presenters, visibility).
+  - Each change gets a ticket. The answer to the user, and what goes to the user's endpoints,
+    waits until the store task reports the commit.
+  - If the store refuses or fails, or gives no answer within 60 s, or more than 4096 changes
+    are waiting:
+    - the user gets a `500 Server Internal Error` (no success, no partial body);
+    - the state before the change comes back (the conference layer keeps the previous record:
+      a new meeting is gone, a changed or deleted one is provisioned as before, a room gets its
+      former role lists);
+    - it is audited (`change-not-stored`) and counted (`commscraft_changes_not_stored`).
+  - Dialogs that already ended still get their BYE.
+  - Other nodes learn of a room change only from the store after the commit, so every node
+    ends up at the stored state.
+  - A confirmed change is committed (on PostgreSQL HA, synchronously replicated), so it
+    survives restarts and fail-over.
+  - (BSI IT-Grundschutz APP.4.3/CON.1, NIST SP 800-53 SI-10/SC-24/CP-10/AU-12,
+    IEC 62443-3-3 SR 3.6/SR 7.4, DORA Art. 9, ISO 27001 A.8.13/A.8.16.)
 - **SRV-SR-37** Node identities per workload, renewed in place.
   - In Kubernetes (the default `cluster.identity: csi`), every pod gets a private key of its
     own from the cert-manager CSI driver.

@@ -134,6 +134,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         let mut stored: Vec<MeetingRecord> = Vec::new();
         for (t, b) in [(1, MEETING.as_bytes()), (2, body)] {
             for o in c.on_request(&factory, &msg("SERVICE", FACTORY, A, "s", None, "application/cccp+xml", b), &a, t, &mut rng) {
+                // SRV-SR-38: the store may refuse a change; the state before comes back.
+                if let Out::Persist(p) = &o {
+                    if kind & 0x20 != 0 && p.needs_confirmation() {
+                        let _ = c.revert(p);
+                        continue;
+                    }
+                }
                 match o {
                     Out::Persist(Persist::Insert(m)) => stored.push(*m),
                     Out::Persist(Persist::Replace { meeting, .. }) => {

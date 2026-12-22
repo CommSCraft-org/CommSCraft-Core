@@ -102,6 +102,8 @@ pub(crate) enum ToCore {
     Chats(Vec<commscraft_srv_conf::ChatRecord>),
     /// The media of an A/V leg failed.
     AvFailed(u64),
+    /// SRV-SR-38: the store's outcome for a change with a ticket (`true`: committed).
+    Persisted(u64, bool),
     /// SRV-SR-34: the directory was loaded; end the sessions it no longer allows, and tell the
     /// other nodes its revision when the change was made here.
     Revoke(Option<u64>),
@@ -874,6 +876,7 @@ async fn core_task(
                 Vec::new()
             }
             ToCore::AvFailed(leg) => core.av_failed(leg, now(), &mut rng),
+            ToCore::Persisted(ticket, stored) => core.persisted(ticket, stored, now(), &mut rng),
             ToCore::Revoke(announce) => {
                 let mut out = core.revoke(&directory, now(), &mut rng);
                 if let Some(revision) = announce {
@@ -894,80 +897,98 @@ async fn core_task(
                 core.on_message(id, &msg, now(), &mut env)
             }
         };
-        for o in outputs {
-            match o {
-                Output::Send(id, m) => {
-                    let success = m.status_code().is_some_and(|c| (200..300).contains(&c));
-                    match m.to_bytes() {
-                        Ok(data) => {
-                            let overflow = conns
-                                .get(&id)
-                                .and_then(|h| enqueue(h, data, success).err().map(|o| (h.peer, o)));
-                            if let Some((peer, o)) = overflow {
-                                // A client that does not read in time: dropping the queue's
-                                // sender closes the connection after what is queued (the
-                                // close can no longer be lost in a full queue).
-                                if o != Overflow::Gone {
-                                    audit::warn(&format!(
-                                        "{peer}: send queue full ({o:?}); closing"
-                                    ));
+        // Outputs of outputs (a change the store queue refused, SRV-SR-38) are handled too.
+        let mut outputs = outputs;
+        while !outputs.is_empty() {
+            let mut next = Vec::new();
+            for o in std::mem::take(&mut outputs) {
+                match o {
+                    Output::Send(id, m) => {
+                        let success = m.status_code().is_some_and(|c| (200..300).contains(&c));
+                        match m.to_bytes() {
+                            Ok(data) => {
+                                let overflow = conns.get(&id).and_then(|h| {
+                                    enqueue(h, data, success).err().map(|o| (h.peer, o))
+                                });
+                                if let Some((peer, o)) = overflow {
+                                    // A client that does not read in time: dropping the queue's
+                                    // sender closes the connection after what is queued (the
+                                    // close can no longer be lost in a full queue).
+                                    if o != Overflow::Gone {
+                                        audit::warn(&format!(
+                                            "{peer}: send queue full ({o:?}); closing"
+                                        ));
+                                    }
+                                    conns.remove(&id);
                                 }
+                            }
+                            Err(_) => audit::warn("an outgoing message could not be serialised"),
+                        }
+                    }
+                    Output::Close(id) => {
+                        // Dropping the sender closes the connection once the queue is written.
+                        conns.remove(&id);
+                    }
+                    Output::Cluster(id, msg) => {
+                        let frame = commscraft_srv_cluster::proto::encode(&msg);
+                        if frame.len() > commscraft_srv_cluster::proto::MAX_FRAME + 4 {
+                            audit::warn("cluster: presence data too large for one frame; not sent");
+                        } else if let Some(h) = conns.get(&id) {
+                            let len = frame.len();
+                            let room =
+                                h.queued.load(Ordering::Acquire).saturating_add(len) <= h.limit;
+                            h.queued.fetch_add(len, Ordering::AcqRel);
+                            if !room || h.tx.try_send(ToConn::Frame(frame)).is_err() {
+                                h.queued.fetch_sub(len, Ordering::AcqRel);
+                                // A node that does not read in time: the link restarts and its
+                                // watches are sent again.
+                                audit::warn("cluster: node link queue full; closing");
                                 conns.remove(&id);
                             }
                         }
-                        Err(_) => audit::warn("an outgoing message could not be serialised"),
                     }
-                }
-                Output::Close(id) => {
-                    // Dropping the sender closes the connection once the queue is written.
-                    conns.remove(&id);
-                }
-                Output::Cluster(id, msg) => {
-                    let frame = commscraft_srv_cluster::proto::encode(&msg);
-                    if frame.len() > commscraft_srv_cluster::proto::MAX_FRAME + 4 {
-                        audit::warn("cluster: presence data too large for one frame; not sent");
-                    } else if let Some(h) = conns.get(&id) {
-                        let len = frame.len();
-                        let room = h.queued.load(Ordering::Acquire).saturating_add(len) <= h.limit;
-                        h.queued.fetch_add(len, Ordering::AcqRel);
-                        if !room || h.tx.try_send(ToConn::Frame(frame)).is_err() {
-                            h.queued.fetch_sub(len, Ordering::AcqRel);
-                            // A node that does not read in time: the link restarts and its
-                            // watches are sent again.
-                            audit::warn("cluster: node link queue full; closing");
-                            conns.remove(&id);
+                    Output::Persist(p, ticket) => {
+                        let queued = match meeting_jobs.as_ref() {
+                            Some(j) => j.try_send(crate::meetings::Job::Change(p, ticket)).is_ok(),
+                            // Without a store nothing is written; a held answer goes out.
+                            None => {
+                                if let Some(t) = ticket {
+                                    next.extend(core.persisted(t, true, now(), &mut rng));
+                                }
+                                true
+                            }
+                        };
+                        if !queued {
+                            audit::warn("meetings: store queue full; a change was not written");
+                            if let Ok(mut s) = status.lock() {
+                                s.counters.meeting_store_errors =
+                                    s.counters.meeting_store_errors.saturating_add(1);
+                            }
+                            // SRV-SR-38: the user learns that the change did not take.
+                            if let Some(t) = ticket {
+                                next.extend(core.persisted(t, false, now(), &mut rng));
+                            }
                         }
                     }
-                }
-                Output::Persist(p) => {
-                    let queued = meeting_jobs
-                        .as_ref()
-                        .is_none_or(|j| j.try_send(crate::meetings::Job::Change(p)).is_ok());
-                    if !queued {
-                        audit::warn("meetings: store queue full; a change was not written");
+                    Output::RoomsChanged => {
                         if let Ok(mut s) = status.lock() {
-                            s.counters.meeting_store_errors =
-                                s.counters.meeting_store_errors.saturating_add(1);
+                            s.rooms_changed_elsewhere = s.rooms_changed_elsewhere.wrapping_add(1);
                         }
                     }
-                }
-                Output::RoomsChanged => {
-                    if let Ok(mut s) = status.lock() {
-                        s.rooms_changed_elsewhere = s.rooms_changed_elsewhere.wrapping_add(1);
+                    Output::UsersChanged(_) => directory_events.elsewhere.notify_one(),
+                    Output::SourceBlocked { source, until } => {
+                        add_block(&blocked, source, until, now());
                     }
-                }
-                Output::UsersChanged(_) => directory_events.elsewhere.notify_one(),
-                Output::SourceBlocked { source, until } => {
-                    add_block(&blocked, source, until, now());
-                }
-                Output::Audit(a) => {
-                    count(&status, &a);
-                    let peer = audit::conn_of(&a)
-                        .and_then(|c| conns.get(&c))
-                        .map(|h| h.peer);
-                    audit::event(&a, peer);
+                    Output::Audit(a) => {
+                        count(&status, &a);
+                        let peer = audit::conn_of(&a)
+                            .and_then(|c| conns.get(&c))
+                            .map(|h| h.peer);
+                        audit::event(&a, peer);
+                    }
                 }
             }
+            outputs = next;
         }
         if let Ok(mut s) = status.lock() {
             s.uptime_seconds = now().saturating_sub(started);
@@ -1015,6 +1036,9 @@ fn count(status: &Mutex<Status>, a: &AuditEvent) {
         }
         AuditEvent::Conference(commscraft_srv_conf::Audit::RoomChanged { .. }) => {
             &mut c.room_changes
+        }
+        AuditEvent::Conference(commscraft_srv_conf::Audit::NotStored { .. }) => {
+            &mut c.changes_not_stored
         }
         AuditEvent::Conference(commscraft_srv_conf::Audit::ChatRefused { .. }) => {
             &mut c.chat_refusals
