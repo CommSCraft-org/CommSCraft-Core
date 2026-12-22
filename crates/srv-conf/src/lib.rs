@@ -43,7 +43,7 @@ pub const NS_IMDN: &str = "http://schemas.microsoft.com/rtc/2005/08/imdn";
 /// MCU types this node offers.
 pub const MCU_TYPES: [&str; 1] = ["chat"];
 /// Branch prefix of the requests we send (responses to them come back to us).
-const BRANCH: &str = "z9hG4bKcf";
+const BRANCH: &str = commscraft_srv_auth::branch::CONFERENCING;
 /// Session timers: focus 7200 s, IM MCU 600 s, the client refreshes ([MS-CONFIM] §4.1.1 steps 4
 /// and 12, pp. 31 and 37). A session ends 32 s after its interval without refresh (RFC 4028
 /// §10: BYE once the session expired; the margin is ours).

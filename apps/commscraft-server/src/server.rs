@@ -771,6 +771,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 s.counters.audit_write_failures = h.write_failures;
                 s.counters.audit_state_failures = h.state_failures;
                 s.audit_failing = h.failing;
+                // Responses that changed nothing (an answer lost here would be lost silently).
                 s.sip_response_drops = ["INVITE", "other"]
                     .iter()
                     .zip(commscraft_srv_core::RESPONSE_DROPS.iter())
@@ -779,7 +780,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                             .iter()
                             .zip(row.iter())
                             .map(move |(r, n)| {
-                                (format!("{m}\",reason=\"{r}"), n.load(Ordering::Relaxed))
+                                (
+                                    (*m).to_string(),
+                                    (*r).to_string(),
+                                    n.load(Ordering::Relaxed),
+                                )
                             })
                     })
                     .collect();

@@ -124,8 +124,8 @@ pub struct Status {
     /// the sequence number of the last anchor stored.
     pub audit_failing: bool,
     pub audit_anchor_seq: u64,
-    /// Responses from endpoints and nodes that changed nothing, by reason.
-    pub sip_response_drops: Vec<(String, u64)>,
+    /// Responses from endpoints and nodes that changed nothing: (method class, reason, count).
+    pub sip_response_drops: Vec<(String, String, u64)>,
     /// SRV-SR-43: live proofs in the pool's replay record at the last purge.
     pub dpop_proofs_stored: u64,
     /// SRV-SR-40: presence state held (users, publications, subscription dialogs,
@@ -923,9 +923,9 @@ pub fn metrics(s: &Status) -> String {
         out.push_str(
             "# TYPE commscraft_sip_responses_dropped counter\n# HELP commscraft_sip_responses_dropped Responses that changed nothing, by reason.\n",
         );
-        for (reason, n) in &s.sip_response_drops {
+        for (method, reason, n) in &s.sip_response_drops {
             out.push_str(&format!(
-                "commscraft_sip_responses_dropped_total{{method=\"{reason}\"}} {n}\n"
+                "commscraft_sip_responses_dropped_total{{method=\"{method}\",reason=\"{reason}\"}} {n}\n"
             ));
         }
     }

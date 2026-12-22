@@ -581,9 +581,10 @@ impl Proxy {
 
     fn new_via(&self, rng: &mut dyn Random) -> String {
         format!(
-            "SIP/2.0/TLS {}:{};branch=z9hG4bK{:08x}{:08x}{:08x}",
+            "SIP/2.0/TLS {}:{};branch={}{:08x}{:08x}{:08x}",
             self.cfg.fqdn,
             self.cfg.port,
+            commscraft_srv_auth::branch::PROXY,
             rng.next_u32(),
             rng.next_u32(),
             rng.next_u32()
@@ -650,7 +651,12 @@ impl Proxy {
         if !via_host(&via).is_some_and(|h| self.ours(&h)) {
             return drop(0);
         }
-        let Some(branch) = via_branch(&via).map(str::to_string) else {
+        let Some(branch) = via_branch(&via)
+            .filter(|b| {
+                commscraft_srv_auth::branch::owner(b) == commscraft_srv_auth::branch::Owner::Proxy
+            })
+            .map(str::to_string)
+        else {
             return drop(0);
         };
         let Some(code) = resp.status_code() else {

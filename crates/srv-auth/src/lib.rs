@@ -30,6 +30,50 @@ use commscraft_sipae::{
 use std::collections::HashMap;
 
 /// The realm used by SfB servers in all examples ([MS-SIPAE] §4.3, p. 45).
+/// Via branch prefixes of the requests this server sends, one per component. A branch starts
+/// with the magic cookie `z9hG4bK` and is unique per transaction ([RFC 3261] §8.1.1.7, §17.2.3);
+/// the component's own two letters after it decide who a response belongs to, never chance.
+/// (A random branch of one component could otherwise start like another's and its answer be
+/// taken and dropped by the wrong one.)
+pub mod branch {
+    /// Requests the proxy forwards.
+    pub const PROXY: &str = "z9hG4bKpx";
+    /// Requests of the conferencing and the persistent chat.
+    pub const CONFERENCING: &str = "z9hG4bKcf";
+    /// NOTIFYs of the presence service.
+    pub const PRESENCE: &str = "z9hG4bKps";
+    /// NOTIFYs of the registration event package.
+    pub const REGISTRAR: &str = "z9hG4bKrg";
+    /// Requests of the core's own services.
+    pub const CORE: &str = "z9hG4bKco";
+
+    /// Who sent the request a response with this top Via branch answers.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Owner {
+        Proxy,
+        Conferencing,
+        /// The presence service, the registrar or the core: nothing waits for the answer.
+        Unanswered,
+        /// Not a branch of ours.
+        Unknown,
+    }
+
+    pub fn owner(branch: &str) -> Owner {
+        if branch.starts_with(PROXY) {
+            Owner::Proxy
+        } else if branch.starts_with(CONFERENCING) {
+            Owner::Conferencing
+        } else if [PRESENCE, REGISTRAR, CORE]
+            .iter()
+            .any(|p| branch.starts_with(p))
+        {
+            Owner::Unanswered
+        } else {
+            Owner::Unknown
+        }
+    }
+}
+
 pub const DEFAULT_REALM: &str = "SIP Communications Service";
 /// Implemented protocol version (§1.7; version 4 = signature in the authentication request).
 pub const VERSION: u32 = 4;

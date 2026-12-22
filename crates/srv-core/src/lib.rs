@@ -29,6 +29,25 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 pub use commscraft_srv_auth::Config as AuthConfig;
+
+/// A response to one of the requests nothing waits for (the presence service's, the
+/// registrar's and the core's own NOTIFYs), by its top Via branch.
+fn unanswered(msg: &Message) -> bool {
+    msg.header_values("Via")
+        .next()
+        .and_then(|v| v.split(',').next())
+        .and_then(|v| {
+            v.split(';').skip(1).find_map(|p| {
+                let (k, b) = p.split_once('=')?;
+                k.trim()
+                    .eq_ignore_ascii_case("branch")
+                    .then(|| b.trim().to_string())
+            })
+        })
+        .is_some_and(|b| {
+            commscraft_srv_auth::branch::owner(&b) == commscraft_srv_auth::branch::Owner::Unanswered
+        })
+}
 pub use commscraft_srv_provisioning::{Config as ProvisioningConfig, VideoRate};
 pub use commscraft_srv_proxy::{DROP_REASONS, RESPONSE_DROPS};
 pub use commscraft_srv_registrar::Config as RegistrarConfig;
@@ -889,6 +908,8 @@ impl Core {
                     let outs = self.conferencing.on_response(msg, now, &mut *env.rng);
                     self.conf_out(outs, ReplyTo::Nobody, now, &mut *env.rng)
                 }
+                // Answers to our own NOTIFYs: nothing waits for them.
+                Ok(_) if unanswered(msg) => Vec::new(),
                 Ok(_) => {
                     let sends = self.proxy.on_response(msg, conn, now);
                     self.signed(sends, now, &mut *env.rng)
@@ -1195,6 +1216,9 @@ impl Core {
                 let outs = self.conferencing.on_response(msg, now, &mut *env.rng);
                 return self.conf_out(outs, ReplyTo::Nobody, now, &mut *env.rng);
             }
+            if unanswered(msg) {
+                return Vec::new();
+            }
             let sends = self.proxy.on_response(msg, conn, now);
             return self.signed(sends, now, &mut *env.rng);
         }
@@ -1339,8 +1363,9 @@ impl Core {
         let contact = format!("<sip:{fqdn}:{};transport=tls>", self.port);
         let to_tag = format!("{:08X}{:08X}", env.rng.next_u32(), env.rng.next_u32());
         let via = format!(
-            "SIP/2.0/TLS {fqdn}:{};branch=z9hG4bK{:08x}{:08x}",
+            "SIP/2.0/TLS {fqdn}:{};branch={}{:08x}{:08x}",
             self.port,
+            commscraft_srv_auth::branch::CORE,
             env.rng.next_u32(),
             env.rng.next_u32()
         );

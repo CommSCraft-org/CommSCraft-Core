@@ -126,7 +126,10 @@ pub fn deregister_notify(
     let mut m = Message::request("NOTIFY", &b.contact);
     m.push_header(
         "Via",
-        &format!("SIP/2.0/TLS {fqdn}:{port};branch=z9hG4bK{branch}"),
+        &format!(
+            "SIP/2.0/TLS {fqdn}:{port};branch={}{branch}",
+            commscraft_srv_auth::branch::REGISTRAR
+        ),
     );
     m.push_header("Max-Forwards", "70");
     m.push_header("From", &format!("<{}>;tag={local_tag}", b.aor));
