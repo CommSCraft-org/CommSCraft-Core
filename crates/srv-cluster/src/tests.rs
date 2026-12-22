@@ -231,6 +231,8 @@ fn frames_round_trip_in_any_split() {
         Msg::ChatPost(chat(0, 0)),
         Msg::Chat(chat(42, 1_800_000_001)),
         Msg::RoomsChanged,
+        Msg::UsersChanged { revision: 0 },
+        Msg::UsersChanged { revision: u64::MAX },
         Msg::RoomUsers {
             room: "6f1c2a9e-4b7d-4e21-9a3c-1d2e3f405162".into(),
             users: vec![
@@ -373,6 +375,7 @@ fn chat_frames_are_version_2_and_hide_their_text() {
             },
             3,
         ),
+        (Msg::UsersChanged { revision: 7 }, 4),
     ] {
         assert_eq!(proto::version_of(&m), v, "{m:?}");
         assert_eq!(proto::frame_version(&proto::encode(&m)), v, "{m:?}");
@@ -380,7 +383,7 @@ fn chat_frames_are_version_2_and_hide_their_text() {
     assert_eq!(proto::frame_version(&[0, 0, 0, 1, 99]), u16::MAX);
     assert_eq!(proto::frame_version(&[]), u16::MAX);
     // A v1 node refuses what it does not know (so a v2 node must not send it).
-    assert_eq!(proto::VERSION_MAX, 3);
+    assert_eq!(proto::VERSION_MAX, 4);
     let shown = format!("{:?}", chat(1, 1));
     assert!(!shown.contains("Zeile"), "{shown}");
     // Longer text is cut to the link limit, never refused by the sender.

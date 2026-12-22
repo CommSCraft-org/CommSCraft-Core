@@ -467,6 +467,7 @@ impl Relay {
             service_ports: ports,
             deny: self.deny.iter().filter_map(|d| parse_net(d)).collect(),
             ipv6: self.address6.is_some(),
+            token_lifetime: u64::from(self.lifetime_minutes).saturating_mul(60),
             ..commscraft_srv_relay::turn::Config::default()
         }
     }
@@ -560,6 +561,22 @@ pub struct Store {
     /// (pg_hba `cert`); both or neither. No password is ever put in the connection string.
     pub certificate: Option<PathBuf>,
     pub private_key: Option<PathBuf>,
+    /// SRV-SR-34: seconds between reads of the directory's revision (the deadline for a
+    /// change to reach this node when no cluster message does), 1 … 300.
+    #[serde(default = "default_directory_poll")]
+    pub directory_poll_seconds: u64,
+    /// SRV-SR-34: the store unanswered for this long, the node fails closed (only the
+    /// configuration file's users), 60 … 86 400.
+    #[serde(default = "default_directory_stale")]
+    pub directory_stale_seconds: u64,
+}
+
+fn default_directory_poll() -> u64 {
+    10
+}
+
+fn default_directory_stale() -> u64 {
+    300
 }
 
 /// The admin API: HTTPS with mutual TLS (SRV-SR-11).
@@ -1306,6 +1323,12 @@ impl Config {
             }
         }
         if let Some(st) = &self.store {
+            if !(1..=300).contains(&st.directory_poll_seconds) {
+                return Err("store.directory_poll_seconds must be 1 … 300".into());
+            }
+            if !(60..=86_400).contains(&st.directory_stale_seconds) {
+                return Err("store.directory_stale_seconds must be 60 … 86400".into());
+            }
             if st.sqlite.is_some() == st.postgres.is_some() {
                 return Err("store: set exactly one of sqlite or postgres".into());
             }
@@ -1707,6 +1730,13 @@ pub struct Directory {
     map: BTreeMap<String, Vec<String>>,
     /// Every AOR of an enabled user.
     aors: std::collections::BTreeSet<String>,
+}
+
+impl Directory {
+    /// Every address an enabled user may use (SRV-SR-34: compared before and after a load).
+    pub fn aors(&self) -> &std::collections::BTreeSet<String> {
+        &self.aors
+    }
 }
 
 impl commscraft_srv_auth::Directory for Directory {
@@ -2465,6 +2495,29 @@ sdes = false
             );
         }
         assert!(Config::parse(GOOD).unwrap().av.is_none());
+    }
+
+    /// SRV-SR-34: the directory watch's settings have defaults and bounds.
+    #[test]
+    fn store_directory_settings_are_checked() {
+        let st = "[store]\nsqlite = \"/var/lib/c/store.db\"\n";
+        let c = Config::parse(&format!("{GOOD}\n{st}")).unwrap();
+        let s = c.store.unwrap();
+        assert_eq!(
+            (s.directory_poll_seconds, s.directory_stale_seconds),
+            (10, 300)
+        );
+        let with = |extra: &str| Config::parse(&format!("{GOOD}\n{st}{extra}\n"));
+        assert!(with("directory_poll_seconds = 1\ndirectory_stale_seconds = 60").is_ok());
+        assert!(with("directory_poll_seconds = 300\ndirectory_stale_seconds = 86400").is_ok());
+        for bad in [
+            "directory_poll_seconds = 0",
+            "directory_poll_seconds = 301",
+            "directory_stale_seconds = 59",
+            "directory_stale_seconds = 86401",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

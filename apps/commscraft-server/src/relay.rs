@@ -253,7 +253,12 @@ fn log(e: &Event) {
 }
 
 /// Serves the relay at `listen` with relay ports of `range` on `listen`'s address.
-pub async fn run(mut turn: Turn, at: At, status: Arc<Mutex<Status>>) -> Result<(), String> {
+pub async fn run(
+    mut turn: Turn,
+    at: At,
+    status: Arc<Mutex<Status>>,
+    mut revocations: mpsc::Receiver<crate::directory::Revocation>,
+) -> Result<(), String> {
     let local = SocketAddr::new(at.bind, at.udp_port);
     let listen = SocketAddr::new(at.announce, at.udp_port);
     let sock = Arc::new(
@@ -347,6 +352,9 @@ pub async fn run(mut turn: Turn, at: At, status: Arc<Mutex<Status>>) -> Result<(
                 }
                 None => return Err("relay: queue closed".into()),
             },
+            Some((revoked, restored)) = revocations.recv() => {
+                turn.revoke(&revoked, &restored, now_ms(), &mut ports)
+            }
             _ = tick.tick() => {
                 let outs = turn.tick(now_ms(), &mut ports);
                 if let Ok(mut s) = status.lock() {
@@ -643,7 +651,8 @@ mod tests {
             tls: Some((tcp, config, Duration::from_secs(60))),
         };
         let status = Arc::new(Mutex::new(Status::default()));
-        tokio::spawn(run(turn, at, status));
+        let (_revoke, revocations) = mpsc::channel(1);
+        tokio::spawn(run(turn, at, status, revocations));
         tokio::time::sleep(Duration::from_millis(100)).await;
 
         let mut roots = rustls::RootCertStore::empty();

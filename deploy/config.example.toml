@@ -41,6 +41,9 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # certificate = "/etc/commscraft-server/tls/db-client.pem"   # TCP: sign in with this certificate
 # private_key = "/etc/commscraft-server/tls/db-client.key"   #   (pg_hba "cert", CN = user); no
 #                                                     # password in the string (refused)
+# directory_poll_seconds = 10     # SRV-SR-34: a disabled user's sessions end on every node
+#                                 #   within this (plus one load), also without the cluster
+# directory_stale_seconds = 300   # store unanswered this long: fail closed (file users only)
 
 # Admin API: HTTPS with mutual TLS, own port, management network only (SRV-SR-11).
 # [admin]

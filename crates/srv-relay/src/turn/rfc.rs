@@ -189,6 +189,9 @@ impl Turn {
             return Err(401);
         }
         let v = self.keys.verify(user, now_s).ok_or(401u16)?;
+        if self.token_revoked(&v.identity, now_s) {
+            return Err(401);
+        }
         match self.nonce_valid(inner, client, now_s) {
             Some(true) => {}
             _ => return Err(438),

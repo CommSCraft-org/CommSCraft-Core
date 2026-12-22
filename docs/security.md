@@ -450,6 +450,28 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-34** Account revocation on every node: a user an administrator disables, deletes or
+  gives another principal loses every session and media permission on every node within a
+  deadline. The store raises one directory revision in the transaction of every change of the
+  users; each node reads it every `[store] directory_poll_seconds` (default 10) and at once when
+  the change was made on it or another node announces it (cluster `UsersChanged`, protocol
+  version 4; a node of version 3 relies on the poll). After each load the node ends the
+  sessions the directory no longer allows: their SAs are removed at once (no further request
+  is accepted), their registrations, subscriptions, dialogs and conference legs end and the
+  connection closes (audit `session-revoked`); a WebSocket connection bound to an access token
+  goes the same way. New sign-ins are refused by the directory as before. The node's relay
+  frees the allocations of the revoked identities and refuses tokens carrying them for one
+  token lifetime (MRAS tokens need no state, so a revocation must outlive them; a re-enabled
+  user's tokens count again at once); more than 1 000 000 revoked identities at once refuse
+  every token for one lifetime instead of forgetting one. Deadline: the poll interval plus one
+  load, whether or not a cluster message arrives; a restart loads the users before the SIP
+  listener opens. Store out: the last loaded users stay valid for
+  `directory_stale_seconds` (default 300) after the last answer, then the node fails closed –
+  only the configuration file's users may sign in, the stored users' sessions are revoked,
+  `commscraft_directory_stale` is 1 and the audit log says so – until the store answers again
+  (availability trade-off: a longer value keeps users through a database failover, a shorter
+  one bounds how long a revocation the node did not see can be outrun). (BSI IT-Grundschutz
+  ORP.4.A2/A3, NIST SP 800-53 AC-2(3)/AC-12/IA-4, IEC 62443-3-3 SR 1.3, ISO/IEC 27001 A.5.18.)
 - **SRV-SR-33** Standard TURN for CommSCraft clients: the relay also serves TURN after RFC 8656
   (UDP, relayed UDP) on the MS-TURN listener, told apart per 5-tuple (a 5-tuple with an MS-TURN
   allocation keeps its raw data raw; otherwise a message in the RFC 5389 form is an RFC 8656

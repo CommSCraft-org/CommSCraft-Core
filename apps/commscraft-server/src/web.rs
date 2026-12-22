@@ -47,6 +47,11 @@ pub struct Shared {
     /// Access tokens of the OpenID Connect provider, when `[oidc]` is set (the verifier of the
     /// WebSocket, one replay cache; set once it exists).
     pub oidc: Arc<std::sync::OnceLock<Arc<crate::oidc::Verifier>>>,
+    /// Wake-ups of the directory watch (SRV-SR-34).
+    pub directory_events: Arc<crate::directory::Events>,
+    /// Where the directory watch sends revocations for this node's relay (set when it runs).
+    pub relay_revocations:
+        Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::directory::Revocation>>>,
 }
 
 /// Issuer and HTTP Kerberos acceptor of the certificate service.
@@ -561,9 +566,9 @@ async fn admin_request(
         }
     }
     if out.reload {
-        if let Err(e) = shared.reload().await {
-            audit::warn(&format!("directory reload failed: {e}"));
-        }
+        // SRV-SR-34: the watch loads the new revision, revokes what it no longer allows and
+        // tells the other nodes.
+        shared.directory_events.here.notify_one();
     }
     out.response
 }

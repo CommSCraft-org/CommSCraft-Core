@@ -1913,3 +1913,100 @@ fn embedded_ipv4_forms_are_forbidden() {
         assert!(!forbidden_ip(ip.parse().unwrap()), "{ip}");
     }
 }
+
+/// SRV-SR-34: a revoked account's allocations are freed at once and its tokens – issued
+/// before – get no new relay (MS-TURN and RFC 8656); other users are untouched; a restored
+/// account's tokens count again; the revocation is forgotten after one token lifetime.
+#[test]
+fn revoked_accounts_lose_their_relays_and_tokens() {
+    const BOB: &str = "sip:bob@example.test";
+    let keys = Keys::new(&[SECRET]).unwrap();
+    let mut s = Turn::new(
+        Config {
+            token_lifetime: 3600,
+            ..cfg()
+        },
+        Keys::new(&[SECRET]).unwrap(),
+        [7; 32],
+    );
+    let mut p = ports();
+    let alice = || creds(&keys, ALICE, T0 / 1000 + 3600);
+    let mut a = new_client(alice());
+    let w = a.start(T0).unwrap();
+    let (ev, _) = run(&mut s, &mut a, udp(CLIENT), vec![w], T0, &mut p);
+    assert!(allocated(&ev).is_some());
+    let mut b = new_client(creds(&keys, BOB, T0 / 1000 + 3600));
+    let w = b.start(T0).unwrap();
+    let (ev, _) = run(&mut s, &mut b, udp("192.0.2.11:40000"), vec![w], T0, &mut p);
+    assert!(allocated(&ev).is_some());
+    let out = s.revoke(&[ALICE.to_string()], &[], T0 + 1000, &mut p);
+    assert!(
+        matches!(
+            out.as_slice(),
+            [Out::Audit(Event::Freed {
+                why: "account revoked",
+                ..
+            })]
+        ),
+        "{out:?}"
+    );
+    assert_eq!(s.allocations(), 1, "bob keeps his relay");
+    // The same token again, MS-TURN: 436; RFC 8656: 401.
+    let mut again = new_client(alice());
+    let w = again.start(T0 + 2000).unwrap();
+    let (ev, _) = run(
+        &mut s,
+        &mut again,
+        udp("192.0.2.12:40000"),
+        vec![w],
+        T0 + 2000,
+        &mut p,
+    );
+    assert!(
+        ev.iter().any(|e| matches!(e, client::Event::Failed(436))),
+        "{ev:?}"
+    );
+    let mut r = new_rfc_client(alice());
+    let w = r.start(T0 + 2000).unwrap();
+    let (ev, _) = run_rfc(
+        &mut s,
+        &mut r,
+        udp("192.0.2.13:40000"),
+        vec![w],
+        T0 + 2000,
+        &mut p,
+    );
+    assert!(
+        ev.iter().any(|e| matches!(e, client::Event::Failed(401))),
+        "{ev:?}"
+    );
+    // Restored: the token counts again.
+    s.revoke(&[], &[ALICE.to_string()], T0 + 3000, &mut p);
+    let mut back = new_client(alice());
+    let w = back.start(T0 + 3000).unwrap();
+    let (ev, _) = run(
+        &mut s,
+        &mut back,
+        udp("192.0.2.14:40000"),
+        vec![w],
+        T0 + 3000,
+        &mut p,
+    );
+    assert!(allocated(&ev).is_some(), "{ev:?}");
+    // Revoked again, then forgotten after the token lifetime (no token of then is valid).
+    s.revoke(&[ALICE.to_string()], &[], T0 + 4000, &mut p);
+    let later = T0 + 4000 + 3_601_000;
+    s.tick(later, &mut p);
+    let fresh = creds(&keys, ALICE, later / 1000 + 3600);
+    let mut f = new_client(fresh);
+    let w = f.start(later).unwrap();
+    let (ev, _) = run(
+        &mut s,
+        &mut f,
+        udp("192.0.2.15:40000"),
+        vec![w],
+        later,
+        &mut p,
+    );
+    assert!(allocated(&ev).is_some(), "{ev:?}");
+}

@@ -119,6 +119,20 @@ fuzz_target!(|data: &[u8]| {
             rest = tail;
         }
         let _ = t.on_closed(tls, &mut ports);
+        // Revocation (SRV-SR-34) of identities made from the input: whatever it frees, the
+        // allocations left belong to nobody revoked, and nothing is sent to a peer.
+        let ids: Vec<String> = data
+            .split(|b| *b == b'\n')
+            .take(8)
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .chain(std::iter::once(A.to_string()))
+            .collect();
+        let before = t.allocations();
+        for o in t.revoke(&ids, &ids[..ids.len() / 2], 1_800_000_000_000, &mut ports) {
+            assert!(!matches!(o, turn::Out::ToPeer { .. } | turn::Out::ToClient(..)));
+        }
+        assert!(t.allocations() <= before);
+        let _ = t.tick(1_800_100_000_000, &mut ports);
     }
     // Raw user names as the relay receives them.
     if let Some(v) = cfg.keys.verify(body, 0) {

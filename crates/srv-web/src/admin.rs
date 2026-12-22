@@ -72,6 +72,8 @@ pub struct Counters {
     pub av_mute_changes: u64,
     /// Rooms created, changed or deleted by an administrator or changed by a manager.
     pub room_changes: u64,
+    /// Sessions ended because the directory no longer allows them (SRV-SR-34).
+    pub sessions_revoked: u64,
     /// Chats or room loads the store refused or failed; chats that did not open.
     pub chat_store_errors: u64,
     /// Relay token requests answered with tokens (SRV-SR-24).
@@ -124,6 +126,10 @@ pub struct Status {
     pub edge_clients: u64,
     /// Front end: tunnels to edges that are up.
     pub edge_links_up: u64,
+    /// SRV-SR-34: the directory revision loaded from the store; the store unanswered for
+    /// longer than allowed (only the configuration file's users may sign in).
+    pub directory_revision: u64,
+    pub directory_stale: bool,
     /// The SIP listener is up.
     pub ready: bool,
     /// The node drains before it stops (it takes no new users).
@@ -363,6 +369,24 @@ pub fn metrics(s: &Status) -> String {
         "gauge",
         "Open SIP connections.",
         s.connections,
+    );
+    metric(
+        "commscraft_directory_revision",
+        "gauge",
+        "Directory revision loaded from the store.",
+        s.directory_revision,
+    );
+    metric(
+        "commscraft_directory_stale",
+        "gauge",
+        "1 while the store has not answered for longer than allowed (failed closed).",
+        u64::from(s.directory_stale),
+    );
+    metric(
+        "commscraft_sessions_revoked",
+        "counter",
+        "Sessions ended because the directory no longer allows them.",
+        s.counters.sessions_revoked,
     );
     metric(
         "commscraft_registered_endpoints",
