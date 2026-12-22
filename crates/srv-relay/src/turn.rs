@@ -362,11 +362,21 @@ fn forbidden_ip(ip: IpAddr) -> bool {
                 || v.octets().first() == Some(&0)
         }
         IpAddr::V6(v) => {
+            let s = v.segments();
             v.is_loopback()
                 || v.is_unspecified()
                 || v.is_multicast()
-                || (v.segments().first().is_some_and(|s| s & 0xffc0 == 0xfe80))
+                || (s.first().is_some_and(|s| s & 0xffc0 == 0xfe80))
                 || v.to_ipv4_mapped().is_some()
+                // IPv4-compatible ::a.b.c.d ([RFC 4291] §2.5.5.1, deprecated): never a peer.
+                || s.get(..6) == Some(&[0; 6])
+                // IPv4 inside IPv6 that a translator or relay on the way would reach: the
+                // well-known NAT64 prefix 64:ff9b::/96 ([RFC 6052] §2.1), the local-use
+                // 64:ff9b:1::/48 ([RFC 8215]) and 6to4 2002::/16 ([RFC 3056] §2) – refused
+                // as a whole (inference: the relay cannot know what the translator allows,
+                // and `deny` lists IPv4 networks).
+                || s.get(..2) == Some(&[0x64, 0xff9b])
+                || s.first() == Some(&0x2002)
         }
     }
 }
@@ -1014,6 +1024,11 @@ impl Turn {
     /// relay gets it directly, with `relay` as source: through the network it would come back
     /// from the host's own address – translated in Kubernetes (hairpin NAT to the pod
     /// network's gateway, which the permission check and `deny` rightly refuse).
+    ///
+    /// SRV-SR-25: the one way out to peers. The peer policy is checked here again for every
+    /// packet, whichever method (MS-TURN Send or active destination, RFC 8656 Send indication
+    /// or ChannelData, the hand-over inside the relay) chose the peer: RFC 8656 permissions
+    /// are per IP (§9), so a Send indication may name a port no CreatePermission was asked for.
     fn relay_out(
         &mut self,
         relay: SocketAddr,
@@ -1021,6 +1036,10 @@ impl Turn {
         data: Vec<u8>,
         now_ms: u64,
     ) -> Vec<Out> {
+        if !self.peer_allowed(relay, peer) {
+            self.stats.peers_denied += 1;
+            return Vec::new();
+        }
         if self.by_relay.contains_key(&peer) {
             return self.on_peer(peer, relay, &data, now_ms);
         }

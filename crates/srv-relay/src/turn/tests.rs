@@ -1797,3 +1797,119 @@ fn tls_stream_framing_is_strict() {
     assert_eq!(frame_len(&[0x80, 0x00, 0x00, 0x00]), Frame::Invalid);
     assert_eq!(frame_len(&[0xC0, 0x00, 0x00, 0x00]), Frame::Invalid);
 }
+
+/// SRV-SR-25 on every way out: an RFC 8656 permission is per IP, so a Send indication to the
+/// permitted IP but a forbidden port (the relay's own service port, port 0) is dropped at the
+/// one place that sends to peers; other ports of a permitted peer pass.
+#[test]
+fn rfc_8656_sends_obey_the_peer_policy_per_packet() {
+    let keys = Keys::new(&[SECRET]).unwrap();
+    let mut s = server();
+    let mut p = ports();
+    let from = udp(CLIENT);
+    let t = keys.issue(ALICE, T0 / 1000 + 7200).unwrap();
+    let user = t.username.as_bytes();
+    let key = stun::long_term_key_sha256(user, b"commscraft", t.password.as_bytes());
+    let sha = vec![0, 2, 0, 0];
+    let ch = to_client(&s.on_client(
+        from,
+        &rfc_request(ALLOCATE, 1, &udp_transport(), None, false),
+        T0,
+        &mut p,
+        &mut Counter(1),
+    ));
+    let nonce = Message::decode(&ch[0])
+        .unwrap()
+        .get(stun::NONCE)
+        .unwrap()
+        .to_vec();
+    let auth = || {
+        Some((
+            user,
+            nonce.as_slice(),
+            key.as_slice(),
+            sha.clone(),
+            sha.clone(),
+        ))
+    };
+    assert_eq!(
+        ask2(
+            &mut s,
+            &mut p,
+            from,
+            rfc_request(ALLOCATE, 2, &udp_transport(), auth(), false),
+            T0
+        ),
+        Some(None)
+    );
+    let xor = |peer: &str, t: u8| {
+        (
+            stun::XOR_PEER_ADDRESS,
+            stun::encode_xor_address(addr(peer), &Message::rfc5389_transaction([t; 12])),
+        )
+    };
+    // Permissions for another relay port on the relay's own IP and for an outside peer.
+    for (t, peer) in [(3, "192.0.2.50:50123"), (4, PEER)] {
+        assert_eq!(
+            ask2(
+                &mut s,
+                &mut p,
+                from,
+                rfc_request(rfc::CREATE_PERMISSION, t, &[xor(peer, t)], auth(), false),
+                T0
+            ),
+            Some(None),
+            "{peer}"
+        );
+    }
+    let send = |peer: &str, t: u8| {
+        let mut m = Message::new(rfc::SEND_INDICATION, Message::rfc5389_transaction([t; 12]));
+        m.push(
+            stun::XOR_PEER_ADDRESS,
+            stun::encode_xor_address(addr(peer), &m.transaction),
+        );
+        m.push(stun::DATA, b"x".to_vec());
+        m.encode().unwrap()
+    };
+    let denied = s.stats().peers_denied;
+    for (t, peer) in [
+        (10, "192.0.2.50:3478"),
+        (11, "192.0.2.50:5061"),
+        (12, "192.0.2.50:443"),
+        (13, "198.51.100.7:0"),
+    ] {
+        assert!(
+            s.on_client(from, &send(peer, t), T0 + 1, &mut p, &mut Counter(1))
+                .is_empty(),
+            "{peer}"
+        );
+    }
+    assert_eq!(s.stats().peers_denied, denied + 4);
+    // Fine ports of the permitted IPs still pass.
+    for (t, peer) in [(20, "192.0.2.50:50123"), (21, "198.51.100.7:40000")] {
+        let out = s.on_client(from, &send(peer, t), T0 + 2, &mut p, &mut Counter(1));
+        assert!(
+            out.iter()
+                .any(|o| matches!(o, Out::ToPeer { peer: q, .. } if *q == addr(peer))),
+            "{peer}: {out:?}"
+        );
+    }
+}
+
+/// SRV-SR-25: IPv6 forms that carry an IPv4 address a translator would reach are no peers.
+#[test]
+fn embedded_ipv4_forms_are_forbidden() {
+    for ip in [
+        "::127.0.0.1",
+        "::10.0.0.1",
+        "64:ff9b::a00:1",
+        "64:ff9b:1::1",
+        "2002:7f00:1::1",
+        "::ffff:10.0.0.1",
+    ] {
+        assert!(forbidden_ip(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in ["2001:db8::1", "fd00::1", "2a00::1", "198.51.100.7"] {
+        assert!(!forbidden_ip(ip.parse().unwrap()), "{ip}");
+    }
+}
