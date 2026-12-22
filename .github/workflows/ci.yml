@@ -47,6 +47,22 @@ jobs:
       - name: cargo deny check
         run: cargo deny check
 
+  # SRV-SR-48: the Helm chart renders and keeps its network boundaries.
+  chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Helm (pinned, checksum verified)
+        run: |
+          curl -sSfL -o /tmp/helm.tgz https://get.helm.sh/helm-v4.3.3-linux-amd64.tar.gz
+          echo "6cdf79e68da335e67f615c89c9ff090ff4733dbfef5ee8fd5f93ffbdd7460656  /tmp/helm.tgz" | sha256sum -c -
+          tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm && sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+      - name: Network boundaries of the chart
+        run: TMPDIR=$RUNNER_TEMP tools/check-chart.sh
+
   publication:
     runs-on: ubuntu-latest
     timeout-minutes: 5

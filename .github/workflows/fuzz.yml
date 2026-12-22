@@ -1,0 +1,64 @@
+# SRV-SR-05/48: continuous fuzzing of every target. Nightly: 5 minutes each with the corpus kept
+# between runs; pull requests that touch the parsers: 30 seconds each. A crash fails the run
+# and its input is kept as an artifact (it may contain hostile bytes: open it with care).
+name: fuzz
+
+on:
+  schedule:
+    - cron: "41 2 * * *"
+  pull_request:
+    paths:
+      - crates/**
+      - fuzz/**
+      - Cargo.lock
+      - .github/workflows/fuzz.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain and cargo-fuzz (pinned)
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends pkg-config clang libclang-dev libkrb5-dev
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install --locked cargo-fuzz --version 0.13.2
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz every target
+        run: |
+          set -eu
+          SECS=30
+          [ "${{ github.event_name }}" = pull_request ] || SECS=300
+          for t in $(sed -n 's/^name = "\(.*\)"/\1/p' fuzz/Cargo.toml | grep -v '^commscraft-server-fuzz$'); do
+            echo "== $t"
+            mkdir -p "fuzz/corpus/$t" "fuzz/artifacts/$t"
+            rc=0
+            cargo +nightly fuzz run --fuzz-dir fuzz "$t" "fuzz/corpus/$t" -- \
+              -max_total_time="$SECS" -artifact_prefix="fuzz/artifacts/$t/" -rss_limit_mb=2048 \
+              > "$RUNNER_TEMP/fuzz-$t.log" 2>&1 || rc=$?
+            grep -E '^(Done|SUMMARY|==[0-9]+==)|panicked|Test unit written|^error' "$RUNNER_TEMP/fuzz-$t.log" | tail -5 || true
+            if [ "$rc" -ne 0 ] || [ -n "$(ls -A "fuzz/artifacts/$t")" ]; then
+              tail -40 "$RUNNER_TEMP/fuzz-$t.log"; echo "fuzz target $t failed"; exit 1
+            fi
+          done
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts
+          path: fuzz/artifacts/
+          retention-days: 30

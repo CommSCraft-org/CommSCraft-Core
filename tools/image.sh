@@ -11,7 +11,7 @@ HERE=$(cd "$(dirname "$0")/.." && pwd -P)
 G="git -c safe.directory=*"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/Cargo.toml" | head -1)
 TAG=${1:-commscraft-server:$VERSION}
-ENGINE=$(command -v podman || command -v docker)
+ENGINE=${ENGINE:-$(command -v podman || command -v docker)}
 # The client commit the server is built against (Cargo.lock: git+…?tag=vX#<commit>).
 CLIENT_REVISION=$(sed -n 's/^source = "git+https:\/\/github.com\/NelvinBHV\/CommSCraft?tag=[^#]*#\([0-9a-f]*\)"$/\1/p' "$HERE/Cargo.lock" | head -1)
 CTX=$(mktemp -d /var/tmp/commscraft-image.XXXXXX)
