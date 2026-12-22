@@ -131,6 +131,17 @@ const MIGRATIONS: &[&str] = &[
     // 6: DPoP proofs seen by any node until they expire (SRV-SR-43): the key is a digest.
     "CREATE TABLE dpop_proofs (id BYTEA PRIMARY KEY, expires BIGINT NOT NULL);
     CREATE INDEX dpop_proofs_expires ON dpop_proofs (expires);",
+    // 7: administrator changes waiting for a second administrator (SRV-SR-44).
+    "CREATE TABLE admin_approvals (
+        id TEXT PRIMARY KEY,
+        requester TEXT NOT NULL,
+        area TEXT NOT NULL,
+        method TEXT NOT NULL,
+        path TEXT NOT NULL,
+        body BYTEA NOT NULL,
+        created BIGINT NOT NULL,
+        expires BIGINT NOT NULL
+    );",
 ];
 
 /// Raises the directory's revision (in the transaction of a change of `sip_users`).
@@ -141,6 +152,41 @@ pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
 const MAX_SIP: usize = 256;
 const MAX_PRINCIPAL: usize = 256;
+
+/// SRV-SR-44: an administrator's change that waits for a second administrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    /// 32 lower-case hex digits (128 random bits).
+    pub id: String,
+    /// The administrator who asked for the change (their configured name).
+    pub requester: String,
+    /// The kind of change (`users`, `rooms`, `oidc`).
+    pub area: String,
+    pub method: String,
+    pub path: String,
+    pub body: Vec<u8>,
+    pub created: u64,
+    pub expires: u64,
+}
+
+const MAX_APPROVAL_BODY: usize = 64 * 1024;
+
+fn check_approval(a: &Approval) -> Result<(), Error> {
+    if !approval_ok(&a.id) {
+        return Err(Error::Invalid("approval id"));
+    }
+    if a.requester.is_empty() || a.requester.len() > 256 || a.area.len() > 16 {
+        return Err(Error::Invalid("approval requester"));
+    }
+    if a.method.len() > 8 || a.path.len() > 1024 || a.body.len() > MAX_APPROVAL_BODY {
+        return Err(Error::Invalid("approval request"));
+    }
+    Ok(())
+}
+
+fn approval_ok(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
@@ -669,6 +715,165 @@ impl Store {
             }
         };
         Ok(u64::try_from(left).unwrap_or(0))
+    }
+
+    /// SRV-SR-44: stores a change to approve; `false` when `max` live ones wait already
+    /// (expired ones are removed first).
+    pub async fn put_approval(&self, a: &Approval, now: u64, max: u64) -> Result<bool, Error> {
+        check_approval(a)?;
+        let (now, max) = (to_i64(now), to_i64(max));
+        let (created, expires) = (to_i64(a.created), to_i64(a.expires));
+        let purge = "DELETE FROM admin_approvals WHERE expires < ";
+        let count = "SELECT count(*) FROM admin_approvals";
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let mut c = self.sqlite()?;
+                let tx = c.transaction()?;
+                tx.execute(&format!("{purge}?1"), [now])?;
+                let n: i64 = tx.query_row(count, [], |r| r.get(0))?;
+                if n >= max {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO admin_approvals \
+                     (id, requester, area, method, path, body, created, expires) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        a.id,
+                        a.requester,
+                        a.area,
+                        a.method,
+                        a.path,
+                        a.body,
+                        created,
+                        expires
+                    ],
+                )?;
+                tx.commit()?;
+                Ok(true)
+            }
+            Backend::Postgres(_) => {
+                let mut c = self.pg().await?;
+                let tx = c.transaction().await?;
+                // One writer at a time, so the count holds (SRV-SR-44 budget).
+                tx.execute("LOCK TABLE admin_approvals IN EXCLUSIVE MODE", &[])
+                    .await?;
+                tx.execute(&format!("{purge}$1"), &[&now]).await?;
+                let n: i64 = tx.query_one(count, &[]).await?.get(0);
+                if n >= max {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "INSERT INTO admin_approvals \
+                     (id, requester, area, method, path, body, created, expires) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    &[
+                        &a.id,
+                        &a.requester,
+                        &a.area,
+                        &a.method,
+                        &a.path,
+                        &a.body,
+                        &created,
+                        &expires,
+                    ],
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// SRV-SR-44: the changes waiting for approval (expired ones included: the caller decides).
+    pub async fn approvals(&self) -> Result<Vec<Approval>, Error> {
+        let sql = "SELECT id, requester, area, method, path, body, created, expires \
+                   FROM admin_approvals ORDER BY created, id";
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let c = self.sqlite()?;
+                let mut st = c.prepare(sql)?;
+                let rows = st.query_map([], |r| {
+                    Ok(Approval {
+                        id: r.get(0)?,
+                        requester: r.get(1)?,
+                        area: r.get(2)?,
+                        method: r.get(3)?,
+                        path: r.get(4)?,
+                        body: r.get(5)?,
+                        created: to_u64(r.get(6)?),
+                        expires: to_u64(r.get(7)?),
+                    })
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    Ok(self
+                        .pg()
+                        .await?
+                        .query(sql, &[])
+                        .await?
+                        .iter()
+                        .map(|r| Approval {
+                            id: r.get(0),
+                            requester: r.get(1),
+                            area: r.get(2),
+                            method: r.get(3),
+                            path: r.get(4),
+                            body: r.get(5),
+                            created: to_u64(r.get(6)),
+                            expires: to_u64(r.get(7)),
+                        })
+                        .collect())
+                })
+                .await
+            }
+        }
+    }
+
+    /// SRV-SR-44: removes the change `id` and returns it – once: of two administrators who
+    /// decide at the same time, only one gets it.
+    pub async fn take_approval(&self, id: &str) -> Result<Option<Approval>, Error> {
+        if !approval_ok(id) {
+            return Err(Error::Invalid("approval id"));
+        }
+        let sql = "DELETE FROM admin_approvals WHERE id = ID \
+                   RETURNING id, requester, area, method, path, body, created, expires";
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let c = self.sqlite()?;
+                let mut st = c.prepare(&sql.replace("ID", "?1"))?;
+                let mut rows = st.query_map([id], |r| {
+                    Ok(Approval {
+                        id: r.get(0)?,
+                        requester: r.get(1)?,
+                        area: r.get(2)?,
+                        method: r.get(3)?,
+                        path: r.get(4)?,
+                        body: r.get(5)?,
+                        created: to_u64(r.get(6)?),
+                        expires: to_u64(r.get(7)?),
+                    })
+                })?;
+                Ok(rows.next().transpose()?)
+            }
+            Backend::Postgres(_) => Ok(self
+                .pg()
+                .await?
+                .query_opt(&sql.replace("ID", "$1"), &[&id])
+                .await?
+                .map(|r| Approval {
+                    id: r.get(0),
+                    requester: r.get(1),
+                    area: r.get(2),
+                    method: r.get(3),
+                    path: r.get(4),
+                    body: r.get(5),
+                    created: to_u64(r.get(6)),
+                    expires: to_u64(r.get(7)),
+                })),
+        }
     }
 
     /// Removes a user; `false` if there was none.

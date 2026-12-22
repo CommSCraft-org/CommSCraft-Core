@@ -39,7 +39,7 @@ const USAGE: &str =
 status | metrics | users | user-put <sip> <principal> [--disabled] | user-delete <sip> | rooms | \
 room-put <guid> <domain> <name> [--description TEXT] [--auditorium] [--open] [--disabled] \
 [--members SIP,...] [--managers SIP,...] [--presenters SIP,...] | room-delete <guid> | \
-oidc-refresh | oidc-invalidate [<kid> ...]";
+oidc-refresh | oidc-invalidate [<kid> ...] | approvals | approve <id> | reject <id>";
 
 /// The body of `room-put`.
 fn room_body(domain: &str, name: &str, rest: &[&str]) -> Result<serde_json::Value, String> {
@@ -151,6 +151,18 @@ fn request(command: &[String]) -> Result<(&'static str, String, Vec<u8>), String
             room_body(domain, name, rest)?.to_string().into_bytes(),
         ),
         ["room-delete", guid] => ("DELETE", format!("/v1/rooms/{}", segment(guid)), Vec::new()),
+        // SRV-SR-44: changes waiting for a second administrator.
+        ["approvals"] => ("GET", "/v1/approvals".into(), Vec::new()),
+        ["approve", id] => (
+            "POST",
+            format!("/v1/approvals/{}/approve", segment(id)),
+            Vec::new(),
+        ),
+        ["reject", id] => (
+            "POST",
+            format!("/v1/approvals/{}/reject", segment(id)),
+            Vec::new(),
+        ),
         // SRV-SR-42: the provider's key set (role system).
         ["oidc-refresh"] => ("POST", "/v1/oidc/keys/refresh".into(), Vec::new()),
         ["oidc-invalidate", kids @ ..] => (
@@ -365,6 +377,19 @@ mod tests {
         let (m, p, _) = request(&s(&["room-delete", "../x"])).unwrap();
         assert_eq!(m, "DELETE");
         assert_eq!(p, "/v1/rooms/..%2Fx", "the slash is escaped");
+    }
+
+    #[test]
+    fn approval_commands_map_to_requests() {
+        assert_eq!(
+            request(&s(&["approvals"])).unwrap(),
+            ("GET", "/v1/approvals".to_string(), Vec::new())
+        );
+        let id = "0a".repeat(16);
+        let (m, p, _) = request(&s(&["approve", &id])).unwrap();
+        assert_eq!((m, p), ("POST", format!("/v1/approvals/{id}/approve")));
+        let (_, p, _) = request(&s(&["reject", "../x"])).unwrap();
+        assert_eq!(p, "/v1/approvals/..%2Fx/reject", "the slash is escaped");
     }
 
     #[test]

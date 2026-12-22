@@ -588,6 +588,26 @@ pub struct Admin {
     /// PEM: the CA that issues administrator certificates (only this one is trusted).
     pub client_ca: PathBuf,
     pub admins: Vec<AdminEntry>,
+    /// SRV-SR-44: changes that take effect only once a second administrator with the same role
+    /// approves them (`users`, `rooms`, `oidc`); `[]` turns the four-eyes principle off (a
+    /// documented deviation). Each listed kind needs none or at least two administrators with
+    /// its role.
+    #[serde(default = "default_dual_control")]
+    pub dual_control: Vec<commscraft_srv_web::admin::Area>,
+    /// How long a change waits for approval (seconds, 300..=86400).
+    #[serde(default = "default_approval_ttl")]
+    pub approval_ttl_seconds: u64,
+}
+
+fn default_dual_control() -> Vec<commscraft_srv_web::admin::Area> {
+    vec![
+        commscraft_srv_web::admin::Area::Users,
+        commscraft_srv_web::admin::Area::Rooms,
+    ]
+}
+
+fn default_approval_ttl() -> u64 {
+    3600
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -1418,6 +1438,37 @@ impl Config {
                     return Err("admin: names are 1 … 64 of A-Z a-z 0-9 - _ . @".into());
                 }
             }
+            // SRV-SR-44: separate identities, and a second administrator for each kind of
+            // change that needs one.
+            let mut names = std::collections::HashSet::new();
+            let mut prints = std::collections::HashSet::new();
+            for e in &a.admins {
+                if !names.insert(e.name.as_str())
+                    || !prints.insert(normalise_fingerprint(&e.fingerprint))
+                {
+                    return Err(format!(
+                        "admin: {:?} – every administrator needs a name and a certificate of their own",
+                        e.name
+                    ));
+                }
+            }
+            for area in &a.dual_control {
+                let n = a
+                    .admins
+                    .iter()
+                    .filter(|e| e.roles.contains(&area.role()))
+                    .count();
+                if n == 1 {
+                    return Err(format!(
+                        "admin.dual_control: changes of {:?} need a second administrator with the role {:?} (or leave them out of dual_control)",
+                        area.name(),
+                        area.role()
+                    ));
+                }
+            }
+            if !(300..=86_400).contains(&a.approval_ttl_seconds) {
+                return Err("admin.approval_ttl_seconds must be 300..=86400".into());
+            }
             // Without the front end (edge, relay) the API shows status and metrics only.
             if self.store.is_none() && self.roles().frontend {
                 return Err("admin needs a [store]".into());
@@ -2036,6 +2087,55 @@ sdes = false
                 "{bad}"
             );
         }
+    }
+
+    /// SRV-SR-44: the four-eyes catalogue needs a second administrator per role; identities
+    /// are separate; the waiting time is bounded.
+    #[test]
+    fn dual_control_needs_two_administrators() {
+        let admin = |extra: &str, admins: &[(&str, &str, &str)]| {
+            let mut t =
+                format!("[store]\nsqlite = \"/var/lib/x.db\"\n[admin]\nlisten = \"127.0.0.1:8443\"\nclient_ca = \"/a.pem\"\n{extra}\n");
+            for (name, fp, roles) in admins {
+                t += &format!(
+                    "[[admin.admins]]\nname = \"{name}\"\nfingerprint = \"{}\"\nroles = [{roles}]\n",
+                    fp.repeat(32)
+                );
+            }
+            Config::parse(&format!("{GOOD}\n{t}"))
+        };
+        let users = "\"read\", \"users\"";
+        let one = [("ops", "ab", users)];
+        let two = [("ops", "ab", users), ("ops2", "cd", users)];
+        let e = admin("", &one).unwrap_err();
+        assert!(e.contains("second administrator"), "{e}");
+        let c = admin("", &two).unwrap();
+        let a = c.admin.unwrap();
+        assert_eq!(
+            (a.dual_control.len(), a.approval_ttl_seconds),
+            (2, 3600),
+            "users and rooms by default"
+        );
+        assert!(
+            admin("dual_control = []", &one).is_ok(),
+            "a documented deviation"
+        );
+        assert!(
+            admin("", &[("ops", "ab", "\"read\"")]).is_ok(),
+            "nobody changes users"
+        );
+        assert!(admin("dual_control = [\"oidc\"]", &[("s", "ab", "\"system\"")]).is_err());
+        assert!(
+            admin("", &[("ops", "ab", users), ("ops2", "ab", users)]).is_err(),
+            "one certificate"
+        );
+        assert!(
+            admin("", &[("ops", "ab", users), ("ops", "cd", users)]).is_err(),
+            "one name"
+        );
+        assert!(admin("approval_ttl_seconds = 299", &two).is_err());
+        assert!(admin("approval_ttl_seconds = 86401", &two).is_err());
+        assert!(admin("dual_control = [\"other\"]", &two).is_err());
     }
 
     /// SRV-SR-28: the URL of `/.well-known/commscraft` is checked when the file is read.
