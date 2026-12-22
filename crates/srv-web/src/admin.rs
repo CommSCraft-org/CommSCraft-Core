@@ -918,7 +918,6 @@ pub fn metrics(s: &Status) -> String {
         "Front end: tunnels to edges that are up.",
         s.edge_links_up,
     );
-    out.push_str("# EOF\n");
     if !s.sip_response_drops.is_empty() {
         out.push_str(
             "# TYPE commscraft_sip_responses_dropped counter\n# HELP commscraft_sip_responses_dropped Responses that changed nothing, by reason.\n",
@@ -929,6 +928,7 @@ pub fn metrics(s: &Status) -> String {
             ));
         }
     }
+    out.push_str("# EOF\n");
     out
 }
 
@@ -1795,6 +1795,7 @@ mod tests {
                     sign_ins: 7,
                     ..Counters::default()
                 },
+                sip_response_drops: vec![("INVITE".into(), "no_transaction".into(), 2)],
                 ..Status::default()
             };
             let cx = Context {
@@ -1813,6 +1814,9 @@ mod tests {
             assert!(text.contains("commscraft_sign_ins_total 7\n"));
             assert!(text.contains("commscraft_connections 3\n"));
             assert!(text.contains("commscraft_cluster_nodes_up 0\n"));
+            assert!(text.contains(
+                "commscraft_sip_responses_dropped_total{method=\"INVITE\",reason=\"no_transaction\"} 2\n"
+            ));
             assert!(text.ends_with("# EOF\n"));
             assert!(!text.contains('@'));
             let o = handle(&req("GET", "/v1/status", ""), &"aa".repeat(32), &cx).await;
