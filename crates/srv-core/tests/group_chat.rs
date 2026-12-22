@@ -1327,7 +1327,10 @@ fn chats_from_other_nodes_are_checked_again() {
     let r = room(
         "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
         "Team",
-        vec!["sip:bob@example.test".into()],
+        vec![
+            "sip:alice@example.test".into(),
+            "sip:bob@example.test".into(),
+        ],
     );
     node1.load_rooms(vec![r.clone()]);
     node0.load_rooms(vec![r]);
@@ -1342,6 +1345,26 @@ fn chats_from_other_nodes_are_checked_again() {
         origin: (5, 1),
     };
     let mut rng = Lcg(3);
+    // SRV-SR-36: bob is at home on node 1 itself – a post in his name from the other node is
+    // refused and audited, whatever it claims.
+    let out = node1.on_cluster(
+        PEER,
+        ClusterMsg::ChatPost(post("sip:bob@example.test")),
+        NOW,
+        &mut rng,
+    );
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Audit(AuditEvent::Conference(
+                commscraft_srv_conf::Audit::ChatRefused { why, .. }
+            )) if why.contains("author's home")
+        )),
+        "{out:?}"
+    );
+    assert!(!out
+        .iter()
+        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(_))));
     // Carol is no member: refused and audited on the owner.
     let out = node1.on_cluster(
         PEER,
@@ -1358,10 +1381,10 @@ fn chats_from_other_nodes_are_checked_again() {
     assert!(!out
         .iter()
         .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(_))));
-    // Bob may: the owner gives ID 1, keeps it and hands it to the other node.
+    // Alice (at home on node 0) may: the owner gives ID 1, keeps it and hands it on.
     let out = node1.on_cluster(
         PEER,
-        ClusterMsg::ChatPost(post("sip:bob@example.test")),
+        ClusterMsg::ChatPost(post("sip:alice@example.test")),
         NOW,
         &mut rng,
     );
@@ -1372,17 +1395,30 @@ fn chats_from_other_nodes_are_checked_again() {
     };
     assert_eq!((c.chat_id, c.at, c.origin), (1, NOW, (5, 1)));
     assert!(out.iter().any(|o| matches!(o, Output::Persist(_))));
-    // Node 0 does not own the room: a post there is dropped.
-    assert!(node0
+    // Node 0 does not own the room (and alice is at home there): a post there is dropped.
+    assert!(!node0
         .on_cluster(
             PEER,
-            ClusterMsg::ChatPost(post("sip:bob@example.test")),
+            ClusterMsg::ChatPost(post("sip:alice@example.test")),
             NOW,
             &mut rng
         )
-        .is_empty());
+        .iter()
+        .any(|o| matches!(o, Output::Cluster(..) | Output::Persist(_))));
+    // SRV-SR-36: an "accepted" chat from a node that does not own the room is refused.
+    let out = node1.on_cluster(PEER, ClusterMsg::Chat(c.clone()), NOW, &mut rng);
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            Output::Audit(AuditEvent::Conference(
+                commscraft_srv_conf::Audit::ChatRefused { why, .. }
+            )) if why.contains("own the room")
+        )),
+        "{out:?}"
+    );
+    assert_eq!(out.len(), 1);
     // A post with an empty text, a chat without an ID, one in another's form are dropped.
-    let mut empty = post("sip:bob@example.test");
+    let mut empty = post("sip:alice@example.test");
     empty.text = " ".into();
     assert!(node1
         .on_cluster(PEER, ClusterMsg::ChatPost(empty), NOW, &mut rng)

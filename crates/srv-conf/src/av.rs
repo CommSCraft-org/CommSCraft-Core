@@ -267,7 +267,7 @@ impl Conferencing {
         member.av.push(AvEp {
             entity: guid(rng),
             epid: who.epid.to_string(),
-            gruu: who.gruu.unwrap_or(&contact).to_string(),
+            gruu: crate::endpoint_uri(who),
             dlg: Dlg {
                 call_id,
                 remote_tag,

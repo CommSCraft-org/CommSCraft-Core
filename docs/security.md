@@ -450,6 +450,18 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-36** Sender identities in group chat are bound to the authenticated user; routing
+  information is a separate trust domain. The URI that stands for a participant's endpoint –
+  in `Ms-Sender` of every forwarded conference message ([MS-CONFIM] 20250520 §2.2.2, §3.1.3.5.2)
+  and as `msci:endpoint-uri` in the roster – is the server's GRUU of the authenticated user
+  (`<aor>;opaque=user:epid:<instance>;gruu`, checked to belong to that user) or else the user's
+  address; the client's Contact only routes requests to the endpoint and never names anybody.
+  Across nodes: a conference request from another node counts only if that node is the
+  asserted user's home node and From names that user; a persistent chat post (`ChatPost`) only
+  from the author's home node, an accepted chat (`Chat`) only from the node that owns the room;
+  anything else is dropped and audited (`chat-refused`). Locally the persistent chat author must
+  be the signed-in user (SRV-SR-22). (BSI IT-Grundschutz APP.5.4/CON.10, NIST SP 800-53
+  IA-2/SC-23/AU-10, IEC 62443-3-3 SR 2.12, ISO 27001 A.8.5.)
 - **SRV-SR-35** Conference roles are decided once and kept: the initial policy (organizer,
   preset presenters of a meeting, autopromote; [MS-CONFPRO] 20250520 §2.2.1.2, p. 15) only
   applies where nobody decided. An authorized role change (a presenter for anyone but the

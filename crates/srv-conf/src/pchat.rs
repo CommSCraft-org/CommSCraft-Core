@@ -558,6 +558,14 @@ impl Conferencing {
         out
     }
 
+    /// The `ma-chan` URI of a room known here (its owner node is the home of this URI).
+    pub fn room_uri_of(&self, guid: &str) -> Option<String> {
+        self.pchat
+            .rooms
+            .get(guid)
+            .map(|r| room_uri(&r.rec.domain, guid))
+    }
+
     /// A chat the owner of its room accepted: kept for the history and sent to the endpoints
     /// joined here. A chat already known (the same chat ID) is not sent twice.
     pub fn chat_from_owner(
