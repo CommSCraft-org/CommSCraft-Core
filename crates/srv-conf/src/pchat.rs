@@ -1802,6 +1802,11 @@ impl Conferencing {
 
     /// Whether `msg` answers one of our persistent chat INFOs; an answer that says the endpoint
     /// is gone (404, 408, 410, 480, 481) ends its dialog.
+    /// The user a pending chat request with `branch` went to.
+    pub(crate) fn pchat_recipient(&self, branch: &str) -> Option<String> {
+        self.pchat.pending.get(branch).map(|(a, _, _)| a.clone())
+    }
+
     pub(crate) fn pchat_response(&mut self, msg: &Message, code: u16) -> bool {
         let Some(branch) = top_branch(msg) else {
             return false;

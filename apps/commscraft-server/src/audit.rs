@@ -124,7 +124,8 @@ pub fn conn_of(a: &AuditEvent) -> Option<ConnId> {
         | AuditEvent::Redirected { conn, .. }
         | AuditEvent::RelayIssued { conn, .. }
         | AuditEvent::RelayRefused { conn, .. }
-        | AuditEvent::SessionRevoked { conn, .. } => Some(*conn),
+        | AuditEvent::SessionRevoked { conn, .. }
+        | AuditEvent::PeerRefused { conn, .. } => Some(*conn),
         AuditEvent::Blocked { conn, .. } => *conn,
         AuditEvent::Unregistered { .. } | AuditEvent::Conference(_) => None,
     }
@@ -175,6 +176,15 @@ pub fn event(a: &AuditEvent, peer: Option<SocketAddr>) {
             "audit",
             &[
                 ("event", "session-revoked".into()),
+                ("aor", aor.clone()),
+                ("peer", peer),
+            ],
+        ),
+        AuditEvent::PeerRefused { what, aor, .. } => line(
+            "audit",
+            &[
+                ("event", "peer-refused".into()),
+                ("what", (*what).into()),
                 ("aor", aor.clone()),
                 ("peer", peer),
             ],

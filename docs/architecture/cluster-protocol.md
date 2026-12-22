@@ -38,6 +38,33 @@ the update.
 - Encoding: Protocol Buffers (`prost`), schema in the repository; unknown fields ignored,
   unknown message types answered with `Unsupported`.
 
+### Object authorization (SRV-SR-39)
+
+The node certificate says which node sent a message. It does not say what that node may speak
+for. The receiving core also checks responsibility for every message about a user or a room:
+
+| Message | The sender must be |
+|---|---|
+| proxied SIP request (`P-Asserted-Identity`) | the home node of the asserted user; otherwise `403` back over the link |
+| answer to a request of the conferencing or a chat room | the home node of the user the request went to |
+| conference request (focus, roster, factory) | the asserted user's home node (SRV-SR-36) |
+| `State` (presence) | the home node of the user whose presence it carries |
+| `AddSubscriber` | the home node of the watcher |
+| `RoomUsers` | the home node of each user it lists (other users are left out) |
+| `ChatPost` / `Chat` | the author's home node / the room owner's node (SRV-SR-36) |
+| `Watch`, `Unwatch` | any node (only the sender's own watch changes; the user must be at home here) |
+| `RoomsChanged`, `UsersChanged` | any node (only a hint: the receiver reads the store) |
+
+- Responsibility comes from the receiver's own partition map at the time the message arrives.
+- After a partition moves, the new home speaks for its users. Messages still in flight from
+  the old home are dropped. Fail closed: the next state from the new home replaces them.
+- Every refusal is audited (`peer-refused`, with the kind of message and the user) and counted
+  (`commscraft_peer_refusals`).
+- A node that is not responsible cannot do the following, even with a valid node certificate:
+  - change a local user's presence;
+  - speak for a user of a third node;
+  - make a conference drop a participant.
+
 ## Versioning
 - `Hello { node_id, min_version, max_version, epoch }`; both sides use the highest common
   version. A rolling update runs nodes with version n and n+1 side by side; a release may drop

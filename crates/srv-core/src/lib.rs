@@ -88,6 +88,13 @@ pub enum AuditEvent {
     /// SRV-SR-34: the directory no longer allows the session's identity (account disabled or
     /// deleted, address given to another principal): its connection is closed.
     SessionRevoked { conn: ConnId, aor: String },
+    /// SRV-SR-39: a node sent something about a user (or for a room) it is not responsible
+    /// for; it was dropped.
+    PeerRefused {
+        conn: ConnId,
+        what: &'static str,
+        aor: String,
+    },
 }
 
 /// Where a user is at home in a cluster (plan §5, owner decision: redirect to the home node).
@@ -108,6 +115,14 @@ pub trait Home {
 }
 
 pub use commscraft_srv_cluster::proto::{Msg as ClusterMsg, PresenceState, RoomChat};
+
+fn peer_refused(conn: ConnId, what: &'static str, aor: &str) -> Output {
+    Output::Audit(AuditEvent::PeerRefused {
+        conn,
+        what,
+        aor: aor.to_string(),
+    })
+}
 
 fn room_chat(c: conf::ChatRecord, origin: (u64, u64)) -> RoomChat {
     RoomChat {
@@ -688,10 +703,20 @@ impl Core {
                     commscraft_srv_auth::normalise_aor(&publisher),
                     commscraft_srv_auth::normalise_aor(&subscriber),
                 ) {
+                    // SRV-SR-39: the watcher is a user at home on the sender.
+                    if !self.sent_by_home_of(conn, &s) {
+                        out.push(peer_refused(conn, "subscriber", &s));
+                        return out;
+                    }
                     self.presence.add_subscriber(&p, &s);
                 }
             }
             ClusterMsg::State(st) => {
+                // SRV-SR-39: a user's presence comes only from the user's home node.
+                if !self.sent_by_home_of(conn, &st.aor) {
+                    out.push(peer_refused(conn, "presence", &st.aor));
+                    return out;
+                }
                 let snap = presence::sync::Snapshot {
                     containers: st.containers,
                     instances: st
@@ -754,6 +779,13 @@ impl Core {
             ClusterMsg::RoomsChanged => out.push(Output::RoomsChanged),
             ClusterMsg::UsersChanged { revision } => out.push(Output::UsersChanged(revision)),
             ClusterMsg::RoomUsers { room, users } => {
+                // SRV-SR-39: a node reports only its own users joined.
+                let (users, foreign): (Vec<String>, Vec<String>) = users
+                    .into_iter()
+                    .partition(|u| self.sent_by_home_of(conn, u));
+                if let Some(u) = foreign.first() {
+                    out.push(peer_refused(conn, "room user", u));
+                }
                 let outs = self
                     .conferencing
                     .room_users_from_node(conn, &room, users, now, rng);
@@ -1131,6 +1163,13 @@ impl Core {
     fn on_peer(&mut self, conn: ConnId, msg: &Message, now: u64, env: &mut Env<'_>) -> Vec<Output> {
         if msg.is_response() {
             if Conferencing::owns_response(msg) {
+                // SRV-SR-39: an answer to the conferencing comes from the home node of the
+                // user the request went to.
+                match self.conferencing.response_recipient(msg) {
+                    Some(r) if self.sent_by_home_of(conn, &r) => {}
+                    Some(r) => return vec![peer_refused(conn, "response", &r)],
+                    None => return Vec::new(),
+                }
                 let outs = self.conferencing.on_response(msg, now, &mut *env.rng);
                 return self.conf_out(outs, ReplyTo::Nobody, now, &mut *env.rng);
             }
@@ -1202,6 +1241,16 @@ impl Core {
             "REGISTER" | "SUBSCRIBE" | "SERVICE" | "PUBLISH"
         ) {
             return Vec::new();
+        }
+        // SRV-SR-39: a node asserts only its own users (never one at home here or elsewhere).
+        // A request gets its 403 (no transaction left waiting on the other node).
+        if !self.sent_by_home_of(conn, &aor) {
+            let mut out = vec![peer_refused(conn, "asserted identity", &aor)];
+            if method != "ACK" {
+                let no = commscraft_srv_auth::response(msg, 403, "Forbidden", Some("refused"));
+                out.push(Output::Send(conn, no));
+            }
+            return out;
         }
         let sender = Sender {
             conn,

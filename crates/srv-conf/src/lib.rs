@@ -2054,6 +2054,16 @@ impl Conferencing {
         top_branch(msg).is_some_and(|b| b.starts_with(BRANCH))
     }
 
+    /// The user a response to one of our requests has to come from (SRV-SR-39): the
+    /// recipient of the request with the response's branch, if one is waiting.
+    pub fn response_recipient(&self, msg: &Message) -> Option<String> {
+        let b = top_branch(msg)?;
+        self.pending
+            .get(&b)
+            .map(|(_, r, _)| r.clone())
+            .or_else(|| self.pchat_recipient(&b))
+    }
+
     /// A response to a request we sent: a forwarded MESSAGE counts for its IMDN; other answers
     /// (BENOTIFY gets none, NOTIFY, INFO, BYE) are ignored.
     /// An answer that says the endpoint is no longer there (404, 410, 480; 481 for the dialog,

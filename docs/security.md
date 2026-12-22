@@ -450,6 +450,20 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-39** Object authorization of cluster messages. A node certificate (SRV-SR-21/37)
+  proves which node sent a message. The node may speak only for the users at home on it and
+  for its own rooms, as the receiver's partition map has it when the message arrives.
+  - Proxied requests asserting another node's user, or a user at home on the receiver, get a
+    `403` over the link.
+  - Answers to conference or chat requests count only from the recipient's home node.
+  - Presence, subscriber additions and room rosters about users at home elsewhere are
+    dropped (from a roster, only the foreign users are left out).
+  - Every refusal is audited (`peer-refused`) and counted (`commscraft_peer_refusals`).
+  - After a partition moves, only the new home is believed.
+  - Store hints (`RoomsChanged`, `UsersChanged`) carry no state; the receiver reads the store.
+  - The trust boundaries are listed in `docs/architecture/cluster-protocol.md`.
+  - (BSI IT-Grundschutz APP.4.3/NET.1.1, NIST SP 800-53 AC-3/AC-4/SC-23/AU-12,
+    IEC 62443-3-3 SR 2.1/SR 3.1, ISO/IEC 27001 A.8.3/A.8.20.)
 - **SRV-SR-38** Security-relevant changes are confirmed only after the store committed them.
   - Covered: creating, changing or deleting a meeting (admission, presenters, options) and a
     manager's change of a persistent chat room (members, managers, presenters, visibility).
