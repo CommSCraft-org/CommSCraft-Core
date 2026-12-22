@@ -792,6 +792,20 @@ pub struct Autodiscover {
     pub access_location: String,
     /// SIP access point for clients outside, e.g. an Access Edge: `"sip.example.org:443"`.
     pub external_access: Option<String>,
+    /// SRV-SR-47: HTTP Negotiate on this listener and its TLS channel (`tls-server-end-point`):
+    /// `verify` (default) refuses a token bound to another channel and takes one without
+    /// binding; `require` refuses that too.
+    #[serde(default)]
+    pub kerberos_channel_binding: ChannelBinding,
+}
+
+/// SRV-SR-47: how HTTP Negotiate treats the TLS channel binding.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ChannelBinding {
+    #[default]
+    Verify,
+    Require,
 }
 
 /// TLS-DSK ([MS-SIPAE] §3.3.5.2): the server's own certificate service issues user certificates
@@ -2545,6 +2559,28 @@ sdes = false
         ))
         .is_ok());
         assert!(Config::parse(&format!("{GOOD}\n{ad}access_location = \"dmz\"\n")).is_err());
+    }
+
+    /// SRV-SR-47: the channel binding of HTTP Negotiate is verified by default, required on
+    /// request, and nothing else is taken.
+    #[test]
+    fn the_kerberos_channel_binding_is_verify_or_require() {
+        let ad = "[autodiscover]\nlisten = \"0.0.0.0:443\"\n";
+        let mode = |extra: &str| {
+            Config::parse(&format!("{GOOD}\n{ad}{extra}"))
+                .map(|c| c.autodiscover.unwrap().kerberos_channel_binding)
+        };
+        assert_eq!(mode("").unwrap(), ChannelBinding::Verify);
+        assert_eq!(
+            mode("kerberos_channel_binding = \"require\"\n").unwrap(),
+            ChannelBinding::Require
+        );
+        for bad in ["\"off\"", "\"Require\"", "true", "\"\""] {
+            assert!(
+                mode(&format!("kerberos_channel_binding = {bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

@@ -526,6 +526,44 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Without a store (a single node) the node's own cache is the check.
   - Telemetry: `commscraft_dpop_proofs_stored`, `commscraft_dpop_pool_replays` and
     `commscraft_dpop_claim_failures`.
+- **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
+  - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
+    a party that ends TLS with the client) and replayed in another. Kerberos itself only
+    binds the token to the service principal, not to the channel. The replay cache and the
+    short authenticator lifetime narrow the window but do not close it for a relaying
+    party.
+  - Evaluation:
+    - **HTTP Negotiate** (certificate service of TLS-DSK, group expansion, address book
+      files): GSS channel bindings with `tls-server-end-point` (RFC 5929 §4). The binding is
+      the hash of the listener's certificate, with the hash of its signature algorithm and
+      SHA-256 for MD5/SHA-1 (§4.1). It works with TLS 1.2 and 1.3. `tls-unique` is
+      undefined for TLS 1.3 and unsafe without the extended master secret (RFC 9266 §1).
+      `tls-exporter` is not used by HTTP Negotiate clients (inference).
+    - **SIP (MS-SIPAE Kerberos):** the protocol defines no channel binding. Each message is
+      signed under the security association instead, with GSS_GetMIC and a sequence number
+      (SRV-SR-46/14).
+    - **TLS-DSK:** it authenticates inside the TLS connection by design.
+  - Behaviour:
+    - The server passes the binding to `gss_accept_sec_context` for every HTTP Negotiate
+      token. A token bound to another channel fails in the mechanism (GSS_S_BAD_BINDINGS)
+      and gets 401.
+    - `[autodiscover] kerberos_channel_binding`:
+      - `verify` (default): a token without bindings is still taken.
+      - `require`: such a token is refused too. The context must carry
+        GSS_C_CHANNEL_BOUND_FLAG (MIT krb5 1.19 and later).
+    - The start fails with `require` when the certificate's algorithm has no defined hash
+      (Ed25519, RSASSA-PSS). With `verify` the server warns and runs without binding.
+  - Interoperability:
+    - The CommSCraft client does not send channel bindings yet, so `require` turns off its
+      online address book search and the certificate service for it. Its offline address
+      book still works.
+    - Whether Microsoft's clients send them to this server is open.
+    - Use `require` only where all clients bind.
+  - Frameworks:
+    - documented: RFC 5929 §4; RFC 2743 §1.1.6; RFC 4121 §4.1.1.2;
+    - inference: BSI Grundschutz++ DEV.3.1 (Replay-Angriffe, catalogue of 2026-12-18);
+      NIST SP 800-53 IA-2(8) (replay-resistant authentication) and SC-23 (session
+      authenticity); IEC 62443-3-3 SR 3.1.
 - **SRV-SR-46** A SIP response changes state only if it answers the request it claims to
   answer, from the party that request went to.
   - **Invariant:** a response is matched to one of our client transactions by:
@@ -554,8 +592,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - **Frameworks:**
     - documented: RFC 3261 §8.2.6.2, §16.7, §17.1.3;
     - inference: IEC 62443-3-3 SR 3.5 (input validation) and SR 3.1 (communication
-      integrity); NIST SP 800-53 SC-23 (session authenticity) and SI-10; BSI IT-Grundschutz
-      APP.3.1.A1/OPS.1.1.6 (secure processing of external input).
+      integrity); NIST SP 800-53 SC-23 (session authenticity) and SI-10; BSI Grundschutz++
+      DEV.2.6.1 (Eingabevalidierung) and DEV.3.1 (Replay-Angriffe), catalogue of 2026-12-18.
 - **SRV-SR-45** The audit chain (SRV-SR-14) is anchored outside the log host, and failures of
   the audit output are handled.
   - Threat model:

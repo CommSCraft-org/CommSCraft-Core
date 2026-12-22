@@ -410,9 +410,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         dlx: Arc::default(),
         abs: Arc::default(),
         http_kerberos: match (&cfg.ldap, cfg.web_host()) {
-            (Some(_), Some(host)) => Some(Arc::new(Mutex::new(
-                commscraft_srv_gssapi::KerberosAcceptor::http(&host)?,
-            ))),
+            (Some(_), Some(host)) => Some(Arc::new(Mutex::new(crate::web::http_kerberos(
+                &cfg, &host,
+            )?))),
             _ => None,
         },
         oidc: Arc::default(),

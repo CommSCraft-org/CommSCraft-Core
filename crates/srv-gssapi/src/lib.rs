@@ -22,7 +22,15 @@ pub struct KerberosAcceptor {
     cred: Cred,
     /// SIP needs GSS_GetMIC/GSS_VerifyMIC; HTTP Negotiate inside TLS does not.
     require_integrity: bool,
+    /// SRV-SR-47: the TLS channel binding of the HTTPS listener (`tls-server-end-point`), and
+    /// whether a context must be bound to it.
+    binding: Option<Vec<u8>>,
+    require_binding: bool,
 }
+
+/// GSS_C_CHANNEL_BOUND_FLAG (MIT krb5 1.19 and later, `gssapi_ext.h`): the acceptor verified
+/// the initiator's channel bindings against its own.
+const CHANNEL_BOUND: u32 = 0x800;
 
 impl std::fmt::Debug for KerberosAcceptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -62,15 +70,36 @@ impl KerberosAcceptor {
         Ok(Self {
             cred,
             require_integrity,
+            binding: None,
+            require_binding: false,
         })
     }
+
+    /// SRV-SR-47: verify the channel bindings of HTTP Negotiate against `binding` (RFC 5929
+    /// `tls-server-end-point`). A context with other bindings fails in the mechanism
+    /// (GSS_S_BAD_BINDINGS, RFC 2743 §2.2.2); with `require`, a context without bindings is
+    /// refused too.
+    pub fn with_channel_binding(mut self, binding: Vec<u8>, require: bool) -> Self {
+        self.binding = Some(binding);
+        self.require_binding = require;
+        self
+    }
+}
+
+/// SRV-SR-47: the decision on a context's channel binding, apart from GSSAPI.
+fn binding_ok(flags: u32, have_binding: bool, require: bool) -> Result<(), String> {
+    if require && !(have_binding && flags & CHANNEL_BOUND != 0) {
+        return Err("the Kerberos context is not bound to this TLS channel".into());
+    }
+    Ok(())
 }
 
 impl Acceptor for KerberosAcceptor {
     fn accept(&mut self, token: &[u8]) -> Result<Accepted, String> {
         let mut ctx = ServerCtx::new(Some(self.cred.clone()));
         // A mutual-authentication answer (AP-REP) is not sent back in SIP (§4.3, step 7).
-        ctx.step(token, None).map_err(|e| e.to_string())?;
+        ctx.step(token, self.binding.as_deref())
+            .map_err(|e| e.to_string())?;
         if !ctx.is_complete() {
             return Err("the Kerberos context needs another round trip".into());
         }
@@ -78,6 +107,7 @@ impl Acceptor for KerberosAcceptor {
         if self.require_integrity && !flags.contains(CtxFlags::GSS_C_INTEG_FLAG) {
             return Err("the client context has no integrity protection".into());
         }
+        binding_ok(flags.bits(), self.binding.is_some(), self.require_binding)?;
         let principal = ctx.source_name().map_err(|e| e.to_string())?.to_string();
         let lifetime = ctx.lifetime().ok().map(|d| d.as_secs());
         Ok(Accepted {
@@ -195,6 +225,18 @@ impl commscraft_srv_ldap::Gssapi for KerberosInitiator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SRV-SR-47: `require` needs the mechanism's confirmation; `verify` takes an unbound
+    /// context (a wrong binding already fails inside GSSAPI).
+    #[test]
+    fn a_required_binding_needs_the_bound_flag() {
+        let integ = CtxFlags::GSS_C_INTEG_FLAG.bits();
+        assert!(binding_ok(integ | CHANNEL_BOUND, true, true).is_ok());
+        assert!(binding_ok(integ, true, true).is_err());
+        assert!(binding_ok(integ | CHANNEL_BOUND, false, true).is_err());
+        assert!(binding_ok(integ, true, false).is_ok());
+        assert!(binding_ok(integ, false, false).is_ok());
+    }
 
     #[test]
     fn unusable_names_are_refused_before_gssapi_is_called() {
