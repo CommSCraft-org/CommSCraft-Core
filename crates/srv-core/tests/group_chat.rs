@@ -139,6 +139,7 @@ fn session(
             policy: Policy::default(),
             ntlm_legacy: false,
             transport: commscraft_register::Transport::Tls,
+            auth: commscraft_register::AuthPolicy::default(),
         },
         Password::new(String::new()),
         ClientRng(seed),

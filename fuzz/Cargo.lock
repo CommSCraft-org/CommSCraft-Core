@@ -187,8 +187,8 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "commscraft-conf"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 dependencies = [
  "commscraft-presence",
  "commscraft-sip-msg",
@@ -197,13 +197,13 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ice"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 
 [[package]]
 name = "commscraft-ntlm"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 dependencies = [
  "hmac",
  "md-5",
@@ -214,8 +214,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-presence"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-xml",
@@ -251,21 +251,21 @@ dependencies = [
 
 [[package]]
 name = "commscraft-sip-identity"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "commscraft-sip-msg"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 
 [[package]]
 name = "commscraft-sipae"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 dependencies = [
  "commscraft-ntlm",
  "commscraft-sip-msg",
@@ -459,8 +459,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-stun"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 dependencies = [
  "commscraft-ice",
  "hmac",
@@ -472,8 +472,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-xml"
-version = "1.9.0"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.0#98e99e59149d46f440f312a93446dd529eb98213"
+version = "1.9.2"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.2#d758f1aff96676b20cdf1a4b7be3acadf62dba98"
 
 [[package]]
 name = "const-oid"

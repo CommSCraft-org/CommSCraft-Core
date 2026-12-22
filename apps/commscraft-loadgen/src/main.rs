@@ -408,6 +408,7 @@ async fn connection(
             policy: commscraft_sipae::Policy::default(),
             ntlm_legacy: false,
             transport: commscraft_register::Transport::Tls,
+            auth: commscraft_register::AuthPolicy::default(),
         },
         Password::new(a.password.to_string()),
         OsRandom,
