@@ -303,7 +303,13 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   source (no amplification at scale); loopback sources (the node's own A/V MCU) are exempt. The relay never sends to loopback, unspecified,
   multicast, broadcast, link-local or IPv4-mapped addresses, to the node's own service ports
   or to configured `deny` networks (in Kubernetes the chart puts the pod and service networks
-  there), and only from the relay address of the peer's family (IPv6 relay addresses only
+  there), nor to IPv6 forms that carry an IPv4 address a translator would reach
+  (IPv4-compatible `::/96`, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4 `2002::/16`). The
+  policy is checked once more for every packet at the one place that sends to peers, whichever
+  method chose the peer (MS-TURN Send and active destination, RFC 8656 Send indication and
+  ChannelData, hand-over inside the relay): RFC 8656 permissions are per IP, so a port is
+  checked per packet. A host firewall rule on the relay ports is the documented second layer
+  (`deploy/README.md`). It sends only from the relay address of the peer's family (IPv6 relay addresses only
   with `address6`, global or unique local, for MS-Version 4 clients); a peer's packets
   reach the client only after the client sent to its IP (address-restricted). Limits:
   allocations in all and per user (the token's identity hash), permissions per allocation,

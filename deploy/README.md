@@ -180,6 +180,27 @@ Clients behind NAT or firewalls send audio and video through the relay
    and let the server certificate name the relay's `host`.
 4. After the restart: `sudo -u commscraft commscraft-server --check-relay
    /etc/commscraft-server/config.toml` must print `relay ok: …`.
+5. Egress in the host firewall as a second layer, independent of the program (SRV-SR-25): the
+   relay sends to peers only from its relay `ports`, so drop those packets towards networks
+   no client media may reach – management, storage, the database, other servers' service
+   networks. Example for nftables with the service user `commscraft` and documentation
+   networks (replace them with your own; keep the networks clients and edges use):
+
+   ```
+   table inet commscraft_relay_egress {
+     set internal4 { type ipv4_addr; flags interval; elements = { 10.20.0.0/16, 172.16.0.0/12 } }
+     set internal6 { type ipv6_addr; flags interval; elements = { fd00:20::/32 } }
+     chain out {
+       type filter hook output priority 0; policy accept;
+       meta skuid "commscraft" udp sport 49152-65535 ip daddr @internal4 counter drop
+       meta skuid "commscraft" udp sport 49152-65535 ip6 daddr @internal6 counter drop
+     }
+   }
+   ```
+
+   Put the same networks into `deny`, so the relay refuses them itself and audits
+   `relay-peer-denied`; the firewall's counters show what got past the program (none
+   expected).
 
 Kubernetes/OpenShift: `relay.enabled: true` in the Helm values and a secret with `relay.key`
 (`kubectl create secret generic commscraft-relay --from-file=relay.key`); each pod gets a
