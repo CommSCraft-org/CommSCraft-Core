@@ -14,9 +14,19 @@
 //!   expires; the client opens a new one with a fresh token.
 //! - The provider's key set comes from its metadata (`<issuer>/.well-known/openid-configuration`,
 //!   [RFC 8414] §5, pp. 11–12; the `issuer` in it must be identical, §3.3) over HTTPS with the
-//!   configured trust anchors; refreshed every 15 minutes, every minute after a failure. Until a
-//!   key set is loaded, every token fails (fail closed).
+//!   configured trust anchors; refreshed every `jwks_refresh_seconds` (default 15 minutes), every
+//!   minute after a failure, and at once (at most every 10 s) when a token names a key the set
+//!   does not have ([OIDC Core] §10.1): a key the provider starts to use takes effect within
+//!   10 s. The token that named it is refused; the client takes a new one at its next attempt.
+//!   Until a key set is loaded, every token fails (fail closed).
+//! - SRV-SR-42: a key set older than `jwks_max_age_seconds` (the provider has not answered for
+//!   that long) is no longer used – every token fails until the next successful fetch. Keys in
+//!   `denied_key_ids`, or denied by an administrator (`POST /v1/oidc/keys/invalidate`), are
+//!   never used; an invalidation without key IDs drops the whole set and fetches it again at
+//!   once. The age of the set, its keys and the fetch failures are exported as metrics, and a
+//!   set older than twice the refresh interval is warned about.
 //!
+//! [OIDC Core]: https://openid.net/specs/openid-connect-core-1_0.html
 //! [RFC 6455]: https://www.rfc-editor.org/rfc/rfc6455
 //! [RFC 6750]: https://www.rfc-editor.org/rfc/rfc6750
 //! [RFC 8414]: https://www.rfc-editor.org/rfc/rfc8414
@@ -40,8 +50,26 @@ pub const REPLAY_ENTRIES: usize = 100_000;
 /// Largest metadata or key set document fetched, and the time a fetch may take.
 const MAX_DOCUMENT: usize = 64 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-const REFRESH: Duration = Duration::from_secs(15 * 60);
 const RETRY: Duration = Duration::from_secs(60);
+/// The least time between two fetches asked for by tokens naming unknown keys.
+const UNKNOWN_KEY_GAP: Duration = Duration::from_secs(10);
+
+/// The key set in use and when it was fetched.
+#[derive(Default)]
+struct Keys {
+    set: Arc<token::Jwks>,
+    fetched: Option<u64>,
+}
+
+/// SRV-SR-42: the state of the key set for metrics and warnings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyState {
+    pub keys: usize,
+    /// Seconds since the last successful fetch (none: never).
+    pub age: Option<u64>,
+    /// Too old to be used: every token is refused.
+    pub expired: bool,
+}
 
 /// An authenticated WebSocket connection: the SIP address and the token's expiry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,8 +101,18 @@ pub struct Verifier {
     /// The `https` form of the WebSocket URL (the `htu` of the proofs at our own listener).
     htu: Option<String>,
     require: bool,
-    jwks: RwLock<Arc<token::Jwks>>,
+    jwks: RwLock<Keys>,
     replay: Mutex<token::ReplayCache>,
+    /// SRV-SR-42.
+    max_age: u64,
+    denied: RwLock<std::collections::BTreeSet<String>>,
+    /// A token named a key the set does not have: fetch again (at most once a minute).
+    pub unknown_key: tokio::sync::Notify,
+    /// An administrator asked for a fetch now.
+    pub fetch_now: tokio::sync::Notify,
+    /// Fetches that failed, and invalidations by an administrator.
+    pub fetch_failures: std::sync::atomic::AtomicU64,
+    pub invalidations: std::sync::atomic::AtomicU64,
 }
 
 /// The `https` form of a `wss` URL (RFC 6455 §3).
@@ -99,14 +137,66 @@ impl Verifier {
             policy,
             htu: websocket_url.map(https_form),
             require: cfg.require,
-            jwks: RwLock::new(Arc::new(token::Jwks::default())),
+            jwks: RwLock::new(Keys::default()),
             replay: Mutex::new(token::ReplayCache::new(REPLAY_ENTRIES)),
+            max_age: cfg.jwks_max_age_seconds,
+            denied: RwLock::new(cfg.denied_key_ids.iter().cloned().collect()),
+            unknown_key: tokio::sync::Notify::new(),
+            fetch_now: tokio::sync::Notify::new(),
+            fetch_failures: std::sync::atomic::AtomicU64::new(0),
+            invalidations: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
-    pub fn set_jwks(&self, jwks: token::Jwks) {
+    /// A key set fetched at `now`; denied keys are left out (a key without an ID is kept: a
+    /// denial names IDs).
+    /// Returns the keys left out.
+    pub fn set_jwks(&self, mut jwks: token::Jwks, now: u64) -> usize {
+        let all = jwks.keys.len();
+        if let Ok(d) = self.denied.read() {
+            jwks.keys
+                .retain(|k| k.kid.as_ref().is_none_or(|id| !d.contains(id)));
+        }
         if let Ok(mut j) = self.jwks.write() {
-            *j = Arc::new(jwks);
+            *j = Keys {
+                set: Arc::new(jwks),
+                fetched: Some(now),
+            };
+        }
+        all.saturating_sub(self.key_state(now).keys)
+    }
+
+    /// SRV-SR-42, emergency: the keys `kids` are never used again (until a restart, unless
+    /// configured); without IDs the whole set goes. Either way a fetch follows at once.
+    pub fn invalidate(&self, kids: &[String]) {
+        self.invalidations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut d) = self.denied.write() {
+            d.extend(kids.iter().cloned());
+        }
+        if let Ok(mut j) = self.jwks.write() {
+            if kids.is_empty() {
+                *j = Keys::default();
+            } else if let Ok(d) = self.denied.read() {
+                let mut set = (*j.set).clone();
+                set.keys
+                    .retain(|k| k.kid.as_ref().is_none_or(|id| !d.contains(id)));
+                j.set = Arc::new(set);
+            }
+        }
+        self.fetch_now.notify_one();
+    }
+
+    /// The key set's state at `now`.
+    pub fn key_state(&self, now: u64) -> KeyState {
+        let Ok(j) = self.jwks.read() else {
+            return KeyState::default();
+        };
+        let age = j.fetched.map(|t| now.saturating_sub(t));
+        KeyState {
+            keys: j.set.keys.len(),
+            age,
+            expired: age.is_none_or(|a| a > self.max_age),
         }
     }
 
@@ -190,10 +280,20 @@ impl Verifier {
         let jwks = self
             .jwks
             .read()
-            .map(|j| j.clone())
-            .map_err(|_| refuse("invalid_token", "key set unavailable".into()))?;
-        let t = token::access_token(at, &jwks, &self.policy, now)
-            .map_err(|e| refuse("invalid_token", format!("access token: {e:?}")))?;
+            .map_err(|_| refuse("invalid_token", "key set unavailable".into()))
+            .and_then(|j| match j.fetched {
+                // SRV-SR-42: too old a key set is not used (the provider may have revoked keys).
+                Some(t) if now.saturating_sub(t) <= self.max_age => Ok(j.set.clone()),
+                Some(_) => Err(refuse("invalid_token", "key set too old".into())),
+                None => Err(refuse("invalid_token", "no key set".into())),
+            })?;
+        let t = token::access_token(at, &jwks, &self.policy, now).map_err(|e| {
+            // A key the set does not have: the provider may have rotated.
+            if e == token::Error::NoKey {
+                self.unknown_key.notify_one();
+            }
+            refuse("invalid_token", format!("access token: {e:?}"))
+        })?;
         let req = token::Request {
             method,
             uri: htu,
@@ -239,23 +339,55 @@ pub async fn refresh(verifier: Arc<Verifier>, cfg: Oidc) {
             return;
         }
     };
+    let every = Duration::from_secs(cfg.jwks_refresh_seconds);
     loop {
+        let fetched_at = tokio::time::Instant::now();
         let wait = match load(&cfg, &tls).await {
             Ok(jwks) => {
+                let all = jwks.keys.len();
+                let denied = verifier.set_jwks(jwks, crate::server::now());
                 audit::info(&format!(
-                    "oidc: {} signing keys of {} loaded",
-                    jwks.keys.len(),
+                    "oidc: {} signing keys of {} loaded ({denied} of them denied)",
+                    all.saturating_sub(denied),
                     cfg.issuer
                 ));
-                verifier.set_jwks(jwks);
-                REFRESH
+                every
             }
             Err(e) => {
-                audit::warn(&format!("oidc: key set of {} not loaded: {e}", cfg.issuer));
+                verifier
+                    .fetch_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let st = verifier.key_state(crate::server::now());
+                audit::warn(&format!(
+                    "oidc: key set of {} not loaded: {e}; {}",
+                    cfg.issuer,
+                    stale_note(st, cfg.jwks_refresh_seconds)
+                ));
                 RETRY
             }
         };
-        tokio::time::sleep(wait).await;
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = verifier.fetch_now.notified() => {}
+            () = verifier.unknown_key.notified() => {
+                // An unknown key: fetch again ([OIDC Core] §10.1), at most every 10 s.
+                tokio::time::sleep_until(fetched_at + UNKNOWN_KEY_GAP).await;
+            }
+        }
+    }
+}
+
+/// SRV-SR-42: how stale the key set in use is, for the log.
+fn stale_note(st: KeyState, refresh: u64) -> String {
+    match st.age {
+        None => "no key set: no token is accepted".to_string(),
+        Some(_) if st.expired => {
+            "the key set in use is too old: no token is accepted (fail closed)".to_string()
+        }
+        Some(a) if a > refresh.saturating_mul(2) => {
+            format!("the key set in use is {a} s old (warning)")
+        }
+        Some(a) => format!("the key set in use is {a} s old"),
     }
 }
 

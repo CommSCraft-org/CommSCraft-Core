@@ -473,6 +473,33 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - HTTP: headers within 10 s, a connection within 60 s.
   - Messages are bounded in size before they are buffered (SRV-SR-07). A partial message is
     bounded in time by the 32 s deadline until sign-in, and by the idle timer after it.
+- **SRV-SR-42** Freshness and emergency invalidation of the identity provider's keys
+  (SRV-SR-31).
+  - Fetching: every `oidc.jwks_refresh_seconds` (default 15 min), every minute after a
+    failure, and at once when a token names a key the set does not have (at most every 10 s;
+    OpenID Connect Core 1.0 §10.1). A key the provider starts to use therefore takes effect
+    within 10 s. The token that named it is refused, and the client takes a new one at its next
+    attempt. Providers that publish new keys before they use them cause no refusal.
+  - Maximum age: a key set older than `oidc.jwks_max_age_seconds` (default 6 h, at most 7 days)
+    is not used, and every token is refused until the next successful fetch (fail closed).
+    - Trade-off: a provider outage shorter than the maximum age does not stop sign-ins with
+      tokens. A key the provider withdraws during the outage stays usable for at most that
+      long.
+    - Signed-in connections are not affected: they end with their token (SRV-SR-31).
+    - MS-SIPAE sign-in, where configured, keeps working.
+  - Emergency: an administrator with the role `system` invalidates keys with
+    `POST /v1/oidc/keys/invalidate` (`{"kids": [...]}`; none named: the whole set) and fetches
+    at once with `POST /v1/oidc/keys/refresh`.
+    - Named keys stay refused even when the provider still publishes them, until a restart;
+      `oidc.denied_key_ids` keeps them refused across restarts.
+    - Both actions are audited (`admin-oidc-keys`); the request is answered with 202.
+  - Telemetry:
+    - `commscraft_oidc_keys`, `commscraft_oidc_keys_age_seconds` and
+      `commscraft_oidc_keys_expired` show the key set;
+    - `commscraft_oidc_fetch_failures` and `commscraft_oidc_invalidations` count failures and
+      invalidations;
+    - a failed fetch logs the age of the set in use, with a warning once it is older than
+      twice the refresh interval.
   - Shutdown and draining end every connection within these deadlines.
   - (BSI IT-Grundschutz APP.3.2/NET.1.1, NIST SP 800-53 SC-5/SC-10/AC-12, IEC 62443-3-3 SR 7.1,
     CIS IG3 Control 13, ISO/IEC 27001 A.8.20.)

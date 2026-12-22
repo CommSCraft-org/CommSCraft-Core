@@ -679,7 +679,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             .min(cfg.limits.max_connections),
         cfg.limits.max_unauthenticated_per_source,
     );
-    let (adm, st) = (admission.clone(), shared.status.clone());
+    let (adm, st, keys) = (admission.clone(), shared.status.clone(), oidc.clone());
     tokio::spawn(async move {
         let mut t = tokio::time::interval(Duration::from_secs(1));
         loop {
@@ -688,6 +688,15 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 s.unauthenticated_connections = adm.waiting() as u64;
                 s.counters.unauthenticated_refused = adm.refused.load(Ordering::Relaxed);
                 s.counters.write_stalls = WRITE_STALLS.load(Ordering::Relaxed);
+                // SRV-SR-42: the provider's key set.
+                if let Some(v) = &keys {
+                    let k = v.key_state(now());
+                    s.oidc_keys = k.keys as u64;
+                    s.oidc_keys_age_seconds = k.age.unwrap_or(0);
+                    s.oidc_keys_expired = k.expired;
+                    s.counters.oidc_fetch_failures = v.fetch_failures.load(Ordering::Relaxed);
+                    s.counters.oidc_invalidations = v.invalidations.load(Ordering::Relaxed);
+                }
             }
             if ticker.send(ToCore::Tick).await.is_err() {
                 return;

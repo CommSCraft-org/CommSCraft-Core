@@ -38,7 +38,8 @@ const USAGE: &str =
     "usage: commscraft-server-admin [--url URL] [--ca FILE] [--cert FILE] [--key FILE] [--connect HOST:PORT] \
 status | metrics | users | user-put <sip> <principal> [--disabled] | user-delete <sip> | rooms | \
 room-put <guid> <domain> <name> [--description TEXT] [--auditorium] [--open] [--disabled] \
-[--members SIP,...] [--managers SIP,...] [--presenters SIP,...] | room-delete <guid>";
+[--members SIP,...] [--managers SIP,...] [--presenters SIP,...] | room-delete <guid> | \
+oidc-refresh | oidc-invalidate [<kid> ...]";
 
 /// The body of `room-put`.
 fn room_body(domain: &str, name: &str, rest: &[&str]) -> Result<serde_json::Value, String> {
@@ -150,6 +151,13 @@ fn request(command: &[String]) -> Result<(&'static str, String, Vec<u8>), String
             room_body(domain, name, rest)?.to_string().into_bytes(),
         ),
         ["room-delete", guid] => ("DELETE", format!("/v1/rooms/{}", segment(guid)), Vec::new()),
+        // SRV-SR-42: the provider's key set (role system).
+        ["oidc-refresh"] => ("POST", "/v1/oidc/keys/refresh".into(), Vec::new()),
+        ["oidc-invalidate", kids @ ..] => (
+            "POST",
+            "/v1/oidc/keys/invalidate".into(),
+            serde_json::json!({ "kids": kids }).to_string().into_bytes(),
+        ),
         _ => return Err(USAGE.into()),
     })
 }
@@ -357,6 +365,19 @@ mod tests {
         let (m, p, _) = request(&s(&["room-delete", "../x"])).unwrap();
         assert_eq!(m, "DELETE");
         assert_eq!(p, "/v1/rooms/..%2Fx", "the slash is escaped");
+    }
+
+    #[test]
+    fn oidc_commands_map_to_requests() {
+        assert_eq!(
+            request(&s(&["oidc-refresh"])).unwrap(),
+            ("POST", "/v1/oidc/keys/refresh".to_string(), Vec::new())
+        );
+        let (m, p, b) = request(&s(&["oidc-invalidate", "k1", "k2"])).unwrap();
+        assert_eq!((m, p.as_str()), ("POST", "/v1/oidc/keys/invalidate"));
+        assert_eq!(String::from_utf8(b).unwrap(), r#"{"kids":["k1","k2"]}"#);
+        let (_, _, b) = request(&s(&["oidc-invalidate"])).unwrap();
+        assert_eq!(String::from_utf8(b).unwrap(), r#"{"kids":[]}"#);
     }
 
     #[test]
