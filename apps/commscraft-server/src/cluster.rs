@@ -147,8 +147,150 @@ fn identity(cert: &Path, key: &Path) -> Result<Identity, String> {
     Ok((chain, key))
 }
 
+/// The node identity for both directions, replaced while the node runs when its files change
+/// (SRV-SR-37: a per-workload certificate renewed in place, e.g. by a CSI driver). New
+/// connections use the current identity; established ones keep theirs.
+#[derive(Debug)]
+pub struct NodeIdentity {
+    current: std::sync::RwLock<Arc<rustls::sign::CertifiedKey>>,
+    /// The bytes of the certificate and key files the current identity came from.
+    files: Mutex<(Vec<u8>, Vec<u8>)>,
+    /// The cluster CA a renewed certificate must chain to (fixed for the process).
+    roots: Arc<RootCertStore>,
+}
+
+impl NodeIdentity {
+    fn get(&self) -> Arc<rustls::sign::CertifiedKey> {
+        match self.current.read() {
+            Ok(g) => g.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+}
+
+impl rustls::server::ResolvesServerCert for NodeIdentity {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.get())
+    }
+}
+
+impl rustls::client::ResolvesClientCert for NodeIdentity {
+    fn resolve(
+        &self,
+        _: &[&[u8]],
+        _: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.get())
+    }
+    fn has_certs(&self) -> bool {
+        true
+    }
+}
+
+/// Loads the node certificate and key: the certificate must be valid now, chain to the
+/// cluster CA for client and server use, name `node` and match the key.
+fn certified(
+    cert: &Path,
+    key: &Path,
+    node: &str,
+    provider: &rustls::crypto::CryptoProvider,
+    roots: &RootCertStore,
+) -> Result<rustls::sign::CertifiedKey, String> {
+    let (chain, key_der) = identity(cert, key)?;
+    let Some(ee) = chain.first() else {
+        return Err(format!("{}: no certificate", cert.display()));
+    };
+    if !certificate_names(ee, node) {
+        return Err(format!("{}: does not name node {node}", cert.display()));
+    }
+    let ee_cert =
+        webpki::EndEntityCert::try_from(ee).map_err(|e| format!("{}: {e}", cert.display()))?;
+    let at = rustls::pki_types::UnixTime::now();
+    let intermediates = chain.get(1..).unwrap_or_default();
+    for usage in [
+        webpki::KeyUsage::server_auth(),
+        webpki::KeyUsage::client_auth(),
+    ] {
+        ee_cert
+            .verify_for_usage(
+                provider.signature_verification_algorithms.all,
+                &roots.roots,
+                intermediates,
+                at,
+                usage,
+                None,
+                None,
+            )
+            .map_err(|e| format!("{}: {e}", cert.display()))?;
+    }
+    let signer = provider
+        .key_provider
+        .load_private_key(key_der)
+        .map_err(|e| format!("{}: {e}", key.display()))?;
+    let ck = rustls::sign::CertifiedKey::new(chain, signer);
+    ck.keys_match()
+        .map_err(|e| format!("{}: {e}", cert.display()))?;
+    Ok(ck)
+}
+
+fn read_files(cert: &Path, key: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
+    Some((std::fs::read(cert).ok()?, std::fs::read(key).ok()?))
+}
+
+/// How often the node certificate files are checked for a renewal.
+const IDENTITY_CHECK: Duration = Duration::from_secs(30);
+
+/// Checks the files: a changed, valid identity replaces the current one (audited); an invalid
+/// one is refused and the current one stays (a warning). `true`: replaced.
+pub fn refresh_identity(cfg: &Cluster, id: &NodeIdentity) -> bool {
+    let Some(files) = read_files(&cfg.certificate, &cfg.private_key) else {
+        return false;
+    };
+    let Ok(mut seen) = id.files.lock() else {
+        return false;
+    };
+    if *seen == files {
+        return false;
+    }
+    match certified(
+        &cfg.certificate,
+        &cfg.private_key,
+        &cfg.node,
+        &crate::tls::provider(),
+        &id.roots,
+    ) {
+        Ok(ck) => {
+            match id.current.write() {
+                Ok(mut g) => *g = Arc::new(ck),
+                Err(p) => *p.into_inner() = Arc::new(ck),
+            }
+            *seen = files;
+            audit::info(&format!(
+                "cluster: node certificate of {} renewed from {}",
+                cfg.node,
+                cfg.certificate.display()
+            ));
+            true
+        }
+        Err(e) => {
+            // Not taken again until the files change once more.
+            *seen = files;
+            audit::warn(&format!(
+                "cluster: renewed node certificate refused, the current one stays: {e}"
+            ));
+            false
+        }
+    }
+}
+
+/// TLS for both directions and the node identity that [`refresh_identity`] renews.
+type NodeTls = (Arc<ServerConfig>, Arc<ClientConfig>, Arc<NodeIdentity>);
+
 /// TLS for both directions: our node certificate, peers only from the cluster CA.
-pub fn tls(cfg: &Cluster) -> Result<(Arc<ServerConfig>, Arc<ClientConfig>), String> {
+pub fn tls_with(cfg: &Cluster) -> Result<NodeTls, String> {
     let provider = Arc::new(crate::tls::provider());
     let roots = Arc::new(roots(&cfg.ca)?);
     let versions: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
@@ -158,20 +300,30 @@ pub fn tls(cfg: &Cluster) -> Result<(Arc<ServerConfig>, Arc<ClientConfig>), Stri
     )
     .build()
     .map_err(|e| format!("{}: {e}", cfg.ca.display()))?;
-    let (chain, key) = identity(&cfg.certificate, &cfg.private_key)?;
+    let files = read_files(&cfg.certificate, &cfg.private_key).unwrap_or_default();
+    let ck = certified(
+        &cfg.certificate,
+        &cfg.private_key,
+        &cfg.node,
+        &provider,
+        &roots,
+    )?;
+    let id = Arc::new(NodeIdentity {
+        current: std::sync::RwLock::new(Arc::new(ck)),
+        files: Mutex::new(files),
+        roots: roots.clone(),
+    });
     let server = ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
         .map_err(|e| e.to_string())?
         .with_client_cert_verifier(verifier)
-        .with_single_cert(chain.clone(), key.clone_key())
-        .map_err(|e| format!("{}: {e}", cfg.certificate.display()))?;
+        .with_cert_resolver(id.clone());
     let client = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| format!("{}: {e}", cfg.certificate.display()))?;
-    Ok((Arc::new(server), Arc::new(client)))
+        .with_client_cert_resolver(id.clone());
+    Ok((Arc::new(server), Arc::new(client), id))
 }
 
 /// Does `cert` name `node` as a DNS name? (The chain was already checked by rustls.)
@@ -214,7 +366,19 @@ pub async fn start(
         core,
         current: Mutex::new(HashMap::new()),
     });
-    let (server, client) = tls(&cfg)?;
+    let (server, client, id) = tls_with(&cfg)?;
+    {
+        let cfg = cfg.clone();
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(IDENTITY_CHECK);
+            t.tick().await;
+            loop {
+                t.tick().await;
+                let (cfg, id) = (cfg.clone(), id.clone());
+                let _ = tokio::task::spawn_blocking(move || refresh_identity(&cfg, &id)).await;
+            }
+        });
+    }
     let listener = TcpListener::bind(cfg.listen)
         .await
         .map_err(|e| format!("cluster {}: {e}", cfg.listen))?;
@@ -658,6 +822,68 @@ mod tests {
             home_a.elsewhere(&aor).as_deref(),
             Some("sip:fe02.example.org:5061;transport=tls")
         );
+    }
+
+    /// SRV-SR-37: a renewed node certificate is taken while the node runs (new handshakes use
+    /// it, mutual TLS keeps working); one for another node, from another CA or not matching the
+    /// key is refused and the current one stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewed_node_certificate_is_taken_and_a_wrong_one_refused() {
+        let dir = std::env::temp_dir().join(format!("cc-renew-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |cert: &str, key: &str| {
+            std::fs::copy(data(cert), dir.join("tls.crt")).unwrap();
+            std::fs::copy(data(key), dir.join("tls.key")).unwrap();
+        };
+        put("renew-fe01-a.pem", "renew-fe01-a-key.pem");
+        let ports = [("fe01", free_port()), ("fe02", free_port())];
+        let mut c1 = config("fe01", &ports);
+        c1.ca = data("renew-ca.pem");
+        c1.certificate = dir.join("tls.crt");
+        c1.private_key = dir.join("tls.key");
+        let mut c2 = config("fe02", &ports);
+        c2.ca = data("renew-ca.pem");
+        c2.certificate = data("renew-fe02.pem");
+        c2.private_key = data("renew-fe02-key.pem");
+        let (server, _, id) = tls_with(&c1).unwrap();
+        let der = |f: &str| CertificateDer::from_pem_file(data(f)).unwrap();
+        let current = |id: &NodeIdentity| id.get().cert.first().unwrap().clone();
+        assert_eq!(current(&id), der("renew-fe01-a.pem"));
+        assert!(!refresh_identity(&c1, &id), "unchanged files");
+        // Wrong node, wrong CA, key of another certificate: refused, A stays.
+        for (cert, key) in [
+            ("renew-fe02.pem", "renew-fe02-key.pem"),
+            ("cluster-rogue.pem", "cluster-rogue-key.pem"),
+            ("renew-fe01-b.pem", "renew-fe01-a-key.pem"),
+        ] {
+            put(cert, key);
+            assert!(!refresh_identity(&c1, &id), "{cert}");
+            assert_eq!(current(&id), der("renew-fe01-a.pem"));
+        }
+        // The renewal: B is taken.
+        put("renew-fe01-b.pem", "renew-fe01-b-key.pem");
+        assert!(refresh_identity(&c1, &id));
+        assert_eq!(current(&id), der("renew-fe01-b.pem"));
+        // fe02 connects to fe01 with mutual TLS and sees B.
+        let listener = TcpListener::bind(c1.listen).await.unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        let accept = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let s = acceptor.accept(tcp).await.unwrap();
+            s.get_ref().1.peer_certificates().unwrap()[0].clone()
+        });
+        let (_, client, _) = tls_with(&c2).unwrap();
+        let tcp = TcpStream::connect(c1.listen).await.unwrap();
+        let s = tokio_rustls::TlsConnector::from(client)
+            .connect(ServerName::try_from("fe01").unwrap(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.get_ref().1.peer_certificates().unwrap()[0],
+            der("renew-fe01-b.pem")
+        );
+        assert_eq!(accept.await.unwrap(), der("renew-fe02.pem"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

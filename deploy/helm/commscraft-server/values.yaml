@@ -42,6 +42,23 @@ cluster:
   handOverPerSecond: 20
   # The pod gets drainSeconds + 30 s to stop (terminationGracePeriodSeconds).
   drainSeconds: 60
+  # The node identity for mutual TLS between the nodes (SRV-SR-37).
+  #   csi:          every pod gets its own key and certificate from the cert-manager CSI driver
+  #                 (csi.cert-manager.io): the key is made for the pod on its Kubernetes node,
+  #                 kept in memory, never in a Secret; the certificate names the pod (= node
+  #                 id) and is renewed in place – the server takes it without a restart.
+  #   sharedSecret: the former layout, one Secret with every node's key in every pod
+  #                 (secrets.clusterTls). Only for a migration: needs allowSharedKeys: true.
+  identity: csi
+  csi:
+    # A cert-manager issuer that signs the node certificates (a CA issuer of its own for the
+    # cluster, not the one for the SIP certificate). SelfSigned issuers do not work here.
+    issuerName: commscraft-cluster-ca
+    issuerKind: Issuer
+    issuerGroup: cert-manager.io
+    duration: 720h
+    renewBefore: 240h
+  allowSharedKeys: false
 
 health:
   port: 8444
@@ -50,7 +67,8 @@ health:
 secrets:
   # kubernetes.io/tls: tls.crt, tls.key – the SIP certificate (every node's SIP name inside).
   sipTls: commscraft-sip-tls
-  # ca.crt and, per node, <pod name>.pem and <pod name>.key (node id as DNS name).
+  # cluster.identity sharedSecret only: ca.crt and, per node, <pod name>.pem and
+  # <pod name>.key (node id as DNS name).
   clusterTls: commscraft-cluster-tls
   # server.keytab (sip/<fqdn> and HTTP/<web host>) and krb5.conf.
   kerberos: commscraft-kerberos
@@ -100,7 +118,9 @@ state:
   storageClass: ""
 
 # Kubernetes: the state volume must be writable, e.g. {fsGroup: 1001}. OpenShift assigns
-# fsGroup itself (restricted-v2): leave empty there.
+# fsGroup itself (restricted-v2): leave empty there. With cluster.identity csi the node key
+# is readable for runAsGroup (set it, e.g. {fsGroup: 1001, runAsGroup: 1001}; the image's
+# group otherwise).
 podSecurityContext: {}
 
 resources:

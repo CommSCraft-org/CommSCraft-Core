@@ -330,6 +330,17 @@ at least `drain_seconds` plus a few seconds before it kills the process (systemd
 `TimeoutStopSec`, Kubernetes `terminationGracePeriodSeconds`). Open the cluster port only
 between the nodes.
 
+**Node certificates are renewed in place.** Every 30 s a node checks its certificate and key
+files. A changed certificate is taken for new connections without a restart, as long as it:
+- names the node id;
+- chains to the cluster CA for server and client use;
+- matches the key.
+
+Otherwise the node refuses it with a warning and keeps the current certificate. Established
+connections keep theirs. The CA itself is read once at start: to change the CA, first give
+every node a CA file with the old and the new CA, then restart the nodes one by one. After
+that, issue the new node certificates and finally drop the old CA (one more rolling restart).
+
 ## Containers (Docker, Podman, Kubernetes, OpenShift)
 
 **Image.** `tools/image.sh [tag]` (as root, docker or podman) builds
@@ -367,9 +378,39 @@ database has no network listener: only the server container shares its socket vo
 per entry of `nodes`, the pod name is the node id (`--node $(POD_NAME)` picks it from the one
 configuration the chart generates). Each node gets its own SIP service (LoadBalancer or
 NodePort) for the address in its redirects; Autodiscover and the web services sit behind one
-service (OpenShift: passthrough route). Secrets are created beforehand: the SIP certificate
-(every node's SIP name in it), the cluster CA with one certificate and key per pod
-(`<pod name>.pem`, `.key`, the pod name as DNS name), the keytab with `krb5.conf`, the
+service (OpenShift: passthrough route).
+
+**Node identities in Kubernetes** (`cluster.identity`):
+- **`csi`** (default) gives every pod a private key of its own through the
+  [cert-manager CSI driver](https://cert-manager.io/docs/usage/csi-driver/)
+  (`csi.cert-manager.io`).
+  - The key is made for the pod on its Kubernetes node and kept in memory. It is never stored
+    in a Secret, and no other pod can read it.
+  - The certificate (ECDSA P-384, valid for server and client use) names the pod, which is the
+    node id. It is signed by the issuer in `cluster.csi.issuerName`: a CA issuer of its own for
+    the cluster, not a SelfSigned one.
+  - It is renewed `renewBefore` ahead of expiry and taken without a restart.
+  - Needs cert-manager and its CSI driver in the cluster
+    (`helm upgrade --install cert-manager-csi-driver oci://quay.io/jetstack/charts/cert-manager-csi-driver -n cert-manager`).
+- **`sharedSecret`** is the former layout: one Secret with every pod's key, mounted in every
+  pod. The chart refuses it unless `cluster.allowSharedKeys: true`, which is meant for a
+  migration only.
+
+**Migration from `sharedSecret` to `csi`:**
+1. Create the issuer from the existing cluster CA (a `CA` issuer with the CA's key in its own
+   Secret in the release namespace), so that old and new certificates share the CA.
+2. Upgrade the release with `cluster.identity: csi`. The rolling update replaces one pod at a
+   time; old and new pods trust each other through the common CA.
+3. Delete the old Secret `secrets.clusterTls` and its copies.
+
+A new CA instead needs the CA change described under "Cluster" first.
+
+**Secrets created beforehand:**
+- the SIP certificate (every node's SIP name in it);
+- with `sharedSecret` only, the cluster CA with one certificate and key per pod
+  (`<pod name>.pem`, `.key`, the pod name as DNS name);
+- the keytab with `krb5.conf`;
+- the
 CA of the database, and for persistent chat the key (`secrets.chatKey`, file `chat.key`,
 mounted at `/etc/commscraft-server/chat`), and for the admin API the CA of the administrators'
 client certificates (`secrets.adminCa`, file `ca.pem`, mounted at

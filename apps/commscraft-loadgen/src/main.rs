@@ -268,6 +268,8 @@ struct Progress {
     watched: bool,
     status_set: bool,
     im_sent: bool,
+    /// The IM of the previous endpoint arrived.
+    im_got: bool,
     seen_busy: std::collections::HashSet<usize>,
     /// When the registration was lost (ms since start), until the next one.
     lost_at: Option<u64>,
@@ -512,10 +514,26 @@ async fn connection(
                             .and_then(|t| t.parse::<u64>().ok())
                         {
                             let d = shared.ms().saturating_sub(sent);
+                            pr.im_got = true;
                             shared.record(|s| s.im.push(d));
                         }
                     }
-                    _ => {}
+                    other => {
+                        // LOADGEN_DEBUG: conversations that failed or ended (lost IMs).
+                        if std::env::var_os("LOADGEN_DEBUG").is_some() {
+                            let t = format!("{other:?}");
+                            if ["Fail", "Ended", "Declin", "Error", "Closed"]
+                                .iter()
+                                .any(|w| t.contains(w))
+                            {
+                                eprintln!(
+                                    "DEBUG {i} at {} event {}",
+                                    to.host,
+                                    t.chars().take(300).collect::<String>()
+                                );
+                            }
+                        }
+                    }
                 },
             }
         }
@@ -551,6 +569,13 @@ async fn connection(
             continue;
         }
         if now >= end_at {
+            if !pr.im_got && std::env::var_os("LOADGEN_DEBUG").is_some() {
+                eprintln!(
+                    "DEBUG {i} at {} got no IM from {}",
+                    to.host,
+                    (i + a.count - 1) % a.count
+                );
+            }
             if pr.seen_busy.len() < a.watch {
                 if std::env::var_os("LOADGEN_DEBUG").is_some() {
                     let miss: Vec<usize> = (1..=a.watch)
