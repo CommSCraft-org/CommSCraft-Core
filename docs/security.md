@@ -525,6 +525,40 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Without a store (a single node) the node's own cache is the check.
   - Telemetry: `commscraft_dpop_proofs_stored`, `commscraft_dpop_pool_replays` and
     `commscraft_dpop_claim_failures`.
+- **SRV-SR-44** Four-eyes principle for listed administrator changes (SRV-SR-11).
+  - Catalogue: `admin.dual_control`. Default: changes of users (`PUT`/`DELETE /v1/users/…`)
+    and rooms (`PUT`/`DELETE /v1/rooms/…`). The emergency actions on the provider's keys
+    (`oidc`, SRV-SR-42) can be added; they are left out by default because they must be fast
+    and only take access away.
+  - Workflow:
+    - A change of the catalogue is stored in the shared store and answered with 202, an
+      approval ID (128 random bits) and when it expires. It does not take effect.
+    - A second administrator with the change's role approves it
+      (`POST /v1/approvals/<id>/approve`). Only then is it carried out, as the requester's
+      change and with the same checks as a direct one.
+    - `GET /v1/approvals` (role `read`) shows what waits, with the full request.
+    - `POST /v1/approvals/<id>/reject`: another administrator with the role rejects it, or the
+      requester withdraws it.
+  - Refused, and recorded with the reason:
+    - approval by the requester (`self`);
+    - approval by an administrator without the change's role (`role`);
+    - approval after `admin.approval_ttl_seconds` (default 1 h, 300 … 86 400 s; `expired`).
+  - Identities: every administrator needs a name and a certificate of their own. Each role
+    of the catalogue needs none or at least two administrators; otherwise the server does not
+    start.
+  - Atomicity: a decision takes the stored change with one `DELETE … RETURNING`. Of two
+    administrators who decide at once, one gets it (409 for the other), on any node of the pool.
+  - Budget: at most 1000 changes wait in the pool (429 beyond), each request at most 64 KiB.
+    Expired ones are removed.
+  - Audit (SRV-SR-29): `admin-approval-requested`, `-granted`, `-rejected` and `-refused`,
+    besides the change's own record.
+  - `dual_control = []` turns the principle off. That is a deviation, to be documented by the
+    operator.
+  - Frameworks (documented):
+    - BSI IT-Grundschutz ORP.4.A24 and OPS.1.1.2.A17 (both H);
+    - NIST SP 800-53 AC-3(2) and CM-5(4) Dual Authorization, and AC-5 Separation of Duties.
+  - Frameworks (inference, still to be checked against the texts): IEC 62443-3-3 SR 2.1 RE 4
+    (dual approval), ISO/IEC 27001:2022 A.5.3, ENS op.acc.3.
   - Shutdown and draining end every connection within these deadlines.
   - (BSI IT-Grundschutz APP.3.2/NET.1.1, NIST SP 800-53 SC-5/SC-10/AC-12, IEC 62443-3-3 SR 7.1,
     CIS IG3 Control 13, ISO/IEC 27001 A.8.20.)

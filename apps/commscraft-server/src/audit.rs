@@ -423,6 +423,62 @@ pub fn admin(a: &commscraft_srv_web::admin::AdminAudit, peer: SocketAddr) {
                 ("peer", peer),
             ],
         ),
+        AdminAudit::ApprovalRequested {
+            admin,
+            id,
+            area,
+            method,
+            path,
+        } => line(
+            "audit",
+            &[
+                ("event", "admin-approval-requested".into()),
+                ("admin", admin.clone()),
+                ("approval", id.clone()),
+                ("area", (*area).into()),
+                ("method", method.clone()),
+                ("path", path.clone()),
+                ("peer", peer),
+            ],
+        ),
+        AdminAudit::ApprovalGranted {
+            admin,
+            requester,
+            id,
+        } => line(
+            "audit",
+            &[
+                ("event", "admin-approval-granted".into()),
+                ("admin", admin.clone()),
+                ("requester", requester.clone()),
+                ("approval", id.clone()),
+                ("peer", peer),
+            ],
+        ),
+        AdminAudit::ApprovalRejected {
+            admin,
+            requester,
+            id,
+        } => line(
+            "audit",
+            &[
+                ("event", "admin-approval-rejected".into()),
+                ("admin", admin.clone()),
+                ("requester", requester.clone()),
+                ("approval", id.clone()),
+                ("peer", peer),
+            ],
+        ),
+        AdminAudit::ApprovalRefused { admin, id, why } => line(
+            "audit",
+            &[
+                ("event", "admin-approval-refused".into()),
+                ("admin", admin.clone()),
+                ("approval", id.clone()),
+                ("why", (*why).into()),
+                ("peer", peer),
+            ],
+        ),
         AdminAudit::OidcKeys {
             admin,
             action,

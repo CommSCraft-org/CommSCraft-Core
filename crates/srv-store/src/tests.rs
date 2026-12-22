@@ -829,3 +829,55 @@ fn a_proof_is_claimed_once_until_it_expires() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
 }
+
+/// SRV-SR-44: changes to approve are stored, bounded, listed and taken once.
+#[test]
+fn approvals_are_stored_bounded_and_taken_once() {
+    let s = Store::open_sqlite(std::path::Path::new(":memory:")).unwrap();
+    let a = |id: &str, expires: u64| Approval {
+        id: id.repeat(32),
+        requester: "operator".into(),
+        area: "users".into(),
+        method: "PUT".into(),
+        path: "/v1/users/sip:bob@example.org".into(),
+        body: br#"{"principal":"bob@R"}"#.to_vec(),
+        created: 10,
+        expires,
+    };
+    block_on(async {
+        assert!(s.put_approval(&a("1", 100), 10, 2).await.unwrap());
+        assert!(s.put_approval(&a("2", 20), 10, 2).await.unwrap());
+        assert!(
+            !s.put_approval(&a("3", 100), 10, 2).await.unwrap(),
+            "two wait already"
+        );
+        assert!(
+            s.put_approval(&a("3", 100), 21, 2).await.unwrap(),
+            "the expired one went"
+        );
+        let ids: Vec<String> = s
+            .approvals()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|x| x.id)
+            .collect();
+        assert_eq!(ids, vec!["1".repeat(32), "3".repeat(32)]);
+        assert_eq!(
+            s.take_approval(&"1".repeat(32)).await.unwrap(),
+            Some(a("1", 100))
+        );
+        assert_eq!(
+            s.take_approval(&"1".repeat(32)).await.unwrap(),
+            None,
+            "taken once"
+        );
+        assert!(s.take_approval("1' OR '1'='1").await.is_err());
+        let mut bad = a("4", 100);
+        bad.id = "X".repeat(32);
+        assert!(s.put_approval(&bad, 10, 9).await.is_err());
+        bad = a("4", 100);
+        bad.body = vec![b'x'; 64 * 1024 + 1];
+        assert!(s.put_approval(&bad, 10, 9).await.is_err());
+    });
+}

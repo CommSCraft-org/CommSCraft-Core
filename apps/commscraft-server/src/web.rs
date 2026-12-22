@@ -558,6 +558,17 @@ async fn admin_request(
     status.schema_version = store.schema_version().await.unwrap_or(0);
     status.store = store.kind().into();
     let domains = shared.cfg.domains();
+    // SRV-SR-44.
+    let dual = shared
+        .cfg
+        .admin
+        .as_ref()
+        .map(|a| a.dual_control.clone())
+        .unwrap_or_default();
+    let mut new_id = [0u8; 16];
+    if getrandom::fill(&mut new_id).is_err() {
+        return commscraft_srv_web::Response::error(503, "no randomness");
+    }
     let cx = admin::Context {
         admins,
         domains: &domains,
@@ -565,8 +576,19 @@ async fn admin_request(
         status,
         now: crate::server::now(),
         oidc: shared.oidc.get().is_some(),
+        dual_control: &dual,
+        approval_ttl: shared
+            .cfg
+            .admin
+            .as_ref()
+            .map_or(3600, |a| a.approval_ttl_seconds),
+        new_id,
     };
     let out = admin::handle(r, fingerprint, &cx).await;
+    // The decision on an approval first, then the change it let through.
+    if let Some(a) = &out.approval_audit {
+        audit::admin(a, peer);
+    }
     if let Some(a) = &out.audit {
         audit::admin(a, peer);
     }

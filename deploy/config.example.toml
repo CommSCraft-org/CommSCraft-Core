@@ -55,6 +55,9 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # name = "ops"
 # fingerprint = "<sha256 of the admin certificate, hex>"  # openssl x509 -in a.pem -outform der | sha256sum
 # roles = ["read", "users"]                               # read, users, system, chat
+# dual_control = ["users", "rooms"]    # default: these changes need a second administrator
+#                                      # with the same role (users, rooms, oidc; [] = off)
+# approval_ttl_seconds = 3600          # how long a change waits for approval (300..=86400)
 
 # Lync Autodiscover (MS-OCDISCWS). The certificate must also name
 # lyncdiscoverinternal.<domain> (and lyncdiscover.<domain>) of each domain; DNS points there.

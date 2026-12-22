@@ -472,6 +472,23 @@ commscraft-server-admin oidc-invalidate k1  # role system: never use key k1 (non
 # through an SSH tunnel: ssh -L 18443:127.0.0.1:8443 … and add --connect 127.0.0.1:18443
 ```
 
+Four-eyes principle (SRV-SR-44): changes of users and rooms (`admin.dual_control`, default
+`["users", "rooms"]`; `oidc` can be added) take effect only once a second administrator with
+the same role approves them. The first administrator's request is answered with 202 and an
+approval ID:
+
+```
+commscraft-server-admin user-put sip:bob@example.org bob@EXAMPLE.ORG   # 202 {"approval": "…"}
+commscraft-server-admin approvals                    # what waits, with the request
+commscraft-server-admin approve <id>                 # by another administrator: in effect
+commscraft-server-admin reject <id>                  # by another one, or withdrawn by the first
+```
+
+Approval by the requester and approval without the role are refused, and so is approval after
+`approval_ttl_seconds` (default 1 h). Every request, approval, rejection and refusal is in the
+audit log. A role named in `dual_control` needs at least two administrators, each with a
+certificate of their own (the server does not start otherwise).
+
 A change takes effect at the user's next authentication; existing security associations end
 when they expire. Every change and every refused request is in the audit log.
 

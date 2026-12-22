@@ -189,6 +189,32 @@ pub enum AdminAudit {
         admin: String,
         guid: String,
     },
+    /// SRV-SR-44: a change waits for a second administrator.
+    ApprovalRequested {
+        admin: String,
+        id: String,
+        area: &'static str,
+        method: String,
+        path: String,
+    },
+    /// A second administrator approved: the change follows (with its own record).
+    ApprovalGranted {
+        admin: String,
+        requester: String,
+        id: String,
+    },
+    /// Rejected by another administrator, or withdrawn by the requester.
+    ApprovalRejected {
+        admin: String,
+        requester: String,
+        id: String,
+    },
+    /// An approval that was not allowed: by the requester, without the role, or too late.
+    ApprovalRefused {
+        admin: String,
+        id: String,
+        why: &'static str,
+    },
     /// SRV-SR-42: a fetch of the key set, or keys invalidated (none named: all).
     OidcKeys {
         admin: String,
@@ -212,6 +238,11 @@ pub struct Context<'a> {
     pub now: u64,
     /// Whether `[oidc]` is configured (SRV-SR-42).
     pub oidc: bool,
+    /// SRV-SR-44: the changes that need a second administrator, how long they wait (seconds),
+    /// and 16 random bytes for the identifier of a new one.
+    pub dual_control: &'a [Area],
+    pub approval_ttl: u64,
+    pub new_id: [u8; 16],
 }
 
 pub struct Outcome {
@@ -223,7 +254,55 @@ pub struct Outcome {
     pub rooms: bool,
     /// SRV-SR-42: what to do with the provider's key set.
     pub oidc: Option<OidcAction>,
+    /// SRV-SR-44: the decision on an approval, logged besides the change's own record.
+    pub approval_audit: Option<AdminAudit>,
 }
+
+/// SRV-SR-44: the kinds of change that may need a second administrator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Area {
+    /// `PUT`/`DELETE /v1/users/…` (role `users`).
+    Users,
+    /// `PUT`/`DELETE /v1/rooms/…` (role `chat`).
+    Rooms,
+    /// `POST /v1/oidc/keys/…` (role `system`).
+    Oidc,
+}
+
+impl Area {
+    pub fn name(self) -> &'static str {
+        match self {
+            Area::Users => "users",
+            Area::Rooms => "rooms",
+            Area::Oidc => "oidc",
+        }
+    }
+    /// The role that makes and approves such changes.
+    pub fn role(self) -> Role {
+        match self {
+            Area::Users => Role::Users,
+            Area::Rooms => Role::Chat,
+            Area::Oidc => Role::System,
+        }
+    }
+    fn of(method: &str, path: &str) -> Option<Self> {
+        match (method, path) {
+            ("PUT" | "DELETE", p) if p.starts_with("/v1/users/") => Some(Area::Users),
+            ("PUT" | "DELETE", p) if p.starts_with("/v1/rooms/") => Some(Area::Rooms),
+            ("POST", OIDC_REFRESH | OIDC_INVALIDATE) => Some(Area::Oidc),
+            _ => None,
+        }
+    }
+    fn parse(name: &str) -> Option<Self> {
+        [Area::Users, Area::Rooms, Area::Oidc]
+            .into_iter()
+            .find(|a| a.name() == name)
+    }
+}
+
+/// SRV-SR-44: changes waiting at most, in the whole pool.
+pub const MAX_PENDING_APPROVALS: u64 = 1000;
 
 /// SRV-SR-42: an administrator's action on the OpenID Connect key set.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +329,13 @@ impl Outcome {
             reload: false,
             rooms: false,
             oidc: None,
+            approval_audit: None,
         }
+    }
+
+    fn with_approval(mut self, a: AdminAudit) -> Self {
+        self.approval_audit = Some(a);
+        self
     }
 }
 
@@ -333,6 +418,7 @@ async fn rooms(method: &str, path: &str, body: &[u8], admin: &str, cx: &Context<
                 reload: false,
                 rooms: true,
                 oidc: None,
+                approval_audit: None,
             },
             Ok(false) => Outcome::plain(Response::error(404, "no such room")),
             Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
@@ -386,6 +472,7 @@ async fn rooms(method: &str, path: &str, body: &[u8], admin: &str, cx: &Context<
             reload: false,
             rooms: true,
             oidc: None,
+            approval_audit: None,
         },
         Ok(false) => Outcome::plain(Response::error(409, "the name is taken in the domain")),
         Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
@@ -845,6 +932,7 @@ fn oidc_keys(path: &str, body: &[u8], admin: &str, cx: &Context<'_>) -> Outcome 
         reload: false,
         rooms: false,
         oidc: Some(action),
+        approval_audit: None,
     }
 }
 
@@ -874,6 +962,7 @@ pub fn handle_status(
             reload: false,
             rooms: false,
             oidc: None,
+            approval_audit: None,
         };
     }
     if req.path == "/metrics" {
@@ -893,8 +982,31 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
         .iter()
         .find(|a| a.fingerprint.eq_ignore_ascii_case(fingerprint));
     let method = req.method.to_ascii_uppercase();
+    let denied = |admin: Option<&Admin>| Outcome {
+        response: Response::error(403, "forbidden"),
+        audit: Some(AdminAudit::Denied {
+            admin: admin.map(|a| a.name.clone()),
+            method: method.clone(),
+            path: req.path.chars().take(200).collect(),
+        }),
+        reload: false,
+        rooms: false,
+        oidc: None,
+        approval_audit: None,
+    };
+    // SRV-SR-44: a decision on a waiting change; the role is that of the change.
+    if let (Some(rest), "POST") = (req.path.strip_prefix(APPROVALS_PREFIX), method.as_str()) {
+        let Some(admin) = admin else {
+            return denied(None);
+        };
+        return match rest.split_once('/') {
+            Some((id, "approve")) => approve(id, admin, cx).await,
+            Some((id, "reject")) => reject(id, admin, cx).await,
+            _ => Outcome::plain(Response::error(404, "not found")),
+        };
+    }
     let need = match (method.as_str(), req.path.as_str()) {
-        ("GET", "/v1/status" | "/metrics" | USERS | ROOMS) => Some(Role::Read),
+        ("GET", "/v1/status" | "/metrics" | USERS | ROOMS | APPROVALS) => Some(Role::Read),
         ("PUT" | "DELETE", p) if p.starts_with("/v1/users/") => Some(Role::Users),
         ("PUT" | "DELETE", p) if p.starts_with("/v1/rooms/") => Some(Role::Chat),
         ("POST", OIDC_REFRESH | OIDC_INVALIDATE) => Some(Role::System),
@@ -904,18 +1016,32 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
         return Outcome::plain(Response::error(404, "not found"));
     };
     let Some(admin) = admin.filter(|a| a.roles.contains(&need)) else {
-        return Outcome {
-            response: Response::error(403, "forbidden"),
-            audit: Some(AdminAudit::Denied {
-                admin: admin.map(|a| a.name.clone()),
-                method,
-                path: req.path.chars().take(200).collect(),
-            }),
-            reload: false,
-            rooms: false,
-            oidc: None,
-        };
+        return denied(admin);
     };
+    if method == "GET" && req.path == APPROVALS {
+        return list_approvals(cx).await;
+    }
+    // SRV-SR-44: a change of the catalogue waits for a second administrator.
+    if let Some(area) = Area::of(&method, &req.path).filter(|a| cx.dual_control.contains(a)) {
+        return request_approval(area, &method, req, admin, cx).await;
+    }
+    dispatch(&method, &req.path, &req.body, &admin.name, cx).await
+}
+
+/// Carries out a request an administrator with the needed role made (`admin`: their name).
+async fn dispatch(method: &str, path: &str, body: &[u8], admin: &str, cx: &Context<'_>) -> Outcome {
+    let req = Request {
+        method: method.to_string(),
+        path: path.to_string(),
+        body: body.to_vec(),
+        ..Request::default()
+    };
+    let admin = Admin {
+        name: admin.to_string(),
+        fingerprint: String::new(),
+        roles: Vec::new(),
+    };
+    let method = req.method.clone();
     match (method.as_str(), req.path.as_str()) {
         ("GET", "/v1/status") => Outcome::plain(Response::json(200, &serde_json::json!(cx.status))),
         ("POST", p @ (OIDC_REFRESH | OIDC_INVALIDATE)) => oidc_keys(p, &req.body, &admin.name, cx),
@@ -961,6 +1087,7 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
                         reload: true,
                         rooms: false,
                         oidc: None,
+                        approval_audit: None,
                     },
                     Ok(false) => Outcome::plain(Response::error(404, "no such user")),
                     Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
@@ -998,10 +1125,183 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
                     reload: true,
                     rooms: false,
                     oidc: None,
+                    approval_audit: None,
                 },
                 Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
             }
         }
+    }
+}
+
+const APPROVALS: &str = "/v1/approvals";
+const APPROVALS_PREFIX: &str = "/v1/approvals/";
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// SRV-SR-44: stores the change; 202 with its identifier and when it expires.
+async fn request_approval(
+    area: Area,
+    method: &str,
+    req: &Request,
+    admin: &Admin,
+    cx: &Context<'_>,
+) -> Outcome {
+    let a = commscraft_srv_store::Approval {
+        id: hex(&cx.new_id),
+        requester: admin.name.clone(),
+        area: area.name().to_string(),
+        method: method.to_string(),
+        path: req.path.clone(),
+        body: req.body.clone(),
+        created: cx.now,
+        expires: cx.now.saturating_add(cx.approval_ttl),
+    };
+    match cx
+        .store
+        .put_approval(&a, cx.now, MAX_PENDING_APPROVALS)
+        .await
+    {
+        Ok(true) => Outcome {
+            response: Response::json(
+                202,
+                &serde_json::json!({
+                    "approval": a.id, "expires": a.expires,
+                    "note": "waits for a second administrator with the same role",
+                }),
+            ),
+            audit: Some(AdminAudit::ApprovalRequested {
+                admin: a.requester,
+                id: a.id,
+                area: area.name(),
+                method: a.method,
+                path: a.path.chars().take(200).collect(),
+            }),
+            reload: false,
+            rooms: false,
+            oidc: None,
+            approval_audit: None,
+        },
+        Ok(false) => Outcome::plain(Response::error(429, "too many changes wait for approval")),
+        Err(commscraft_srv_store::Error::Invalid(_)) => {
+            Outcome::plain(Response::error(400, "request too large"))
+        }
+        Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+    }
+}
+
+/// SRV-SR-44: the changes waiting, with their request (an approver sees what they approve).
+async fn list_approvals(cx: &Context<'_>) -> Outcome {
+    match cx.store.approvals().await {
+        Ok(list) => {
+            let list: Vec<serde_json::Value> = list
+                .iter()
+                .filter(|a| a.expires >= cx.now)
+                .map(|a| {
+                    serde_json::json!({
+                        "id": a.id, "requester": a.requester, "area": a.area,
+                        "method": a.method, "path": a.path,
+                        "body": String::from_utf8_lossy(&a.body),
+                        "created": a.created, "expires": a.expires,
+                    })
+                })
+                .collect();
+            Outcome::plain(Response::json(
+                200,
+                &serde_json::json!({ "approvals": list }),
+            ))
+        }
+        Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+    }
+}
+
+/// The waiting change `id`, or the answer to give.
+async fn waiting(
+    id: &str,
+    cx: &Context<'_>,
+) -> Result<commscraft_srv_store::Approval, Box<Outcome>> {
+    match cx.store.approvals().await {
+        Ok(list) => list
+            .into_iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| Box::new(Outcome::plain(Response::error(404, "no such approval")))),
+        Err(_) => Err(Box::new(Outcome::plain(Response::error(
+            503,
+            "store unavailable",
+        )))),
+    }
+}
+
+fn refused(status: u16, text: &str, admin: &Admin, id: &str, why: &'static str) -> Outcome {
+    Outcome::plain(Response::error(status, text)).with_approval(AdminAudit::ApprovalRefused {
+        admin: admin.name.clone(),
+        id: id.chars().take(64).collect(),
+        why,
+    })
+}
+
+/// SRV-SR-44: a second administrator with the change's role approves: the change is carried
+/// out as the requester's, and both are recorded.
+async fn approve(id: &str, admin: &Admin, cx: &Context<'_>) -> Outcome {
+    let a = match waiting(id, cx).await {
+        Ok(a) => a,
+        Err(o) => return *o,
+    };
+    let Some(area) = Area::parse(&a.area) else {
+        return Outcome::plain(Response::error(500, "unknown kind of change"));
+    };
+    if a.requester == admin.name {
+        return refused(
+            403,
+            "a change needs another administrator",
+            admin,
+            id,
+            "self",
+        );
+    }
+    if !admin.roles.contains(&area.role()) {
+        return refused(403, "forbidden", admin, id, "role");
+    }
+    if a.expires < cx.now {
+        let _ = cx.store.take_approval(id).await;
+        return refused(410, "the approval expired", admin, id, "expired");
+    }
+    // Of two who decide at once, one gets it.
+    let a = match cx.store.take_approval(id).await {
+        Ok(Some(a)) => a,
+        Ok(None) => return Outcome::plain(Response::error(409, "already decided")),
+        Err(_) => return Outcome::plain(Response::error(503, "store unavailable")),
+    };
+    dispatch(&a.method, &a.path, &a.body, &a.requester, cx)
+        .await
+        .with_approval(AdminAudit::ApprovalGranted {
+            admin: admin.name.clone(),
+            requester: a.requester,
+            id: a.id,
+        })
+}
+
+/// SRV-SR-44: the requester withdraws, or another administrator with the role rejects.
+async fn reject(id: &str, admin: &Admin, cx: &Context<'_>) -> Outcome {
+    let a = match waiting(id, cx).await {
+        Ok(a) => a,
+        Err(o) => return *o,
+    };
+    let may = a.requester == admin.name
+        || Area::parse(&a.area).is_some_and(|x| admin.roles.contains(&x.role()));
+    if !may {
+        return refused(403, "forbidden", admin, id, "role");
+    }
+    match cx.store.take_approval(id).await {
+        Ok(Some(a)) => Outcome::plain(Response::json(200, &serde_json::json!({"rejected": a.id})))
+            .with_approval(AdminAudit::ApprovalRejected {
+                admin: admin.name.clone(),
+                requester: a.requester,
+                id: a.id,
+            }),
+        Ok(None) => Outcome::plain(Response::error(409, "already decided")),
+        Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
     }
 }
 
@@ -1041,6 +1341,127 @@ mod tests {
         ]
     }
 
+    /// SRV-SR-44: a change of the catalogue waits for a second administrator with the same
+    /// role; self-approval, approval without the role and late approval are refused and
+    /// recorded; rejection and withdrawal end it; each decision is taken once.
+    #[test]
+    fn changes_of_the_catalogue_need_a_second_administrator() {
+        run(async {
+            let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+            let mut admins = admins();
+            admins.push(Admin {
+                name: "operator2".into(),
+                fingerprint: "b2".repeat(32),
+                roles: vec![Role::Read, Role::Users],
+            });
+            let domains = vec!["example.org".to_string()];
+            let mut cx = Context {
+                admins: &admins,
+                domains: &domains,
+                store: &store,
+                status: Status::default(),
+                now: 1_000,
+                oidc: false,
+                dual_control: &[Area::Users],
+                approval_ttl: 3600,
+                new_id: [1; 16],
+            };
+            let (op, op2, reader) = ("bb".repeat(32), "b2".repeat(32), "aa".repeat(32));
+            let put = req(
+                "PUT",
+                "/v1/users/sip:bob@example.org",
+                r#"{"principal":"bob@EXAMPLE.ORG"}"#,
+            );
+            let o = handle(&put, &op, &cx).await;
+            assert_eq!(o.response.status, 202);
+            assert!(!o.reload);
+            assert!(
+                matches!(&o.audit, Some(AdminAudit::ApprovalRequested { admin, area: "users", .. }) if admin == "operator")
+            );
+            assert!(store.users().await.unwrap().is_empty(), "not yet in effect");
+            let id = "01".repeat(16);
+            let o = handle(&req("GET", "/v1/approvals", ""), &reader, &cx).await;
+            assert_eq!(body(&o)["approvals"][0]["id"], id.as_str());
+            assert_eq!(body(&o)["approvals"][0]["requester"], "operator");
+            let decide =
+                |what: &str, id: &str| req("POST", &format!("/v1/approvals/{id}/{what}"), "");
+            // The requester and an administrator without the role may not approve.
+            for (fp, why) in [(&op, "self"), (&reader, "role")] {
+                let o = handle(&decide("approve", &id), fp, &cx).await;
+                assert_eq!(o.response.status, 403);
+                assert!(
+                    matches!(&o.approval_audit, Some(AdminAudit::ApprovalRefused { why: w, .. }) if *w == why)
+                );
+            }
+            let o = handle(&decide("approve", &id), &"ff".repeat(32), &cx).await;
+            assert!(matches!(
+                o.audit,
+                Some(AdminAudit::Denied { admin: None, .. })
+            ));
+            assert!(store.users().await.unwrap().is_empty());
+            // A second administrator with the role: in effect, as the requester's change.
+            let o = handle(&decide("approve", &id), &op2, &cx).await;
+            assert_eq!(o.response.status, 200);
+            assert!(o.reload);
+            assert!(
+                matches!(&o.audit, Some(AdminAudit::UserPut { admin, .. }) if admin == "operator")
+            );
+            assert!(
+                matches!(&o.approval_audit, Some(AdminAudit::ApprovalGranted { admin, requester, .. }) if admin == "operator2" && requester == "operator")
+            );
+            assert_eq!(store.users().await.unwrap().len(), 1);
+            assert_eq!(
+                handle(&decide("approve", &id), &op2, &cx)
+                    .await
+                    .response
+                    .status,
+                404
+            );
+            // Too late: refused, and gone.
+            cx.new_id = [2; 16];
+            let del = req("DELETE", "/v1/users/sip:bob@example.org", "");
+            assert_eq!(handle(&del, &op, &cx).await.response.status, 202);
+            let late = "02".repeat(16);
+            cx.now += 3601;
+            let o = handle(&decide("approve", &late), &op2, &cx).await;
+            assert_eq!(o.response.status, 410);
+            assert!(matches!(
+                &o.approval_audit,
+                Some(AdminAudit::ApprovalRefused { why: "expired", .. })
+            ));
+            assert_eq!(
+                handle(&decide("approve", &late), &op2, &cx)
+                    .await
+                    .response
+                    .status,
+                404
+            );
+            assert_eq!(
+                store.users().await.unwrap().len(),
+                1,
+                "the late deletion did not happen"
+            );
+            // Rejected by another administrator with the role; withdrawn by the requester.
+            for (n, by, status) in [(3u8, &reader, 403), (3, &op2, 200), (4, &op, 200)] {
+                cx.new_id = [n; 16];
+                let _ = handle(&del, &op, &cx).await;
+                let id = format!("{n:02x}").repeat(16);
+                let o = handle(&decide("reject", &id), by, &cx).await;
+                assert_eq!(o.response.status, status);
+            }
+            assert!(handle(&req("GET", "/v1/approvals", ""), &reader, &cx)
+                .await
+                .response
+                .body
+                .windows(4)
+                .all(|w| w != b"\"id\""));
+            assert_eq!(store.users().await.unwrap().len(), 1);
+            // Changes outside the catalogue take effect at once.
+            cx.dual_control = &[];
+            assert_eq!(handle(&del, &op, &cx).await.response.status, 204);
+        });
+    }
+
     /// SRV-SR-42: fetching or invalidating the provider's keys needs the system role; without
     /// `[oidc]` there is nothing to do; key IDs are checked; every action is audited.
     #[test]
@@ -1056,6 +1477,9 @@ mod tests {
                 status: Status::default(),
                 now: 1,
                 oidc: true,
+                dual_control: &[],
+                approval_ttl: 3600,
+                new_id: [0; 16],
             };
             let sec = "5e".repeat(32);
             for fp in ["aa".repeat(32), "bb".repeat(32), "dd".repeat(32)] {
@@ -1133,6 +1557,9 @@ mod tests {
                 status: Status::default(),
                 now: 1,
                 oidc: false,
+                dual_control: &[],
+                approval_ttl: 3600,
+                new_id: [0; 16],
             };
             let put = req(
                 "PUT",
@@ -1191,6 +1618,9 @@ mod tests {
                 status: Status::default(),
                 now: 1,
                 oidc: false,
+                dual_control: &[],
+                approval_ttl: 3600,
+                new_id: [0; 16],
             };
             let op = "bb".repeat(32);
             for (path, body) in [
@@ -1239,6 +1669,9 @@ mod tests {
                 status: Status::default(),
                 now: 1_800_000_000,
                 oidc: false,
+                dual_control: &[],
+                approval_ttl: 3600,
+                new_id: [0; 16],
             };
             let path = "/v1/rooms/AAAAAAAA-bbbb-cccc-dddd-eeeeeeeeeeee";
             let put = r#"{"domain":"Example.org","name":" Team ","managers":["sip:Alice@example.org"],
@@ -1327,6 +1760,9 @@ mod tests {
                 status,
                 now: 1,
                 oidc: false,
+                dual_control: &[],
+                approval_ttl: 3600,
+                new_id: [0; 16],
             };
             let o = handle(&req("GET", "/metrics", ""), &"aa".repeat(32), &cx).await;
             let text = String::from_utf8(o.response.body).unwrap();
