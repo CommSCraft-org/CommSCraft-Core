@@ -270,7 +270,7 @@ fn the_deregister_notify_stays_in_the_register_dialog() {
         "{text}"
     );
     for line in [
-        "Via: SIP/2.0/TLS cs01.example.test:5061;branch=z9hG4bKb1",
+        "Via: SIP/2.0/TLS cs01.example.test:5061;branch=z9hG4bKrgb1",
         "From: <sip:alice@example.test>;tag=t1",
         "To: <sip:alice@example.test>;tag=604168c9c0;epid=2ebb6f264f",
         "Call-ID: c7142b90",
