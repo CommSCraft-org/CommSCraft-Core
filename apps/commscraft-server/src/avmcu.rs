@@ -160,6 +160,9 @@ impl AvMedia for Av {
                     password: zeroize::Zeroizing::new(t.password.as_bytes().to_vec()),
                     ipv4_only: true,
                     rfc8656: r.rfc8656,
+                    // The MCU reaches its own relay over UDP on the same host; TURN over TLS is
+                    // for clients behind firewalls without UDP.
+                    tls: None,
                 })
             })
         };

@@ -175,6 +175,7 @@ fn client(lab: &Lab, identity: Option<commscraft_tlsdsk::Identity>) -> ClientReg
         policy: Policy::default(),
         ntlm_legacy: false,
         transport: commscraft_register::Transport::Tls,
+        auth: commscraft_register::AuthPolicy::default(),
     };
     ClientRegistrar::new(cfg, Password::new(String::new()), ClientRng(3))
         .unwrap()
