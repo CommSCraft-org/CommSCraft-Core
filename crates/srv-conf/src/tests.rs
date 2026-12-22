@@ -1773,3 +1773,79 @@ fn a_promotion_outlives_a_rejoin_and_others_keep_the_policy() {
     let (role, _) = granted(&mut e, BOB, "e2", "fb");
     assert_eq!(role, "attendee");
 }
+
+/// SRV-SR-36: a participant's Contact (chosen by the client) never becomes its identity. Mallory
+/// joins the chat with a Contact naming alice and without a GRUU, then with alice's GRUU: the
+/// others see her own address in Ms-Sender and in the roster. A GRUU of her own counts.
+#[test]
+fn the_sender_identity_comes_from_the_authenticated_user_only() {
+    const MALLORY: &str = "sip:mallory@example.test";
+    const ALICE_GRUU: &str =
+        "sip:alice@example.test;opaque=user:epid:0123456789abcdef0123456789abcdef;gruu";
+    let mut e = engine();
+    create_chat(&mut e);
+    join(&mut e, ALICE, "e1", "f1");
+    join(&mut e, MALLORY, "e9", "f9");
+    join_chat(&mut e, ALICE, "e1", "c1", true);
+    let mut m = request("INVITE", &chat(&e), MALLORY, "c9", None);
+    m.headers
+        .retain(|h| !h.name.eq_ignore_ascii_case("Contact"));
+    m.push_header("Contact", &format!("<{ALICE_GRUU}>"));
+    m.push_header("Supported", "ms-sender");
+    m.push_header("Content-Type", "application/sdp");
+    m.body = b"v=0\r\nm=message 5060 sip null\r\na=accept-types:text/plain\r\n".to_vec();
+    let t = e.target(&chat(&e)).unwrap();
+    // A GRUU of somebody else is not taken either.
+    let forged = Requester {
+        aor: MALLORY,
+        epid: "e9",
+        gruu: Some(ALICE_GRUU),
+    };
+    let out = e.on_request(&t, &m, &forged, NOW, &mut Lcg(3));
+    assert_eq!(status(&out), 200, "{out:?}");
+    let tag = to_tag(reply_of(&out));
+    let mut msg = request("MESSAGE", &chat(&e), MALLORY, "c9", Some(&tag));
+    msg.push_header("Content-Type", "text/plain");
+    msg.body = b"Hallo".to_vec();
+    let out = e.on_request(&t, &msg, &who(MALLORY, "e9"), NOW, &mut Lcg(7));
+    assert_eq!(status(&out), 202);
+    let to_alice = forwarded(&out);
+    assert_eq!(to_alice.len(), 1);
+    assert_eq!(to_alice[0].0, ALICE);
+    assert_eq!(
+        to_alice[0].1.single("Ms-Sender").unwrap(),
+        Some(format!("<{MALLORY}>").as_str())
+    );
+    let roster = roster_of(&mut e, ALICE, "e1", "s1");
+    assert!(!roster.contains(ALICE_GRUU), "{roster}");
+    assert!(roster.contains(&format!("msci:endpoint-uri=\"{MALLORY}\"")));
+    // A GRUU of the user itself is its endpoint URI.
+    let own = "sip:mallory@example.test;opaque=user:epid:fedcba9876543210fedcba9876543210;gruu";
+    let who_own = Requester {
+        aor: MALLORY,
+        epid: "e8",
+        gruu: Some(own),
+    };
+    let (code, _) = {
+        let body = client::add_user_join(
+            3,
+            MALLORY,
+            &focus(&e),
+            "{11111111-2222-3333-4444-555555555555}",
+            client::Role::Attendee,
+        )
+        .unwrap();
+        let mut j = request("INVITE", &focus(&e), MALLORY, "f8", None);
+        j.push_header("Content-Type", c3p::CONTENT_TYPE);
+        j.body = body.into_bytes();
+        let t = e.target(&focus(&e)).unwrap();
+        let out = e.on_request(&t, &j, &who_own, NOW, &mut Lcg(2));
+        (status(&out), out)
+    };
+    assert_eq!(code, 200);
+    let roster = roster_of(&mut e, ALICE, "e1", "s2");
+    assert!(
+        roster.contains(&format!("msci:endpoint-uri=\"{own}\"")),
+        "{roster}"
+    );
+}

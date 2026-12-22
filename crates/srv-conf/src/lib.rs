@@ -392,6 +392,25 @@ struct ChatEp {
     user_agent: Option<String>,
 }
 
+/// SRV-SR-36: the URI a participant's endpoint stands for in rosters and in `Ms-Sender`. It
+/// comes from the authenticated identity only: the server's GRUU of the authenticated user
+/// (`<aor>;opaque=user:epid:<instance>;gruu`, the registrar's form) or else the user's address
+/// itself, never the client's Contact (a routing target the client chooses).
+fn endpoint_uri(who: &Requester<'_>) -> String {
+    who.gruu
+        .filter(|g| is_own_gruu(who.aor, g))
+        .unwrap_or(who.aor)
+        .to_string()
+}
+
+/// `g` is a GRUU of `aor` in the registrar's form with a 32-digit hex instance.
+fn is_own_gruu(aor: &str, g: &str) -> bool {
+    g.strip_prefix(aor)
+        .and_then(|r| r.strip_prefix(";opaque=user:epid:"))
+        .and_then(|r| r.strip_suffix(";gruu"))
+        .is_some_and(|i| i.len() == 32 && i.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 impl ChatEp {
     fn accepts(&self, media: &str) -> bool {
         self.formats.iter().any(|f| f == media || f == "*")
@@ -1000,7 +1019,7 @@ impl Conferencing {
         member.focus.push(FocusEp {
             entity: join.endpoint.clone(),
             epid: who.epid.to_string(),
-            gruu: who.gruu.unwrap_or(&contact).to_string(),
+            gruu: endpoint_uri(who),
             dlg: Dlg {
                 call_id,
                 remote_tag,
@@ -1683,7 +1702,7 @@ impl Conferencing {
         let ep = ChatEp {
             entity: guid(rng),
             epid: who.epid.to_string(),
-            gruu: who.gruu.unwrap_or(&contact).to_string(),
+            gruu: endpoint_uri(who),
             dlg: Dlg {
                 call_id,
                 remote_tag,

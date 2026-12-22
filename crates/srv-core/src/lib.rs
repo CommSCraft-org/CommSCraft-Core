@@ -570,6 +570,15 @@ impl Core {
         out
     }
 
+    /// SRV-SR-36: `conn` is the connection to the node where `uri` (a user or a room) is at
+    /// home. Without a cluster there are no node connections.
+    fn sent_by_home_of(&self, conn: ConnId, uri: &str) -> bool {
+        self.home
+            .as_ref()
+            .and_then(|h| h.home_conn(uri))
+            .is_some_and(|c| c == conn)
+    }
+
     /// A presence message from another node (SRV-SR-21: only on a node connection).
     pub fn on_cluster(
         &mut self,
@@ -639,6 +648,17 @@ impl Core {
                 out.extend(self.deliver(notifies, now, rng));
             }
             ClusterMsg::ChatPost(c) => {
+                // SRV-SR-36: only the author's home node vouches for the author.
+                if !self.sent_by_home_of(conn, &c.author) {
+                    out.push(Output::Audit(AuditEvent::Conference(
+                        conf::Audit::ChatRefused {
+                            aor: c.author,
+                            room: c.room,
+                            why: "chat from a node that is not the author's home",
+                        },
+                    )));
+                    return out;
+                }
                 let origin = c.origin;
                 let outs = self
                     .conferencing
@@ -646,6 +666,21 @@ impl Core {
                 out.extend(self.conf_out(outs, None, now, rng));
             }
             ClusterMsg::Chat(c) => {
+                // SRV-SR-36: an accepted chat comes only from the room's owner node.
+                let owner = self
+                    .conferencing
+                    .room_uri_of(&c.room)
+                    .is_some_and(|u| self.sent_by_home_of(conn, &u));
+                if !owner {
+                    out.push(Output::Audit(AuditEvent::Conference(
+                        conf::Audit::ChatRefused {
+                            aor: c.author,
+                            room: c.room,
+                            why: "chat from a node that does not own the room",
+                        },
+                    )));
+                    return out;
+                }
                 let origin = c.origin;
                 let outs = self
                     .conferencing
@@ -1056,7 +1091,9 @@ impl Core {
                 .as_ref()
                 .and_then(|f| Uri::parse(&f.uri))
                 .map(|u| u.aor);
-            if from_aor.as_deref() != Some(aor.as_str()) {
+            // SRV-SR-36: the asserting node must be the user's home node, and From names
+            // the asserted user.
+            if from_aor.as_deref() != Some(aor.as_str()) || !self.sent_by_home_of(conn, &aor) {
                 return Vec::new();
             }
             let epid = from
@@ -1064,10 +1101,21 @@ impl Core {
                 .and_then(|f| f.param("epid"))
                 .unwrap_or_default()
                 .to_string();
+            // The endpoint's GRUU from the authenticated user and the Contact's instance (the
+            // registrar's form, SRV-SR-36); the Contact URI itself only routes.
+            let gruu = msg
+                .name_addrs("Contact")
+                .ok()
+                .and_then(|c| c.into_iter().next())
+                .and_then(|c| {
+                    c.param("+sip.instance")
+                        .and_then(commscraft_srv_registrar::instance_key)
+                })
+                .map(|i| format!("{aor};opaque=user:epid:{i};gruu"));
             let who = conf::Requester {
                 aor: &aor,
                 epid: &epid,
-                gruu: None,
+                gruu: gruu.as_deref(),
             };
             let outs = self
                 .conferencing

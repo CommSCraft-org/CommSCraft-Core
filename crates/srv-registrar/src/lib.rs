@@ -189,7 +189,9 @@ fn unquote(s: &str) -> &str {
 }
 
 /// `urn:uuid:XXXX` → 32 lower-case hex digits; `None` if it is no UUID.
-fn instance_key(value: &str) -> Option<String> {
+/// The `+sip.instance` UUID of a Contact parameter: lower case hex without `urn:uuid:`, or
+/// `None` if it is no UUID.
+pub fn instance_key(value: &str) -> Option<String> {
     let v = unquote(value).trim_start_matches('<').trim_end_matches('>');
     let lower = v.to_ascii_lowercase();
     let u = lower.strip_prefix("urn:uuid:")?;
