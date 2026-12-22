@@ -185,7 +185,17 @@ Design (inference unless cited):
   (the client's form) for everyone else.
 - **Ending.** BYE from the client, failed media (BYE from us), the endpoint's sign-out, the
   user leaving the focus, ejection and the conference's end release the leg.
-
+- **Selective forwarding unit (SRV-SR-49).** A CommSCraft client at this server offers
+  `a=x-commscraft-sfu`, `a=cryptex` and the audio level extension (only where `media.sfu` is
+  announced). With `[media] sfu` the MCU answers them, and the leg's audio is then forwarded
+  rather than mixed ([RFC 7667] §3.7): the MCU still decodes every leg (for the mix of the
+  legs without the terms and for the dominant speaker), but to a leg on the terms it sends
+  the packets of the loudest three others unchanged under their SSRCs, re-protected with that
+  leg's keys and Cryptex; its own stream carries the mix of the legs without the terms. The
+  client decodes each source on its own and mixes locally – the base for volume per
+  participant and speaker attribution. Choice of speakers: running loudness from the RFC 6464
+  levels, a margin against flapping, muted legs never (inference, `srv-avmcu::sfu`). Video
+  through the unit (simulcast/SVC) and end-to-end encryption (SFrame, MLS) follow.
 
 | What | Bound |
 |---|---|
@@ -197,6 +207,7 @@ Design (inference unless cited):
 | Open deliveries | 10 000 (503 beyond) |
 | History | first 40 s, 32 messages, 256 KiB |
 | Sessions | focus 7200 s, IM MCU 600 s, each + 32 s; roster subscription 60–3600 s; A/V 90–7200 s if the client asks for a timer |
+| Forwarded speakers | 3 per conference at once; a leg keeps at most 16 packets per pass |
 | A/V legs | 200 per node (`[av].max_legs`, 503 beyond); A/V endpoints per user as focus endpoints (486) |
 | Meetings per organizer / per node | 200 (plus 1 static) / 100 000 |
 | Meeting lifetime | expiry at most 367 days ahead; deleted 1 day after expiry |
@@ -213,3 +224,5 @@ Design (inference unless cited):
    the clients.
 4. Lab test of scheduling with the CommSCraft GUI.
 5. Done: `join-url` and the Join Manager (see *Join links*).
+
+[RFC 7667]: https://www.rfc-editor.org/rfc/rfc7667

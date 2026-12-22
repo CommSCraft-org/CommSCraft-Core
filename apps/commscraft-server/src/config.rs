@@ -76,6 +76,10 @@ pub struct Media {
     /// Default on.
     #[serde(default = "yes")]
     pub turn_rfc8656: bool,
+    /// Conference audio through a selective forwarding unit for the clients that offer it
+    /// (Cryptex, audio level), announced in `/.well-known/commscraft` (SRV-SR-49). Default on.
+    #[serde(default = "yes")]
+    pub sfu: bool,
 }
 
 impl Default for Media {
@@ -83,6 +87,7 @@ impl Default for Media {
         Self {
             dtls_srtp: true,
             turn_rfc8656: true,
+            sfu: true,
         }
     }
 }

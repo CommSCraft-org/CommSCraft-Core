@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 
+pub mod sfu;
 pub mod video;
 
 /// Mean square energy of a frame (for the dominant speaker, `video`).
@@ -94,6 +95,9 @@ struct Leg {
     input: Option<Vec<i16>>,
     /// Its audio goes into the mix (media-ingress-filter "unblock").
     heard: bool,
+    /// On the forwarding unit's terms (`sfu`): it gets the others on its terms forwarded, so
+    /// its mix holds only the legs without them; its own audio stays in the others' mix.
+    forwarded: bool,
 }
 
 /// The mixers of all conferences of a node.
@@ -111,6 +115,7 @@ impl Mixer {
                 rate,
                 input: None,
                 heard: true,
+                forwarded: false,
             },
         );
     }
@@ -134,6 +139,13 @@ impl Mixer {
         }
     }
 
+    /// The leg is on the forwarding unit's terms (see [`sfu`]).
+    pub fn set_forwarded(&mut self, leg: u64) {
+        if let Some(l) = self.legs.get_mut(&leg) {
+            l.forwarded = true;
+        }
+    }
+
     /// The leg's received audio of this frame (at its rate).
     pub fn push(&mut self, leg: u64, pcm: &[i16]) {
         if let Some(l) = self.legs.get_mut(&leg) {
@@ -143,24 +155,36 @@ impl Mixer {
 
     /// The frame for every leg: the others of its conference, at its rate. Clears the inputs.
     pub fn mix(&mut self) -> Vec<(u64, Vec<i16>)> {
-        // Sum per conference, then minus one's own contribution.
+        // Sum per conference (all, and only the legs not forwarded), then minus one's own
+        // contribution.
         let mut sums: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+        let mut unforwarded: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
         for l in self.legs.values() {
             let s = sums
+                .entry(l.conference.as_str())
+                .or_insert_with(|| vec![0i32; FRAME]);
+            let u = unforwarded
                 .entry(l.conference.as_str())
                 .or_insert_with(|| vec![0i32; FRAME]);
             if let (true, Some(input)) = (l.heard, &l.input) {
                 for (a, &x) in s.iter_mut().zip(input.iter()) {
                     *a = a.saturating_add(i32::from(x));
                 }
+                if !l.forwarded {
+                    for (a, &x) in u.iter_mut().zip(input.iter()) {
+                        *a = a.saturating_add(i32::from(x));
+                    }
+                }
             }
         }
         let mut out = Vec::with_capacity(self.legs.len());
         for (&id, l) in &self.legs {
-            let Some(sum) = sums.get(l.conference.as_str()) else {
+            let table = if l.forwarded { &unforwarded } else { &sums };
+            let Some(sum) = table.get(l.conference.as_str()) else {
                 continue;
             };
-            let own = l.input.as_ref().filter(|_| l.heard);
+            // A forwarded leg is not in its own (unforwarded) sum.
+            let own = l.input.as_ref().filter(|_| l.heard && !l.forwarded);
             let frame: Vec<i16> = sum
                 .iter()
                 .enumerate()

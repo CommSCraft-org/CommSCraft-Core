@@ -1,6 +1,6 @@
 # Security model – CommsCraft Server
 
-Status: P0 draft, 2026-12-15. Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-22 (SRV-SR-49). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -581,6 +581,22 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - inference: IEC 62443-4-1 (SM, SVV and DM practices; the text is not at hand); CIS
       Controls v8.1 IG3 2, 7, 13, 16; NIS2 Art. 21 (2)(d)(e); EU Cyber Resilience Act Annex I
       part II (SBOM, vulnerability handling); DORA Art. 28.
+- **SRV-SR-49** Conference audio through the selective forwarding unit.
+  - Only for a client that offers our capability attribute, `a=cryptex` (RFC 9335) and the
+    RFC 6464 audio level together over SRTP; `[media] sfu` (default on) answers them and
+    announces `media.sfu` in `/.well-known/commscraft`. Other clients are mixed as before.
+  - SRTP is hop by hop: the unit decrypts a leg's packets, chooses the speakers by their
+    audio level and re-protects each chosen packet with every other leg's own keys, Cryptex
+    included, so levels and CSRCs are never in the clear on the path (RFC 6464 §5). Payload,
+    SSRC, sequence and timestamp stay; the payload type must be the receiving leg's, and a
+    packet is never sent under the receiving leg's own SSRC.
+  - At most three speakers per conference at once (`srv-avmcu::sfu`); a muted leg
+    (media-ingress-filter) is never forwarded; a chosen speaker keeps its place until another
+    is clearly louder. A leg keeps at most 16 packets between two passes of the media thread.
+  - A leg on the terms takes one source from its client; its mix holds only the legs without
+    the terms, so no voice reaches it twice.
+  - Trade-off (open): the unit sees the audio (no end-to-end encryption yet); SFrame with MLS
+    follows.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
