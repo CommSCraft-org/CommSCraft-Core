@@ -1098,7 +1098,10 @@ fn a_scheduled_meeting_is_created_listed_read_changed_and_deleted() {
         body_of(&out)
     );
     assert!(body_of(&out).contains("version=\"2\""));
-    let Persist::Replace { meeting, expected } = persisted(&out)[0] else {
+    let Persist::Replace {
+        meeting, expected, ..
+    } = persisted(&out)[0]
+    else {
         panic!("no replace");
     };
     assert_eq!((*expected, meeting.version), (1, 2));
@@ -1120,13 +1123,11 @@ fn a_scheduled_meeting_is_created_listed_read_changed_and_deleted() {
         NOW,
     );
     assert_eq!(c3p_answer(&out).code, client::Code::Success);
-    assert_eq!(
-        persisted(&out),
-        [&Persist::Delete {
-            organizer: ALICE.into(),
-            conference_id: MEETING.into()
-        }]
-    );
+    assert!(matches!(
+        persisted(&out).as_slice(),
+        [Persist::Delete { organizer, conference_id, previous: Some(_) }]
+            if organizer == ALICE && conference_id == MEETING
+    ));
     assert!(e.is_empty());
     let out = service(
         &mut e,
@@ -1446,7 +1447,8 @@ fn a_meeting_outlives_its_participants_until_it_expires() {
         persisted(&out),
         [&Persist::Delete {
             organizer: ALICE.into(),
-            conference_id: MEETING.into()
+            conference_id: MEETING.into(),
+            previous: None,
         }]
     );
     assert!(out.iter().any(|o| matches!(

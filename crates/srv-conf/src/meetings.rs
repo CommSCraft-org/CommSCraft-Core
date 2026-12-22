@@ -67,10 +67,12 @@ pub struct MeetingRecord {
 pub enum Persist {
     /// A new meeting (refused by the store if the Conference-Id is taken).
     Insert(Box<MeetingRecord>),
-    /// A changed meeting, only over the stored version `expected`.
+    /// A changed meeting, only over the stored version `expected` (`previous`: the meeting
+    /// before, restored if the store does not take the change, SRV-SR-38).
     Replace {
         meeting: Box<MeetingRecord>,
         expected: u32,
+        previous: Box<MeetingRecord>,
     },
     /// Somebody joined the inactive meeting (last-activate).
     Activated {
@@ -79,14 +81,34 @@ pub enum Persist {
         version: u32,
         at: u64,
     },
+    /// A deleted meeting; `previous` is set when its organizer deleted it (confirmed by the
+    /// store before the answer, SRV-SR-38) and empty when it expired.
     Delete {
         organizer: String,
         conference_id: String,
+        previous: Option<Box<MeetingRecord>>,
     },
     /// A persistent chat for the store (encrypted there, SRV-SR-16).
     Chat(Box<crate::pchat::ChatRecord>),
-    /// A room a manager changed (cmd:updatenode): stored, then announced to the other nodes.
-    Room(Box<crate::pchat::RoomRecord>),
+    /// A room a manager changed (cmd:updatenode): stored, then announced to the other nodes
+    /// (`previous`: the room before, restored if the store does not take the change).
+    Room {
+        room: Box<crate::pchat::RoomRecord>,
+        previous: Box<crate::pchat::RoomRecord>,
+    },
+}
+
+impl Persist {
+    /// SRV-SR-38: a change of access rules or meeting policy a user made. The answer to the
+    /// user waits until the store confirmed it; if the store does not take it, the user gets
+    /// a failure and [`Conferencing::revert`] restores the state before.
+    pub fn needs_confirmation(&self) -> bool {
+        match self {
+            Persist::Insert(_) | Persist::Replace { .. } | Persist::Room { .. } => true,
+            Persist::Delete { previous, .. } => previous.is_some(),
+            Persist::Activated { .. } | Persist::Chat(_) => false,
+        }
+    }
 }
 
 /// What a meeting keeps beyond the running conference: its provisioning.
@@ -774,6 +796,9 @@ impl Conferencing {
         let Some(conf) = self.conferences.get_mut(&k) else {
             return Answer::fail("conferenceDoesNotExist");
         };
+        let Some(previous) = conf.record() else {
+            return Answer::fail("conferenceDoesNotExist");
+        };
         let Some(s) = conf.meeting.as_deref_mut() else {
             return Answer::fail("conferenceDoesNotExist");
         };
@@ -815,6 +840,7 @@ impl Conferencing {
             Out::Persist(Persist::Replace {
                 meeting: Box::new(record),
                 expected: current,
+                previous: Box::new(previous),
             }),
             Out::Audit(Audit::Meeting {
                 organizer: organizer.to_string(),
@@ -846,12 +872,14 @@ impl Conferencing {
         }
         let persisted = conf.meeting.is_some();
         let (uri_id, conference_id) = (conf.id.clone(), conf.conference_id.clone());
+        let previous = conf.record().map(Box::new);
         let mut out = self.end(&k, "deleted by the organizer", rng);
         if persisted {
             self.remember_deleted(organizer, &conference_id, now);
             out.push(Out::Persist(Persist::Delete {
                 organizer: organizer.to_string(),
                 conference_id,
+                previous,
             }));
             out.push(Out::Audit(Audit::Meeting {
                 organizer: organizer.to_string(),
@@ -934,6 +962,7 @@ impl Conferencing {
                 out.push(Out::Persist(Persist::Delete {
                     organizer: c.organizer.clone(),
                     conference_id: c.conference_id.clone(),
+                    previous: None,
                 }));
                 out.push(Out::Audit(Audit::Meeting {
                     organizer: c.organizer,
@@ -951,6 +980,92 @@ impl Conferencing {
                 (organizer.to_string(), conference_id.to_ascii_lowercase()),
                 now,
             );
+        }
+    }
+
+    /// SRV-SR-38: the store did not take `change` (or did not answer in time): the state before
+    /// it comes back. A new meeting is gone again; a changed meeting gets its former
+    /// provisioning (a running conference keeps its options until it ends, as for any change);
+    /// a deleted meeting is provisioned again (inactive: its participants already left); a
+    /// changed room is restored. Audited.
+    pub fn revert(&mut self, change: &Persist) -> Vec<Out> {
+        let (who, what) = match change {
+            Persist::Insert(m) => {
+                if let Some(k) = self.find_id(&m.organizer, &m.conference_id) {
+                    if self.conferences.get(&k).is_some_and(|c| !c.is_active()) {
+                        self.conferences.remove(&k);
+                    } else if let Some(c) = self.conferences.get_mut(&k) {
+                        // Somebody joined in the meantime: it ends as an ad-hoc conference.
+                        c.meeting = None;
+                    }
+                }
+                (m.organizer.clone(), "meeting not stored: not created")
+            }
+            Persist::Replace { previous, .. } => {
+                self.restore_meeting(previous);
+                (
+                    previous.organizer.clone(),
+                    "meeting change not stored: undone",
+                )
+            }
+            Persist::Delete {
+                organizer,
+                conference_id,
+                previous: Some(previous),
+            } => {
+                self.deleted
+                    .remove(&(organizer.clone(), conference_id.to_ascii_lowercase()));
+                self.restore_meeting(previous);
+                (
+                    organizer.clone(),
+                    "meeting deletion not stored: provisioned again",
+                )
+            }
+            Persist::Room { previous, .. } => {
+                let records: Vec<crate::pchat::RoomRecord> = self
+                    .room_records()
+                    .into_iter()
+                    .map(|r| {
+                        if r.guid == previous.guid {
+                            (**previous).clone()
+                        } else {
+                            r
+                        }
+                    })
+                    .collect();
+                self.load_rooms(records);
+                (String::new(), "room change not stored: undone")
+            }
+            Persist::Delete { .. } | Persist::Activated { .. } | Persist::Chat(_) => {
+                return Vec::new()
+            }
+        };
+        vec![Out::Audit(Audit::NotStored { aor: who, what })]
+    }
+
+    /// Puts a stored meeting back: an inactive conference is replaced by it, a running one gets
+    /// its provisioning.
+    fn restore_meeting(&mut self, r: &MeetingRecord) {
+        let Some(fresh) =
+            Conference::from_record(r, self.cfg.join_url_base.as_deref(), self.cfg.av)
+        else {
+            return;
+        };
+        match self.find_id(&r.organizer, &r.conference_id) {
+            Some(k) if self.conferences.get(&k).is_some_and(|c| c.is_active()) => {
+                if let Some(c) = self.conferences.get_mut(&k) {
+                    c.meeting = fresh.meeting;
+                    c.preset = fresh.preset;
+                    c.subject = fresh.subject;
+                }
+            }
+            Some(k) => {
+                self.conferences.remove(&k);
+                self.conferences.insert(key(&r.organizer, &r.uri_id), fresh);
+            }
+            None => {
+                self.conferences.insert(key(&r.organizer, &r.uri_id), fresh);
+            }
         }
     }
 

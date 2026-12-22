@@ -220,6 +220,13 @@ fn failed(status: &Mutex<Status>) {
     }
 }
 
+/// Tells the core the store's outcome of a change with a ticket (SRV-SR-38).
+async fn confirm(core: &mpsc::Sender<ToCore>, ticket: Option<u64>, stored: bool) {
+    if let Some(t) = ticket {
+        let _ = core.send(ToCore::Persisted(t, stored)).await;
+    }
+}
+
 /// Applies one change; `false` with a log line if the store refused or failed. No subject,
 /// invitee or XML content is logged.
 pub async fn apply(store: &Store, p: Persist) -> bool {
@@ -228,7 +235,9 @@ pub async fn apply(store: &Store, p: Persist) -> bool {
             let (o, i) = (m.organizer.clone(), m.conference_id.clone());
             ("insert", o, i, store.insert_meeting(&to_store(*m)).await)
         }
-        Persist::Replace { meeting, expected } => {
+        Persist::Replace {
+            meeting, expected, ..
+        } => {
             let (o, i) = (meeting.organizer.clone(), meeting.conference_id.clone());
             let r = store.replace_meeting(&to_store(*meeting), expected).await;
             ("replace", o, i, r)
@@ -247,13 +256,14 @@ pub async fn apply(store: &Store, p: Persist) -> bool {
         Persist::Delete {
             organizer,
             conference_id,
+            ..
         } => {
             let r = store.delete_meeting(&organizer, &conference_id).await;
             // Already gone is fine (deleted by the node that was home before).
             ("delete", organizer, conference_id, r.map(|_| true))
         }
         // Chats and rooms are written by `run` (they need the key or a load after them).
-        Persist::Chat(_) | Persist::Room(_) => return false,
+        Persist::Chat(_) | Persist::Room { .. } => return false,
     };
     match result {
         Ok(true) => true,
@@ -275,17 +285,16 @@ pub async fn apply(store: &Store, p: Persist) -> bool {
 /// Work for the meetings task, in one queue so that a load reads the store only after every
 /// change made before it was written.
 pub enum Job {
-    Change(Persist),
+    /// A change in the order the core made it; with a ticket the outcome goes back to the core
+    /// (SRV-SR-38: the answer to the user waits for the commit).
+    Change(Persist, Option<u64>),
     /// Hand all stored meetings to the core (partition map epoch).
     Load(u64),
     /// Hand the persistent chat rooms to the core again: an administrator changed them here
     /// (`announce`: tell the other nodes) or on another node, or the partition map moved or a
     /// chat failed (`chats`: the recent chats too, so that a new owner of a room continues its
     /// chat IDs and a node that missed chats has them in the history).
-    Rooms {
-        announce: bool,
-        chats: bool,
-    },
+    Rooms { announce: bool, chats: bool },
     /// Delete the chats from before this time (retention).
     Purge(u64),
 }
@@ -302,12 +311,14 @@ pub async fn run(
     let mut chats_loaded = false;
     while let Some(job) = rx.recv().await {
         match job {
-            Job::Change(Persist::Chat(c)) => {
-                if !store_chat(&store, chat_key.as_deref(), *c).await {
+            Job::Change(Persist::Chat(c), ticket) => {
+                let stored = store_chat(&store, chat_key.as_deref(), *c).await;
+                if !stored {
                     chat_failed(&status, 1);
                 }
+                confirm(&core, ticket, stored).await;
             }
-            Job::Change(Persist::Room(r)) => {
+            Job::Change(Persist::Room { room: r, .. }, ticket) => {
                 let guid = r.guid.clone();
                 let room = room_to_store(*r);
                 let stored = match commscraft_srv_store::chat::check_room(&room) {
@@ -324,15 +335,20 @@ pub async fn run(
                 if !matches!(stored, Ok(true)) {
                     chat_failed(&status, 1);
                 }
+                // SRV-SR-38: the answer to the manager waits for this (a refusal restores the
+                // room there; the load below brings every node to the stored state).
+                confirm(&core, ticket, matches!(stored, Ok(true))).await;
                 // Stored or not: everybody (this node too) reads the rooms again.
                 if let Some(key) = &chat_key {
                     let _ = load_rooms(&store, key, &core, &status, false, true).await;
                 }
             }
-            Job::Change(p) => {
-                if !apply(&store, p).await {
+            Job::Change(p, ticket) => {
+                let stored = apply(&store, p).await;
+                if !stored {
                     failed(&status);
                 }
+                confirm(&core, ticket, stored).await;
             }
             Job::Rooms { announce, chats } => {
                 if let Some(key) = &chat_key {
@@ -435,5 +451,73 @@ pub async fn watch(jobs: mpsc::Sender<Job>, status: Arc<Mutex<Status>>, retentio
                 next_purge = now.saturating_add(PURGE_EVERY);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+    use std::path::Path;
+
+    fn meeting(version: u32) -> MeetingRecord {
+        MeetingRecord {
+            organizer: "sip:alice@example.test".into(),
+            conference_id: "MEETING1".into(),
+            uri_id: "00112233445566778899AABBCCDDEEFF".into(),
+            is_static: false,
+            version,
+            created: 1,
+            updated: 1,
+            activated: None,
+            expiry: Some(10_000),
+            subject: Some("Plan".into()),
+            admission: "openAuthenticated".into(),
+            autopromote: 0,
+            locked: false,
+            users: Vec::new(),
+            views: Vec::new(),
+            roaming: None,
+            notification: None,
+        }
+    }
+
+    /// SRV-SR-38: the store task answers every change with a ticket – committed or not – in
+    /// order, and what it confirmed is in the store (it survives a restart: it is committed).
+    #[tokio::test]
+    async fn the_store_task_confirms_each_change_with_its_outcome() {
+        let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+        let (jobs, rx) = mpsc::channel(8);
+        let (core, mut from) = mpsc::channel(8);
+        let status = Arc::new(Mutex::new(Status::default()));
+        tokio::spawn(run(store.clone(), rx, core, status, None));
+        let first = Persist::Insert(Box::new(meeting(1)));
+        // The same Conference-Id again: the store refuses it.
+        let again = Persist::Insert(Box::new(meeting(1)));
+        let change = Persist::Replace {
+            meeting: Box::new(meeting(2)),
+            expected: 1,
+            previous: Box::new(meeting(1)),
+        };
+        // Over a version the store does not have: refused.
+        let stale = Persist::Replace {
+            meeting: Box::new(meeting(9)),
+            expected: 7,
+            previous: Box::new(meeting(2)),
+        };
+        for (i, p) in [first, again, change, stale].into_iter().enumerate() {
+            jobs.send(Job::Change(p, Some(i as u64 + 1))).await.unwrap();
+        }
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            match from.recv().await.unwrap() {
+                ToCore::Persisted(t, ok) => got.push((t, ok)),
+                _ => panic!("unexpected"),
+            }
+        }
+        assert_eq!(got, [(1, true), (2, false), (3, true), (4, false)]);
+        let stored = store.meetings().await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].version, 2);
     }
 }

@@ -1160,7 +1160,7 @@ fn a_manager_changes_a_room() {
         "{r}"
     );
     let stored = out.iter().find_map(|o| match o {
-        Out::Persist(Persist::Room(r)) => Some(r.clone()),
+        Out::Persist(Persist::Room { room: r, .. }) => Some(r.clone()),
         _ => None,
     });
     let stored = stored.expect("stored");
@@ -1189,8 +1189,33 @@ fn a_manager_changes_a_room() {
     );
     assert!(r.contains("rpl:updatenode"), "{r}");
     let stored = out.iter().find_map(|o| match o {
-        Out::Persist(Persist::Room(r)) => Some(r.members.clone()),
+        Out::Persist(Persist::Room { room: r, .. }) => Some(r.members.clone()),
         _ => None,
     });
     assert_eq!(stored, Some(vec![BOB.to_string(), CAROL.to_string()]));
+    // SRV-SR-38: the store does not take the next change (Bob out): it is undone, Bob is a
+    // member again and the audit says so.
+    let (out, _) = update(
+        &mut a,
+        &mut e,
+        TEAM_ATTRS,
+        &format!(r#"<members><prins verb="X"><uib uri="{CAROL}" /></prins></members>"#),
+    );
+    let change = out
+        .iter()
+        .find_map(|o| match o {
+            Out::Persist(p @ Persist::Room { .. }) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("a room change");
+    assert!(change.needs_confirmation());
+    let undone = e.revert(&change);
+    assert!(undone
+        .iter()
+        .any(|o| matches!(o, Out::Audit(Audit::NotStored { .. }))));
+    let back = e
+        .room_records()
+        .into_iter()
+        .find(|r| r.members.contains(&BOB.to_string()));
+    assert!(back.is_some(), "Bob is a member again");
 }

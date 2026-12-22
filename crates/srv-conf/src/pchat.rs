@@ -558,6 +558,11 @@ impl Conferencing {
         out
     }
 
+    /// The records of the rooms known here.
+    pub(crate) fn room_records(&self) -> Vec<RoomRecord> {
+        self.pchat.rooms.values().map(|r| r.rec.clone()).collect()
+    }
+
     /// The `ma-chan` URI of a room known here (its owner node is the home of this URI).
     pub fn room_uri_of(&self, guid: &str) -> Option<String> {
         self.pchat
@@ -1332,7 +1337,8 @@ impl Conferencing {
         }
         rec.updated = now;
         // Rule 7: the room changes here at once (joined users who lost it leave), the store
-        // and the other nodes follow.
+        // and the other nodes follow; the answer waits for the store (SRV-SR-38).
+        let previous = room.rec.clone();
         let records: Vec<RoomRecord> = self
             .pchat
             .rooms
@@ -1350,7 +1356,10 @@ impl Conferencing {
             aor: aor.to_string(),
             room: g.clone(),
         }));
-        out.push(Out::Persist(Persist::Room(Box::new(rec.clone()))));
+        out.push(Out::Persist(Persist::Room {
+            room: Box::new(rec.clone()),
+            previous: Box::new(previous),
+        }));
         // Rules 8 to 12: the resulting room with its role lists.
         let present = self.room_participants(&g);
         let Some(room) = self.pchat.rooms.get(&g) else {

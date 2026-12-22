@@ -60,6 +60,8 @@ pub struct Counters {
     pub meeting_changes: u64,
     /// Meeting changes or loads the store refused or failed (or that found its queue full).
     pub meeting_store_errors: u64,
+    /// SRV-SR-38: changes the store did not take (undone, the user got a failure).
+    pub changes_not_stored: u64,
     /// Persistent chat requests refused (not a member, another user's name, limits).
     pub chat_refusals: u64,
     /// Conference audio legs joined at the A/V MCU.
@@ -502,6 +504,12 @@ pub fn metrics(s: &Status) -> String {
         "counter",
         "Meeting changes or loads the store refused or failed.",
         c.meeting_store_errors,
+    );
+    metric(
+        "commscraft_changes_not_stored",
+        "counter",
+        "Access or meeting changes the store did not take: undone, the user got a failure.",
+        c.changes_not_stored,
     );
     metric(
         "commscraft_relay_tokens",
