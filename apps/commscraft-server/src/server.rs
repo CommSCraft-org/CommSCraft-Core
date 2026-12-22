@@ -450,6 +450,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             let url = cfg.websocket_url()?;
             let v = Arc::new(crate::oidc::Verifier::new(o, url.as_deref()));
             tokio::spawn(crate::oidc::refresh(v.clone(), o.clone()));
+            // SRV-SR-43: the pool's replay record is the shared store.
+            if let Some(store) = &shared.store {
+                v.set_store(store.clone());
+                tokio::spawn(crate::oidc::purge_proofs(v.clone()));
+            }
             // The address book services take the same tokens (SRV-SR-20, SRV-SR-31).
             let _ = shared.oidc.set(v.clone());
             audit::info(&format!(
@@ -696,6 +701,10 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     s.oidc_keys_expired = k.expired;
                     s.counters.oidc_fetch_failures = v.fetch_failures.load(Ordering::Relaxed);
                     s.counters.oidc_invalidations = v.invalidations.load(Ordering::Relaxed);
+                    // SRV-SR-43.
+                    s.dpop_proofs_stored = v.stored_proofs.load(Ordering::Relaxed);
+                    s.counters.dpop_pool_replays = v.pool_replays.load(Ordering::Relaxed);
+                    s.counters.dpop_claim_failures = v.claim_failures.load(Ordering::Relaxed);
                 }
             }
             if ticker.send(ToCore::Tick).await.is_err() {

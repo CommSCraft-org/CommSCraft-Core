@@ -561,3 +561,57 @@ fn the_edge_checks_the_websocket_opening_handshake() {
         Err(400)
     );
 }
+
+/// SRV-SR-43 through edges: two front ends with their own caches and one store. A proof that
+/// came through one front end is refused at the other; a fresh proof passes there.
+#[tokio::test]
+async fn a_proof_through_one_front_end_is_refused_at_the_other() {
+    let s: Setup = setup(false);
+    let now = crate::server::now();
+    let dir = std::env::temp_dir().join(format!("cc-edge-pool-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("store.db");
+    let _ = std::fs::remove_file(&path);
+    let other = s.other_node();
+    for v in [&s.v, &other] {
+        v.set_store(commscraft_srv_store::Store::open_sqlite(&path).unwrap());
+    }
+    let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let at = s.token_at(&s.device, now);
+    let auth = vec![format!("DPoP {at}")];
+    let proof = s.proof_at(&at, "pool-e1", EDGE_HTU, now);
+    let mut a = Harness::start_with("198.51.100.66".parse().unwrap(), Some(s.v.clone()));
+    let mut b = Harness::start_with("198.51.100.67".parse().unwrap(), Some(other));
+    for h in [&mut a, &mut b] {
+        h.hello().await;
+        h.send(Frame::Site {
+            url: EDGE_WSS.into(),
+        })
+        .await;
+    }
+    a.open_with(1, peer, auth.clone(), vec![proof.clone()])
+        .await;
+    assert!(matches!(a.core().await, ToCore::Opened(..)));
+    assert!(matches!(a.core().await, ToCore::Bound(..)));
+    assert!(matches!(a.recv().await, Frame::Accept { conn: 1, .. }));
+    b.open_with(1, peer, auth.clone(), vec![proof]).await;
+    assert_eq!(
+        b.recv().await,
+        Frame::Refuse {
+            conn: 1,
+            error: Some(AuthError::InvalidDpopProof)
+        }
+    );
+    b.open_with(
+        2,
+        peer,
+        auth,
+        vec![s.proof_at(&at, "pool-e2", EDGE_HTU, now)],
+    )
+    .await;
+    assert!(matches!(b.core().await, ToCore::Opened(..)));
+    assert!(matches!(b.core().await, ToCore::Bound(..)));
+    assert!(matches!(b.recv().await, Frame::Accept { conn: 2, .. }));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}

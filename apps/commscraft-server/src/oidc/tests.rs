@@ -94,6 +94,17 @@ pub(crate) fn setup(require: bool) -> Setup {
 }
 
 impl Setup {
+    /// Another front end's verifier (its own cache) for the same provider.
+    pub(crate) fn other_node(&self) -> Arc<Verifier> {
+        let v = Verifier::new(&cfg(false), Some(WSS));
+        let mut k = self.idp.jwk();
+        k["kid"] = json!("k1");
+        v.set_jwks(
+            token::Jwks::parse(json!({"keys": [k]}).to_string().as_bytes()).unwrap(),
+            NOW,
+        );
+        Arc::new(v)
+    }
     pub(crate) fn token(&self, bound_to: &Key) -> String {
         self.token_at(bound_to, NOW)
     }
@@ -131,12 +142,10 @@ fn handshake_credentials_are_checked() {
     let ok =
         s.v.check(&[&auth], &[&s.proof(&at, "j1", htu)], NOW)
             .unwrap();
+    let ok = ok.unwrap();
     assert_eq!(
-        ok,
-        Some(Identity {
-            aor: "sip:alice@example.test".into(),
-            until: NOW + 600
-        })
+        (ok.aor.as_str(), ok.until, ok.proof_expires),
+        ("sip:alice@example.test", NOW + 600, NOW + 65)
     );
     let err = |a: &[&str], d: &[&str]| s.v.check(a, d, NOW).unwrap_err().error;
     // The same proof again: a replay.
@@ -431,4 +440,86 @@ fn futures_ready(f: impl std::future::Future<Output = ()>) -> bool {
             .await
             .is_ok()
     })
+}
+
+/// SRV-SR-43: two front ends share one store. A proof taken at one is refused at the other
+/// (each has its own cache, so only the pool's record catches it); other proofs of the same
+/// token pass at both. A store that fails, a full record or too many claims under way refuse
+/// every token sign-in (fail closed).
+#[test]
+fn a_proof_is_taken_once_by_the_pool() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let dir = std::env::temp_dir().join(format!("cc-pool-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("store.db");
+    let _ = std::fs::remove_file(&path);
+    let a = setup(false);
+    let vb = a.other_node();
+    let va = &a.v;
+    for v in [va.as_ref(), vb.as_ref()] {
+        v.set_store(commscraft_srv_store::Store::open_sqlite(&path).unwrap());
+    }
+    let at = a.token(&a.device);
+    let auth = format!("DPoP {at}");
+    let p1 = a.proof(&at, "pool-1", WSS_HTTPS);
+    let at_node = |v: &Verifier, proof: &str| {
+        let id = v.check(&[&auth], &[proof], NOW).unwrap().unwrap();
+        rt.block_on(v.claim(&id, NOW))
+    };
+    assert!(at_node(va, &p1).is_ok());
+    let r = at_node(vb.as_ref(), &p1).unwrap_err();
+    assert_eq!(
+        (r.error, r.reason.as_str()),
+        (
+            Some("invalid_dpop_proof"),
+            "proof replayed (taken at another node)"
+        )
+    );
+    assert_eq!(
+        vb.pool_replays.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    // Regular sign-ins with fresh proofs work at either node (load balancing).
+    for (i, v) in [va.as_ref(), vb.as_ref(), va.as_ref(), vb.as_ref()]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(at_node(v, &a.proof(&at, &format!("pool-ok-{i}"), WSS_HTTPS)).is_ok());
+    }
+    // Too many claims under way: refused.
+    let held = vb.claims.try_acquire_many(256).unwrap();
+    let r = at_node(vb.as_ref(), &a.proof(&at, "pool-busy", WSS_HTTPS)).unwrap_err();
+    assert_eq!(r.reason, "replay record busy");
+    drop(held);
+    // A full record: refused until the purge counts fewer.
+    vb.stored_proofs
+        .store(MAX_STORED_PROOFS + 1, std::sync::atomic::Ordering::Relaxed);
+    let r = at_node(vb.as_ref(), &a.proof(&at, "pool-full", WSS_HTTPS)).unwrap_err();
+    assert_eq!(r.reason, "replay record full");
+    vb.stored_proofs
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    // The store fails: refused, never accepted unchecked.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE dpop_proofs")
+        .unwrap();
+    let r = at_node(va, &a.proof(&at, "pool-down", WSS_HTTPS)).unwrap_err();
+    assert!(
+        r.reason.starts_with("replay record unavailable"),
+        "{}",
+        r.reason
+    );
+    assert_eq!(
+        va.claim_failures.load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        vb.claim_failures.load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
 }

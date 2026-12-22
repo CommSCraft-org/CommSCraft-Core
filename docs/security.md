@@ -428,7 +428,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   RFC 9449 §6.1), and a DPoP proof passes only after all twelve checks of RFC 9449 §4.3 (type
   `dpop+jwt`, signature with the header key, no private key members, method, normalized target
   URI, age within 60 s and at most 5 s ahead, `ath` of the token); its `jti` goes into a bounded
-  replay cache that fails closed when full. Compact forms are at most 8 KiB, base64url must be
+  replay cache that fails closed when full, and across the pool into the shared store
+  (SRV-SR-43). Compact forms are at most 8 KiB, base64url must be
   canonical without padding, a `crit` header fails, a JWK set is at most 64 KiB and 32 keys and
   may carry no private key.
   The token comes with the WebSocket handshake (`Authorization: DPoP`, RFC 9449 §7.1), never
@@ -500,6 +501,30 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
       invalidations;
     - a failed fetch logs the age of the set in use, with a warning once it is older than
       twice the refresh interval.
+- **SRV-SR-43** A DPoP proof is accepted once by the whole pool, not once per front end
+  (RFC 9449 §11.1).
+  - Each front end first checks its own replay cache (SRV-SR-31). Then the proof's digest
+    (SHA-256 of the key thumbprint and `jti`, 32 bytes; no proof or token is stored) is
+    recorded in the shared store until the proof expires (`iat` + 65 s).
+    - One `INSERT … ON CONFLICT … WHERE expired` statement does this, so the decision is atomic
+      across nodes: of two nodes that get the same proof at the same time, exactly one takes it.
+    - A proof another node took is refused (`invalid_dpop_proof`).
+  - Where:
+    - at the WebSocket after the handshake, before the core hears of the connection; a refused
+      proof closes it with code 1008;
+    - for connections through an edge, in a task of its own, so the tunnel is not held up;
+    - at the address book services.
+  - Budgets: at most 256 claims under way per node; the store must answer within 5 s.
+    Expired records are removed every 15 s. More than 1 000 000 live records count as full.
+  - Failure: a store that does not answer, is busy or full refuses every token sign-in (fail
+    closed). Signed-in connections and MS-SIPAE sign-ins are not affected.
+    - Trade-off: token sign-ins depend on the store, like every other change of state. The
+      store is the highly available PostgreSQL the pool already needs.
+    - A lost answer to the claim is not retried (a retry would look like a replay). The user's
+      client signs in again with a fresh proof.
+  - Without a store (a single node) the node's own cache is the check.
+  - Telemetry: `commscraft_dpop_proofs_stored`, `commscraft_dpop_pool_replays` and
+    `commscraft_dpop_claim_failures`.
   - Shutdown and draining end every connection within these deadlines.
   - (BSI IT-Grundschutz APP.3.2/NET.1.1, NIST SP 800-53 SC-5/SC-10/AC-12, IEC 62443-3-3 SR 7.1,
     CIS IG3 Control 13, ISO/IEC 27001 A.8.20.)

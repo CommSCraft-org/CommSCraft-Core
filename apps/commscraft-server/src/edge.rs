@@ -29,7 +29,7 @@ use commscraft_srv_auth::ConnId;
 use commscraft_srv_edge::{encode, AuthError, Decoder, Frame, Idp, MAX_VALUE, MAX_VALUES, VERSION};
 use commscraft_srv_web::admin::Status;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -951,6 +951,76 @@ struct Entry {
     _permit: OwnedSemaphorePermit,
 }
 
+/// SRV-SR-43: a connection's claim of its proof in the pool's replay record, answered.
+type Claimed = (
+    u64,
+    SocketAddr,
+    OwnedSemaphorePermit,
+    crate::oidc::Identity,
+    Result<(), crate::oidc::Refusal>,
+);
+
+/// Hands a tunnelled connection to the core and tells the edge; `Err` if the core stopped.
+#[allow(clippy::too_many_arguments)]
+async fn admit(
+    ctx: &LinkContext,
+    e: u64,
+    peer: SocketAddr,
+    permit: OwnedSemaphorePermit,
+    identity: Option<crate::oidc::Identity>,
+    clients: &mut HashMap<u64, Entry>,
+    out: &mpsc::Sender<Frame>,
+    ended_tx: &mpsc::Sender<u64>,
+) -> Result<(), String> {
+    let conn = ctx.ids.fetch_add(1, Ordering::Relaxed);
+    let (tx, crx) = mpsc::channel::<ToConn>(QUEUE);
+    let queued = Arc::new(AtomicUsize::new(0));
+    if ctx
+        .core
+        .send(ToCore::Opened(conn, peer, tx, queued.clone()))
+        .await
+        .is_err()
+    {
+        return Err("core stopped".to_string());
+    }
+    let until = identity.as_ref().map(|i| i.until);
+    if let Some(i) = identity {
+        if ctx
+            .core
+            .send(ToCore::Bound(conn, i.aor, i.until))
+            .await
+            .is_err()
+        {
+            return Err("core stopped".to_string());
+        }
+    }
+    clients.insert(
+        e,
+        Entry {
+            conn,
+            _permit: permit,
+        },
+    );
+    let _ = out
+        .send(Frame::Accept {
+            conn: e,
+            until: until.unwrap_or(0),
+        })
+        .await;
+    tokio::spawn(forward(
+        e,
+        conn,
+        peer,
+        until,
+        crx,
+        queued,
+        out.clone(),
+        ctx.core.clone(),
+        ended_tx.clone(),
+    ));
+    Ok(())
+}
+
 /// Serves one tunnel until it ends; returns why.
 async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkContext) -> String {
     let limits = Limits::default();
@@ -971,6 +1041,9 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
         return "closed".into();
     }
     let (ended_tx, mut ended) = mpsc::channel::<u64>(QUEUE);
+    // SRV-SR-43: connections whose proof the store is asked about, and the answers.
+    let mut claiming: HashSet<u64> = HashSet::new();
+    let (claimed_tx, mut claimed) = mpsc::channel::<Claimed>(MAX_OPENING);
     let mut clients: HashMap<u64, Entry> = HashMap::new();
     // Connections announced by Open whose credentials (Auth) are still to come.
     let mut opening: HashMap<u64, SocketAddr> = HashMap::new();
@@ -990,10 +1063,10 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                 heard = tokio::time::Instant::now();
                 match f {
                     Frame::Open { conn: e, peer } => {
-                        if clients.contains_key(&e) || opening.contains_key(&e) {
+                        if clients.contains_key(&e) || opening.contains_key(&e) || claiming.contains(&e) {
                             break format!("connection {e} opened twice");
                         }
-                        if opening.len() >= MAX_OPENING {
+                        if opening.len() + claiming.len() >= MAX_OPENING {
                             let _ = out.send(Frame::Close { conn: e }).await;
                             continue;
                         }
@@ -1028,21 +1101,20 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                                 continue;
                             }
                         };
-                        let conn = ctx.ids.fetch_add(1, Ordering::Relaxed);
-                        let (tx, crx) = mpsc::channel::<ToConn>(QUEUE);
-                        let queued = Arc::new(AtomicUsize::new(0));
-                        if ctx.core.send(ToCore::Opened(conn, peer, tx, queued.clone())).await.is_err() {
-                            break "core stopped".to_string();
+                        // SRV-SR-43: the proof is taken once by the pool; the store is asked
+                        // in a task of its own, so the tunnel goes on meanwhile.
+                        if let (Some(i), Some(v)) = (identity.clone(), ctx.oidc.clone()) {
+                            claiming.insert(e);
+                            let done = claimed_tx.clone();
+                            tokio::spawn(async move {
+                                let r = v.claim(&i, crate::server::now()).await;
+                                let _ = done.send((e, peer, permit, i, r)).await;
+                            });
+                            continue;
                         }
-                        let until = identity.as_ref().map(|i| i.until);
-                        if let Some(i) = identity {
-                            if ctx.core.send(ToCore::Bound(conn, i.aor, i.until)).await.is_err() {
-                                break "core stopped".to_string();
-                            }
+                        if let Err(why) = admit(ctx, e, peer, permit, identity, &mut clients, &out, &ended_tx).await {
+                            break why;
                         }
-                        clients.insert(e, Entry { conn, _permit: permit });
-                        let _ = out.send(Frame::Accept { conn: e, until: until.unwrap_or(0) }).await;
-                        tokio::spawn(forward(e, conn, peer, until, crx, queued, out.clone(), ctx.core.clone(), ended_tx.clone()));
                     }
                     Frame::Data { conn: e, data } => {
                         // A connection that just ended may still have data under way.
@@ -1064,6 +1136,7 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                     }
                     Frame::Close { conn: e } => {
                         opening.remove(&e);
+                        claiming.remove(&e);
                         if let Some(entry) = clients.remove(&e) {
                             let _ = ctx.core.send(ToCore::Closed(entry.conn)).await;
                         }
@@ -1078,6 +1151,21 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
             }
             Some(e) = ended.recv() => {
                 clients.remove(&e);
+            }
+            Some((e, peer, permit, identity, claim)) = claimed.recv() => {
+                // Closed by the edge while the store was asked: nothing to do.
+                if !claiming.remove(&e) {
+                    continue;
+                }
+                if let Err(r) = claim {
+                    audit::warn(&format!("{peer} (edge): WebSocket handshake: token refused ({})", r.reason));
+                    let error = r.error.and_then(AuthError::from_name);
+                    let _ = out.send(Frame::Refuse { conn: e, error }).await;
+                    continue;
+                }
+                if let Err(why) = admit(ctx, e, peer, permit, Some(identity), &mut clients, &out, &ended_tx).await {
+                    break why;
+                }
             }
             _ = ping.tick() => {
                 if heard.elapsed() > DEAD_AFTER {

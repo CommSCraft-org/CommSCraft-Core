@@ -128,6 +128,9 @@ const MIGRATIONS: &[&str] = &[
     // every change of `sip_users`, so each node sees when it must load the users again.
     "CREATE TABLE directory_revision (id BIGINT PRIMARY KEY, revision BIGINT NOT NULL);
     INSERT INTO directory_revision (id, revision) VALUES (1, 0);",
+    // 6: DPoP proofs seen by any node until they expire (SRV-SR-43): the key is a digest.
+    "CREATE TABLE dpop_proofs (id BYTEA PRIMARY KEY, expires BIGINT NOT NULL);
+    CREATE INDEX dpop_proofs_expires ON dpop_proofs (expires);",
 ];
 
 /// Raises the directory's revision (in the transaction of a change of `sip_users`).
@@ -606,6 +609,66 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    /// SRV-SR-43: records the proof `id` (a 32-byte digest) until `expires`; `true` if no node
+    /// recorded it before (or only an expired record of it is left), `false` for a replay. One
+    /// statement, so atomic across nodes. Not retried: a lost answer would make the retry look
+    /// like a replay – the sign-in fails, closed.
+    pub async fn claim_proof(&self, id: &[u8], expires: u64, now: u64) -> Result<bool, Error> {
+        if id.len() != 32 {
+            return Err(Error::Invalid("proof id"));
+        }
+        let (exp, now) = (
+            i64::try_from(expires).map_err(|_| Error::Invalid("expires"))?,
+            i64::try_from(now).map_err(|_| Error::Invalid("now"))?,
+        );
+        Ok(match &self.backend {
+            Backend::Sqlite(_) => {
+                self.sqlite()?.execute(
+                    "INSERT INTO dpop_proofs (id, expires) VALUES (?1, ?2) \
+                     ON CONFLICT (id) DO UPDATE SET expires = excluded.expires \
+                     WHERE dpop_proofs.expires < ?3",
+                    rusqlite::params![id, exp, now],
+                )? == 1
+            }
+            Backend::Postgres(_) => {
+                self.pg()
+                    .await?
+                    .execute(
+                        "INSERT INTO dpop_proofs (id, expires) VALUES ($1, $2) \
+                         ON CONFLICT (id) DO UPDATE SET expires = EXCLUDED.expires \
+                         WHERE dpop_proofs.expires < $3",
+                        &[&id, &exp, &now],
+                    )
+                    .await?
+                    == 1
+            }
+        })
+    }
+
+    /// SRV-SR-43: removes the proofs expired before `now`; returns how many are left.
+    pub async fn purge_proofs(&self, now: u64) -> Result<u64, Error> {
+        let now = i64::try_from(now).map_err(|_| Error::Invalid("now"))?;
+        let left: i64 = match &self.backend {
+            Backend::Sqlite(_) => {
+                let c = self.sqlite()?;
+                c.execute("DELETE FROM dpop_proofs WHERE expires < ?1", [now])?;
+                c.query_row("SELECT count(*) FROM dpop_proofs", [], |r| r.get(0))?
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    let c = self.pg().await?;
+                    c.execute("DELETE FROM dpop_proofs WHERE expires < $1", &[&now])
+                        .await?;
+                    Ok(c.query_one("SELECT count(*) FROM dpop_proofs", &[])
+                        .await?
+                        .get(0))
+                })
+                .await?
+            }
+        };
+        Ok(u64::try_from(left).unwrap_or(0))
     }
 
     /// Removes a user; `false` if there was none.

@@ -190,9 +190,32 @@ pub async fn connection(
     mut pending: crate::admission::Pending,
 ) {
     let limits = Limits::default();
-    let Some((ws, identity)) = accept(peer, tcp, tls, path, &limits, oidc).await else {
+    let Some((mut ws, identity)) = accept(peer, tcp, tls, path, &limits, oidc.clone()).await else {
         return;
     };
+    // SRV-SR-43: the proof is taken once by the pool. The check needs the store, so it comes
+    // after the handshake: a refused proof ends the connection before the core hears of it.
+    if let (Some(i), Some(v)) = (&identity, &oidc) {
+        if let Err(r) = v.claim(i, crate::server::now()).await {
+            audit::warn(&format!(
+                "WebSocket handshake from {peer}: token refused ({})",
+                r.reason
+            ));
+            let frame = tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                reason: "invalid_dpop_proof".into(),
+            };
+            // The closing handshake (RFC 6455 §7.1.1): read on until the peer's Close – frames
+            // it sent meanwhile are dropped unread – so the TCP connection ends without a reset.
+            let _ = tokio::time::timeout(crate::server::CLOSE_DEADLINE, async {
+                if ws.close(Some(frame)).await.is_ok() {
+                    while let Some(Ok(_)) = ws.next().await {}
+                }
+            })
+            .await;
+            return;
+        }
+    }
     let (tx, mut rx) = mpsc::channel::<ToConn>(QUEUE);
     let queued = Arc::new(AtomicUsize::new(0));
     if core
