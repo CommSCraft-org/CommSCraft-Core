@@ -17,6 +17,8 @@ max_connections = 40000
 max_endpoints_per_user = 8
 registration_expires = 7200
 keepalive_timeout = 300
+max_unauthenticated = 10000           # connections not signed in yet, in all (SRV-SR-41)
+max_unauthenticated_per_source = 64   # … per IPv4 address or IPv6 /64
 
 [lockout]                            # failed sign-in attempts (GS++ BER.3.11)
 # source_failures = 30               # per IPv4 address / IPv6 /64 within source_window

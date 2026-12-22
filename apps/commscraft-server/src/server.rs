@@ -25,6 +25,14 @@ use tokio::sync::{mpsc, Semaphore};
 use tokio_rustls::TlsAcceptor;
 
 pub(crate) const CONNECTION_TIMER: Duration = Duration::from_secs(32);
+/// SRV-SR-41: a peer that does not take our bytes within this time is gone (a full TCP window
+/// would otherwise hold the connection, its queue and its timers for good).
+pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(30);
+/// SRV-SR-41: how long closing a connection may take (TLS close_notify to a peer that does not
+/// read).
+pub(crate) const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
+/// Connections closed because the peer did not take our bytes (SRV-SR-41).
+pub(crate) static WRITE_STALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) const IDLE_TIMER: Duration = Duration::from_secs(15 * 60 + 32);
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages waiting for one connection, at most (design; the byte bound below decides first).
@@ -82,6 +90,8 @@ pub(crate) enum ToConn {
     },
     /// A complete cluster frame (node connections only).
     Frame(Vec<u8>),
+    /// The connection signed in: it no longer counts as unauthenticated (SRV-SR-41).
+    SignedIn,
 }
 
 pub(crate) enum ToCore {
@@ -662,10 +672,23 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     ));
     start_directory_watch(&cfg, &shared, Some(core_tx.clone()));
     let ticker = core_tx.clone();
+    // SRV-SR-41: budgets for connections that have not signed in yet.
+    let admission = crate::admission::Admission::new(
+        cfg.limits
+            .max_unauthenticated
+            .min(cfg.limits.max_connections),
+        cfg.limits.max_unauthenticated_per_source,
+    );
+    let (adm, st) = (admission.clone(), shared.status.clone());
     tokio::spawn(async move {
         let mut t = tokio::time::interval(Duration::from_secs(1));
         loop {
             t.tick().await;
+            if let Ok(mut s) = st.lock() {
+                s.unauthenticated_connections = adm.waiting() as u64;
+                s.counters.unauthenticated_refused = adm.refused.load(Ordering::Relaxed);
+                s.counters.write_stalls = WRITE_STALLS.load(Ordering::Relaxed);
+            }
             if ticker.send(ToCore::Tick).await.is_err() {
                 return;
             }
@@ -714,11 +737,15 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     drop(tcp);
                     continue;
                 };
+                let Some(pending) = admit(&admission, peer) else {
+                    drop(tcp);
+                    continue;
+                };
                 let conn: ConnId = ids.fetch_add(1, Ordering::Relaxed);
                 let tls = tls.clone();
                 let core_tx = core_tx.clone();
                 tokio::spawn(async move {
-                    connection(conn, peer, tcp, tls, core_tx).await;
+                    connection(conn, peer, tcp, tls, core_tx, pending).await;
                     drop(permit);
                 });
             }
@@ -743,10 +770,14 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     drop(tcp);
                     continue;
                 };
+                let Some(pending) = admit(&admission, peer) else {
+                    drop(tcp);
+                    continue;
+                };
                 let conn: ConnId = ids.fetch_add(1, Ordering::Relaxed);
                 let (tls, path, core_tx, oidc) = (tls.clone(), path.clone(), core_tx.clone(), oidc.clone());
                 tokio::spawn(async move {
-                    crate::ws::connection(conn, peer, tcp, tls, core_tx, path, oidc).await;
+                    crate::ws::connection(conn, peer, tcp, tls, core_tx, (path, oidc), pending).await;
                     drop(permit);
                 });
             }
@@ -990,6 +1021,12 @@ async fn core_task(
                         add_block(&blocked, source, until, now());
                     }
                     Output::Audit(a) => {
+                        // SRV-SR-41: a signed-in connection leaves the unauthenticated budget.
+                        if let AuditEvent::SignedIn { conn, .. } = &a {
+                            if let Some(h) = conns.get(conn) {
+                                let _ = h.tx.try_send(ToConn::SignedIn);
+                            }
+                        }
                         count(&status, &a);
                         let peer = audit::conn_of(&a)
                             .and_then(|c| conns.get(&c))
@@ -1077,12 +1114,56 @@ async fn send<W: tokio::io::AsyncWrite + Unpin>(w: &mut W, data: &[u8]) -> std::
     w.flush().await
 }
 
+/// A place in the unauthenticated budget for a new client connection, or none (audited
+/// once in a while, counted always).
+fn admit(
+    admission: &Arc<crate::admission::Admission>,
+    peer: SocketAddr,
+) -> Option<crate::admission::Pending> {
+    match admission.admit(peer.ip()) {
+        Ok(p) => Some(p),
+        Err(why) => {
+            // One line per 1000 refusals: a flood must not flood the log as well.
+            if admission.refused.load(Ordering::Relaxed) % 1000 == 1 {
+                audit::warn(&format!(
+                    "connection from {peer} refused: too many connections that have not signed in ({})",
+                    match why {
+                        crate::admission::Refused::Source => "from this source",
+                        crate::admission::Refused::Total => "in all",
+                    }
+                ));
+            }
+            None
+        }
+    }
+}
+
+/// Writes within [`WRITE_DEADLINE`]; false if the peer did not take the bytes in time or the
+/// write failed (SRV-SR-41).
+pub(crate) async fn send_within<F: std::future::Future<Output = std::io::Result<()>>>(
+    peer: SocketAddr,
+    write: F,
+) -> bool {
+    match tokio::time::timeout(WRITE_DEADLINE, write).await {
+        Ok(r) => r.is_ok(),
+        Err(_) => {
+            WRITE_STALLS.fetch_add(1, Ordering::Relaxed);
+            audit::warn(&format!(
+                "{peer}: did not take our data within {} s; closing",
+                WRITE_DEADLINE.as_secs()
+            ));
+            false
+        }
+    }
+}
+
 async fn connection(
     id: ConnId,
     peer: SocketAddr,
     tcp: TcpStream,
     tls: TlsAcceptor,
     core: mpsc::Sender<ToCore>,
+    mut pending: crate::admission::Pending,
 ) {
     let _ = tcp.set_nodelay(true);
     let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
@@ -1141,12 +1222,13 @@ async fn connection(
                 match m {
                     // Cluster frames never go to a client.
                     Some(ToConn::Frame(_)) => {}
+                    Some(ToConn::SignedIn) => pending.signed_in(),
                     Some(ToConn::Bytes { data, success }) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMER);
                         succeeded |= success;
-                        let written = send(&mut writer, &data).await;
+                        let written = send_within(peer, send(&mut writer, &data)).await;
                         queued.fetch_sub(data.len(), Ordering::AcqRel);
-                        if written.is_err() { break; }
+                        if !written { break; }
                     }
                     None => break,
                 }
@@ -1161,8 +1243,30 @@ async fn connection(
             }
         }
     }
-    let _ = writer.shutdown().await;
+    let _ = tokio::time::timeout(CLOSE_DEADLINE, writer.shutdown()).await;
     let _ = core.send(ToCore::Closed(id)).await;
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// SRV-SR-41: a write the peer does not take ends after the write deadline (counted); a
+    /// write that completes or fails comes through as it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_write_the_peer_does_not_take_ends_after_the_deadline() {
+        let peer: SocketAddr = ([192, 0, 2, 1], 5061).into();
+        let before = WRITE_STALLS.load(Ordering::Relaxed);
+        let start = tokio::time::Instant::now();
+        let stalled = std::future::pending::<std::io::Result<()>>();
+        assert!(!send_within(peer, stalled).await);
+        assert_eq!(start.elapsed(), WRITE_DEADLINE);
+        assert_eq!(WRITE_STALLS.load(Ordering::Relaxed), before + 1);
+        assert!(send_within(peer, async { Ok(()) }).await);
+        assert!(!send_within(peer, async { Err(std::io::Error::other("reset")) }).await);
+        assert_eq!(WRITE_STALLS.load(Ordering::Relaxed), before + 1);
+    }
 }
 
 #[cfg(test)]

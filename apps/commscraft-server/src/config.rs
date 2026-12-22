@@ -866,6 +866,20 @@ pub struct Limits {
     pub max_endpoints_per_user: usize,
     pub registration_expires: u64,
     pub keepalive_timeout: u64,
+    /// SRV-SR-41: client connections that have not signed in yet, in all and per source
+    /// (IPv4 address, IPv6 /64). The rest of `max_connections` stays for signed-in users.
+    #[serde(default = "default_max_unauthenticated")]
+    pub max_unauthenticated: usize,
+    #[serde(default = "default_max_unauthenticated_per_source")]
+    pub max_unauthenticated_per_source: usize,
+}
+
+fn default_max_unauthenticated() -> usize {
+    10_000
+}
+
+fn default_max_unauthenticated_per_source() -> usize {
+    64
 }
 
 impl Default for Limits {
@@ -875,6 +889,8 @@ impl Default for Limits {
             max_endpoints_per_user: 8,
             registration_expires: 7200,
             keepalive_timeout: 300,
+            max_unauthenticated: default_max_unauthenticated(),
+            max_unauthenticated_per_source: default_max_unauthenticated_per_source(),
         }
     }
 }
@@ -1294,6 +1310,13 @@ impl Config {
             return Err("server.realm contains unusable characters".into());
         }
         let l = &self.limits;
+        // Larger values than max_connections count as max_connections (SRV-SR-41).
+        if l.max_unauthenticated == 0 || l.max_unauthenticated_per_source == 0 {
+            return Err(
+                "[limits] max_unauthenticated and max_unauthenticated_per_source must be > 0"
+                    .into(),
+            );
+        }
         if l.max_connections == 0 || l.max_endpoints_per_user == 0 {
             return Err("limits must be positive".into());
         }
@@ -2296,6 +2319,31 @@ sdes = false
         .is_err());
         assert!(Config::parse(&format!("{GOOD}\n[provisioning]\nprivacy = true\n")).is_err());
         assert!(Config::parse(&format!("{GOOD}\n[limits]\nmax_connections = 0\nmax_endpoints_per_user = 1\nregistration_expires = 600\nkeepalive_timeout = 300\n")).is_err());
+        // SRV-SR-41: budgets for connections not signed in yet must leave room for some.
+        let base = "max_connections = 100\nmax_endpoints_per_user = 1\nregistration_expires = 600\nkeepalive_timeout = 300";
+        for z in [
+            "max_unauthenticated = 0",
+            "max_unauthenticated_per_source = 0",
+        ] {
+            assert!(
+                Config::parse(&format!("{GOOD}\n[limits]\n{base}\n{z}\n")).is_err(),
+                "{z}"
+            );
+        }
+        // Without the new keys a [limits] table still loads (defaults).
+        let c = Config::parse(&format!("{GOOD}\n[limits]\n{base}\n")).unwrap();
+        assert_eq!(c.limits.max_unauthenticated_per_source, 64);
+        let c = Config::parse(&format!(
+            "{GOOD}\n[limits]\n{base}\nmax_unauthenticated = 50\nmax_unauthenticated_per_source = 5\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            (
+                c.limits.max_unauthenticated,
+                c.limits.max_unauthenticated_per_source
+            ),
+            (50, 5)
+        );
         assert!(
             Config::parse(&GOOD.replace("sip:Alice@example.test", "sip:alice@other.test")).is_err()
         );

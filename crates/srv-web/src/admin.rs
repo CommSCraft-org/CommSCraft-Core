@@ -78,6 +78,10 @@ pub struct Counters {
     pub sessions_revoked: u64,
     /// SRV-SR-39: cluster messages about users or rooms the sending node is not responsible for.
     pub peer_refusals: u64,
+    /// SRV-SR-41: connections refused for the unauthenticated budget, and connections closed
+    /// because the peer did not take our data in time.
+    pub unauthenticated_refused: u64,
+    pub write_stalls: u64,
     /// Chats or room loads the store refused or failed; chats that did not open.
     pub chat_store_errors: u64,
     /// Relay token requests answered with tokens (SRV-SR-24).
@@ -99,6 +103,8 @@ pub struct Status {
     pub connections: u64,
     pub registered_endpoints: u64,
     pub security_associations: u64,
+    /// SRV-SR-41: client connections that have not signed in yet.
+    pub unauthenticated_connections: u64,
     /// SRV-SR-40: presence state held (users, publications, subscription dialogs,
     /// subscriber list entries) and requests a presence budget refused or cut back.
     pub presence_publishers: u64,
@@ -429,6 +435,24 @@ pub fn metrics(s: &Status) -> String {
     ] {
         metric(name, "gauge", help, v);
     }
+    metric(
+        "commscraft_unauthenticated_connections",
+        "gauge",
+        "Client connections that have not signed in yet.",
+        s.unauthenticated_connections,
+    );
+    metric(
+        "commscraft_unauthenticated_refused",
+        "counter",
+        "Connections refused: too many that have not signed in (per source or in all).",
+        s.counters.unauthenticated_refused,
+    );
+    metric(
+        "commscraft_write_stalls",
+        "counter",
+        "Connections closed because the peer did not take our data within 30 s.",
+        s.counters.write_stalls,
+    );
     metric(
         "commscraft_presence_budget_refusals",
         "counter",

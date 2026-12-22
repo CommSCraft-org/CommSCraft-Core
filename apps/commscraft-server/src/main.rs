@@ -8,6 +8,7 @@
 //! `commscraft-server --check-relay <file> [--node ID]` self-check of this node's TURN relay (SRV-SR-25)
 //! `commscraft-server <file>`                  run
 
+mod admission;
 mod audit;
 mod avmcu;
 mod cluster;
