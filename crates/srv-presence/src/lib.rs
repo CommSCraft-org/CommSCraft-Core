@@ -1728,9 +1728,10 @@ impl Presence {
         m.push_header(
             "Via",
             &format!(
-                "SIP/2.0/TLS {}:{};branch=z9hG4bK{:08x}{:08x}",
+                "SIP/2.0/TLS {}:{};branch={}{:08x}{:08x}",
                 self.cfg.fqdn,
                 self.cfg.port,
+                commscraft_srv_auth::branch::PRESENCE,
                 rng.next_u32(),
                 rng.next_u32()
             ),

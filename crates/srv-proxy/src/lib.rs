@@ -18,6 +18,37 @@
 use commscraft_sip_msg::{header_name_matches, split_list, Header, Message, StartLine};
 use commscraft_srv_auth::{normalise_aor, response, ConnId, Random, SaId};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Why a response from an endpoint or a node changed nothing (index into [`RESPONSE_DROPS`]).
+pub const DROP_REASONS: [&str; 7] = [
+    "not_ours",
+    "no_transaction",
+    "other_connection",
+    "other_transaction",
+    "after_final",
+    "no_caller",
+    "unauthenticated",
+];
+/// Responses that changed nothing, by reason, for INVITE (first row) and other methods: an
+/// answer that is lost here is visible to the operator (metrics), never only as a missing
+/// message at the caller.
+pub static RESPONSE_DROPS: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
+
+/// Counts a response dropped for `reason` (an index into [`DROP_REASONS`]).
+pub fn count_drop(resp: &Message, reason: usize) {
+    let invite = resp
+        .cseq()
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.method.eq_ignore_ascii_case("INVITE"));
+    if let Some(c) = RESPONSE_DROPS
+        .get(usize::from(!invite))
+        .and_then(|row| row.get(reason))
+    {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Non-INVITE transaction lifetime (RFC 3261 §17.1.2.2: 64·T1).
 pub const NON_INVITE_TIMEOUT: u64 = 32;
@@ -550,9 +581,10 @@ impl Proxy {
 
     fn new_via(&self, rng: &mut dyn Random) -> String {
         format!(
-            "SIP/2.0/TLS {}:{};branch=z9hG4bK{:08x}{:08x}{:08x}",
+            "SIP/2.0/TLS {}:{};branch={}{:08x}{:08x}{:08x}",
             self.cfg.fqdn,
             self.cfg.port,
+            commscraft_srv_auth::branch::PROXY,
             rng.next_u32(),
             rng.next_u32(),
             rng.next_u32()
@@ -609,30 +641,39 @@ impl Proxy {
 
     /// A response from an endpoint (its signature checked by the core).
     pub fn on_response(&mut self, resp: &Message, conn: ConnId, now: u64) -> Vec<Send> {
+        let drop = |reason| {
+            count_drop(resp, reason);
+            Vec::new()
+        };
         let Some(via) = top_via(resp) else {
-            return Vec::new();
+            return drop(0);
         };
         if !via_host(&via).is_some_and(|h| self.ours(&h)) {
-            return Vec::new();
+            return drop(0);
         }
-        let Some(branch) = via_branch(&via).map(str::to_string) else {
-            return Vec::new();
+        let Some(branch) = via_branch(&via)
+            .filter(|b| {
+                commscraft_srv_auth::branch::owner(b) == commscraft_srv_auth::branch::Owner::Proxy
+            })
+            .map(str::to_string)
+        else {
+            return drop(0);
         };
         let Some(code) = resp.status_code() else {
-            return Vec::new();
+            return drop(0);
         };
         let Some(c) = self.clients.get_mut(&branch) else {
-            return Vec::new();
+            return drop(1);
         };
         if c.conn != conn {
-            return Vec::new();
+            return drop(2);
         }
         // SRV-SR-46: the response carries the forwarded request's Call-ID and CSeq (or is the
         // answer to our CANCEL of it); anything else changes nothing.
         if !commscraft_srv_auth::TxKey::of(&c.request)
             .is_some_and(|tx| tx.answered_by(resp, c.cancelled.then_some("CANCEL")))
         {
-            return Vec::new();
+            return drop(3);
         }
         let cseq_method = resp
             .cseq()
@@ -645,13 +686,14 @@ impl Proxy {
             return Vec::new();
         }
         if code < 200 && c.final_code.is_some() {
-            return Vec::new();
+            return drop(4);
         }
         let mut out = Vec::new();
         if code >= 200 {
             if c.final_code.is_some() && code < 300 && cseq_method == "INVITE" {
                 // A retransmitted 2xx goes on; anything else after a final is dropped.
             } else if c.final_code.is_some() {
+                count_drop(resp, 4);
                 return out;
             }
             c.final_code = Some(code);
@@ -675,6 +717,7 @@ impl Proxy {
             ],
         );
         let Some(tx) = self.servers.get_mut(&server_key) else {
+            count_drop(resp, 5);
             return out;
         };
         if code == 100 {

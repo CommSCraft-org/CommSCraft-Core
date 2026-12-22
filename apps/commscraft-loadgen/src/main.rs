@@ -19,7 +19,11 @@
 //! ends (node failure, draining) signs in again after a random 0 … `--reconnect-spread` seconds,
 //! at the next entry; the time from the loss to the new registration is measured, and the
 //! presence subscriptions and the own state are restored.
-//! `LOADGEN_DEBUG=1` prints, per incomplete watcher, the endpoints whose change it missed.
+//! `LOADGEN_DEBUG=1` prints, per incomplete watcher, the endpoints whose change it missed, and
+//! per endpoint that got no IM the conversation requests and answers it saw (`=2`: for every
+//! endpoint).
+//! Acceptance: the run ends with exit code 1 if an IM was lost, a watcher missed a change or
+//! an endpoint failed.
 //!
 //! Only for the operator's own lab: `--authorized` is required. Passwords come from a file and
 //! are never printed.
@@ -270,6 +274,8 @@ struct Progress {
     im_sent: bool,
     /// The IM of the previous endpoint arrived.
     im_got: bool,
+    /// LOADGEN_DEBUG: conversation requests and answers the endpoint saw or sent (Call-ID, ms).
+    seen_requests: Vec<String>,
     seen_busy: std::collections::HashSet<usize>,
     /// When the registration was lost (ms since start), until the next one.
     lost_at: Option<u64>,
@@ -440,6 +446,18 @@ async fn connection(
                                 .or_default() += 1
                         });
                     }
+                    if std::env::var_os("LOADGEN_DEBUG").is_some() && pr.seen_requests.len() < 32 {
+                        if let (Some(c), Ok(Some(q))) = (m.status_code(), m.cseq()) {
+                            if ["INVITE", "MESSAGE"].contains(&q.method.to_string().as_str()) {
+                                pr.seen_requests.push(format!(
+                                    "out {c}/{} {} @{}",
+                                    q.method,
+                                    m.call_id().ok().flatten().unwrap_or("-"),
+                                    shared.ms()
+                                ));
+                            }
+                        }
+                    }
                     let b = m.to_bytes().map_err(|e| format!("encode: {e:?}"))?;
                     wr.write_all(&b).await.map_err(|e| format!("write: {e}"))?;
                     wr.flush().await.map_err(|e| format!("write: {e}"))?;
@@ -569,11 +587,15 @@ async fn connection(
             continue;
         }
         if now >= end_at {
+            if std::env::var("LOADGEN_DEBUG").is_ok_and(|v| v == "2") {
+                eprintln!("DEBUGALL {i} at {}: {:?}", to.host, pr.seen_requests);
+            }
             if !pr.im_got && std::env::var_os("LOADGEN_DEBUG").is_some() {
                 eprintln!(
-                    "DEBUG {i} at {} got no IM from {}",
+                    "DEBUG {i} at {} got no IM from {}; requests seen: {:?}",
                     to.host,
-                    (i + a.count - 1) % a.count
+                    (i + a.count - 1) % a.count,
+                    pr.seen_requests
                 );
             }
             if pr.seen_busy.len() < a.watch {
@@ -622,6 +644,27 @@ async fn connection(
                         shared.record(|s| {
                             *s.errors.entry(format!("{method} {code} {diag}")).or_default() += 1
                         });
+                    }
+                    // LOADGEN_DEBUG: the conversation requests and answers that reached this endpoint.
+                    if std::env::var_os("LOADGEN_DEBUG").is_some() {
+                        let what = match (m.method(), m.status_code()) {
+                            (Some(x), _) => Some(x.to_string()),
+                            (None, Some(c)) => m
+                                .cseq()
+                                .ok()
+                                .flatten()
+                                .map(|q| format!("{c}/{}", q.method)),
+                            _ => None,
+                        };
+                        if let Some(w) = what.filter(|w| ["INVITE", "MESSAGE", "ACK", "BYE"].iter().any(|k| w.ends_with(k))) {
+                            if pr.seen_requests.len() < 32 {
+                                pr.seen_requests.push(format!(
+                                    "{w} {} @{}",
+                                    m.call_id().ok().flatten().unwrap_or("-"),
+                                    shared.ms()
+                                ));
+                            }
+                        }
                     }
                     pending.extend(engine.on_message(&m, unix_now()));
                 }
@@ -775,6 +818,13 @@ async fn main() {
     for f in s.failures.iter().take(10) {
         println!("  {f}");
     }
+    let lost = a.count.saturating_sub(s.im.len());
+    println!("lost IMs: {lost}");
+    if lost > 0 || s.incomplete_watchers > 0 || !s.failures.is_empty() {
+        println!("result: FAILED");
+        std::process::exit(1);
+    }
+    println!("result: ok");
 }
 
 #[cfg(test)]

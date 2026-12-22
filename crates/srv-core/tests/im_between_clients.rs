@@ -189,7 +189,7 @@ struct World {
     clients: [Session<ClientRng>; 2],
     events: [Vec<Event>; 2],
     audit: Vec<AuditEvent>,
-    rng: Lcg,
+    rng: Box<dyn Random>,
     now: u64,
 }
 
@@ -240,7 +240,7 @@ impl World {
             ],
             events: [Vec::new(), Vec::new()],
             audit: Vec::new(),
-            rng: Lcg(11),
+            rng: Box::new(Lcg(11)),
             now: NOW,
         }
     }
@@ -280,7 +280,7 @@ impl World {
                 let mut env = Env {
                     acceptor: &mut ServerKerberos,
                     directory: &Dir,
-                    rng: &mut self.rng,
+                    rng: &mut *self.rng,
                 };
                 if std::env::var_os("TRACE").is_some() {
                     eprintln!(
@@ -300,7 +300,7 @@ impl World {
                 }
                 (
                     n,
-                    self.cores[n].on_cluster(PEER, msg, self.now, &mut self.rng),
+                    self.cores[n].on_cluster(PEER, msg, self.now, &mut *self.rng),
                 )
             } else {
                 break;
@@ -400,6 +400,27 @@ impl World {
 #[test]
 fn two_commscraft_clients_chat_through_the_server() {
     chat(&mut World::new());
+}
+
+/// Random numbers that all start with the byte 0xcf: every random hex part of a branch then
+/// begins with the two letters of another component's prefix.
+struct Cf(Lcg);
+
+impl Random for Cf {
+    fn next_u32(&mut self) -> u32 {
+        (self.0.next_u32() & 0x00ff_ffff) | 0xcf00_0000
+    }
+}
+
+/// A branch of the proxy whose random part starts like the conferencing's prefix: the answers
+/// still reach the caller (they were taken by the conferencing and dropped before, so a few
+/// first IMs in 256 were lost without a trace).
+#[test]
+fn answers_reach_the_caller_whatever_the_random_branch() {
+    for mut w in [World::new(), World::cluster()] {
+        w.rng = Box::new(Cf(Lcg(11)));
+        chat(&mut w);
+    }
 }
 
 /// Alice on node 0, Bob on node 1: the request crosses the cluster link once, the responses

@@ -633,6 +633,21 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - the proxy, for forwarded requests on the right connection;
     - the conferencing, for chat forwards with their IMDN and for persistent chat INFOs: the
       transaction key is stored with each pending request.
+  - **Owner:** every component that sends requests has its own branch prefix after the magic
+    cookie (`z9hG4bK` + `px` proxy, `cf` conferencing, `ps` presence, `rg` registrar, `co`
+    core; RFC 3261 §8.1.1.7). A response is handed only to the component its branch names.
+    - Before, the proxy's random branches could start like the conferencing's prefix (1 in
+      256). The conferencing then took the answer and dropped it, and a first IM was lost
+      without a trace.
+    - Answers to the server's own NOTIFYs (presence, registrar, core) end at once: nothing
+      waits for them.
+  - **Visible:** a dropped response is counted by method class (INVITE, other) and reason
+    (`commscraft_sip_responses_dropped_total`, labels `method` and `reason`: `not_ours`,
+    `no_transaction`, `other_connection`, `other_transaction`, `after_final`, `no_caller`,
+    `unauthenticated`).
+    - Answers after the caller has gone count as `no_transaction`.
+    - A rising INVITE count is worth an alert: it means answers that do not reach their
+      callers.
   - **Identity:**
     - From a client connection, the response must verify against that connection's
       security association (signature, replay counter, or for a transport-authenticated

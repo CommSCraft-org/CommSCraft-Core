@@ -463,6 +463,16 @@ random one, mode 0600 on both sides, delete it with the test mode afterwards):
 Raise the open-files limit (`ulimit -n`) above the endpoint count. Results so far:
 `docs/capacity.md`.
 
+- **Acceptance:** the run ends with exit code 1 if an IM was lost, a watcher missed a change
+  or an endpoint failed (`lost IMs`, `result` at the end).
+- **Debugging:** `LOADGEN_DEBUG=1` names the endpoints that got no IM, with the conversation
+  requests and answers they saw.
+- **One source:** all endpoints come from one address, so a sign-in wave faster than the
+  per-source budget for connections that have not signed in yet
+  (`limits.max_unauthenticated_per_source`, SRV-SR-41) is refused in part
+  (`commscraft_unauthenticated_refused_total`). Lower `--rate` or raise the budget in the
+  lab.
+
 ## Tool image: fuzzing and SBOM
 
 `docker build -t commscraft-server-fuzz tools/fuzz-image` (nightly, cargo-fuzz, cargo-cyclonedx).

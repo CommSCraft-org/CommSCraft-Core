@@ -124,6 +124,8 @@ pub struct Status {
     /// the sequence number of the last anchor stored.
     pub audit_failing: bool,
     pub audit_anchor_seq: u64,
+    /// Responses from endpoints and nodes that changed nothing: (method class, reason, count).
+    pub sip_response_drops: Vec<(String, String, u64)>,
     /// SRV-SR-43: live proofs in the pool's replay record at the last purge.
     pub dpop_proofs_stored: u64,
     /// SRV-SR-40: presence state held (users, publications, subscription dialogs,
@@ -916,6 +918,16 @@ pub fn metrics(s: &Status) -> String {
         "Front end: tunnels to edges that are up.",
         s.edge_links_up,
     );
+    if !s.sip_response_drops.is_empty() {
+        out.push_str(
+            "# TYPE commscraft_sip_responses_dropped counter\n# HELP commscraft_sip_responses_dropped Responses that changed nothing, by reason.\n",
+        );
+        for (method, reason, n) in &s.sip_response_drops {
+            out.push_str(&format!(
+                "commscraft_sip_responses_dropped_total{{method=\"{method}\",reason=\"{reason}\"}} {n}\n"
+            ));
+        }
+    }
     out.push_str("# EOF\n");
     out
 }
@@ -1783,6 +1795,7 @@ mod tests {
                     sign_ins: 7,
                     ..Counters::default()
                 },
+                sip_response_drops: vec![("INVITE".into(), "no_transaction".into(), 2)],
                 ..Status::default()
             };
             let cx = Context {
@@ -1801,6 +1814,9 @@ mod tests {
             assert!(text.contains("commscraft_sign_ins_total 7\n"));
             assert!(text.contains("commscraft_connections 3\n"));
             assert!(text.contains("commscraft_cluster_nodes_up 0\n"));
+            assert!(text.contains(
+                "commscraft_sip_responses_dropped_total{method=\"INVITE\",reason=\"no_transaction\"} 2\n"
+            ));
             assert!(text.ends_with("# EOF\n"));
             assert!(!text.contains('@'));
             let o = handle(&req("GET", "/v1/status", ""), &"aa".repeat(32), &cx).await;
