@@ -26,6 +26,14 @@
 //!   once. The age of the set, its keys and the fetch failures are exported as metrics, and a
 //!   set older than twice the refresh interval is warned about.
 //!
+//! - SRV-SR-43: a proof is taken once by the whole pool. Each node first checks its own replay
+//!   cache; then the proof's digest (SHA-256 of the key thumbprint and `jti`) is recorded in the
+//!   shared store with one atomic statement until the proof expires (`iat` + 65 s). A proof
+//!   another node took is refused. The store must answer within 5 s and at most 256 claims are
+//!   under way per node; a store that does not answer, is busy or holds more than 1 000 000
+//!   live proofs refuses every token sign-in (fail closed; MS-SIPAE is not affected). Expired
+//!   records are removed every 15 s. Without a store (one node) the node's cache is the check.
+//!
 //! [OIDC Core]: https://openid.net/specs/openid-connect-core-1_0.html
 //! [RFC 6455]: https://www.rfc-editor.org/rfc/rfc6455
 //! [RFC 6750]: https://www.rfc-editor.org/rfc/rfc6750
@@ -53,6 +61,11 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY: Duration = Duration::from_secs(60);
 /// The least time between two fetches asked for by tokens naming unknown keys.
 const UNKNOWN_KEY_GAP: Duration = Duration::from_secs(10);
+/// SRV-SR-43: the shared replay record.
+const CLAIM_DEADLINE: Duration = Duration::from_secs(5);
+const CLAIMS_UNDER_WAY: usize = 256;
+pub const MAX_STORED_PROOFS: u64 = 1_000_000;
+const PURGE_EVERY: Duration = Duration::from_secs(15);
 
 /// The key set in use and when it was fetched.
 #[derive(Default)]
@@ -76,6 +89,9 @@ pub struct KeyState {
 pub struct Identity {
     pub aor: String,
     pub until: u64,
+    /// SRV-SR-43: the proof's digest and when it expires, for the pool's replay record.
+    pub proof: [u8; 32],
+    pub proof_expires: u64,
 }
 
 /// Why a handshake is refused: the `error` of the `WWW-Authenticate` header (none: no
@@ -113,6 +129,14 @@ pub struct Verifier {
     /// Fetches that failed, and invalidations by an administrator.
     pub fetch_failures: std::sync::atomic::AtomicU64,
     pub invalidations: std::sync::atomic::AtomicU64,
+    /// SRV-SR-43: the pool's replay record (the shared store), once there is one.
+    store: std::sync::OnceLock<commscraft_srv_store::Store>,
+    claims: tokio::sync::Semaphore,
+    /// Live proofs in the store at the last purge; more than the maximum: refused.
+    pub stored_proofs: std::sync::atomic::AtomicU64,
+    /// Proofs another node had taken, and claims the store did not answer (or refused).
+    pub pool_replays: std::sync::atomic::AtomicU64,
+    pub claim_failures: std::sync::atomic::AtomicU64,
 }
 
 /// The `https` form of a `wss` URL (RFC 6455 §3).
@@ -145,6 +169,54 @@ impl Verifier {
             fetch_now: tokio::sync::Notify::new(),
             fetch_failures: std::sync::atomic::AtomicU64::new(0),
             invalidations: std::sync::atomic::AtomicU64::new(0),
+            store: std::sync::OnceLock::new(),
+            claims: tokio::sync::Semaphore::new(CLAIMS_UNDER_WAY),
+            stored_proofs: std::sync::atomic::AtomicU64::new(0),
+            pool_replays: std::sync::atomic::AtomicU64::new(0),
+            claim_failures: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// SRV-SR-43: the shared store the pool records proofs in.
+    pub fn set_store(&self, store: commscraft_srv_store::Store) {
+        let _ = self.store.set(store);
+    }
+
+    /// SRV-SR-43: takes the proof of `id` for the pool, after [`Verifier::check`] at `now`.
+    pub async fn claim(&self, id: &Identity, now: u64) -> Result<(), Refusal> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(store) = self.store.get() else {
+            return Ok(());
+        };
+        let fail = |reason: &str| {
+            self.claim_failures.fetch_add(1, Relaxed);
+            Err(Refusal {
+                error: Some("invalid_dpop_proof"),
+                reason: reason.to_string(),
+            })
+        };
+        if self.stored_proofs.load(Relaxed) > MAX_STORED_PROOFS {
+            return fail("replay record full");
+        }
+        let Ok(_permit) = self.claims.try_acquire() else {
+            return fail("replay record busy");
+        };
+        match tokio::time::timeout(
+            CLAIM_DEADLINE,
+            store.claim_proof(&id.proof, id.proof_expires, now),
+        )
+        .await
+        {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => {
+                self.pool_replays.fetch_add(1, Relaxed);
+                Err(Refusal {
+                    error: Some("invalid_dpop_proof"),
+                    reason: "proof replayed (taken at another node)".into(),
+                })
+            }
+            Ok(Err(e)) => fail(&format!("replay record unavailable: {e}")),
+            Err(_) => fail("replay record did not answer in time"),
         }
     }
 
@@ -306,13 +378,11 @@ impl Verifier {
         if t.jkt.as_deref() != Some(p.jkt.as_str()) {
             return Err(refuse("invalid_token", "token bound to another key".into()));
         }
-        let fresh = self.replay.lock().is_ok_and(|mut c| {
-            c.check(
-                &p.jti,
-                now,
-                p.iat.saturating_add(PROOF_AGE).saturating_add(PROOF_AHEAD),
-            )
-        });
+        let proof_expires = p.iat.saturating_add(PROOF_AGE).saturating_add(PROOF_AHEAD);
+        let fresh = self
+            .replay
+            .lock()
+            .is_ok_and(|mut c| c.check(&p.jti, now, proof_expires));
         if !fresh {
             return Err(refuse("invalid_dpop_proof", "proof replayed".into()));
         }
@@ -323,9 +393,19 @@ impl Verifier {
         };
         let aor = commscraft_srv_auth::normalise_aor(&address)
             .ok_or_else(|| refuse("invalid_token", "identity claim is no SIP address".into()))?;
+        let proof: [u8; 32] = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(p.jkt.as_bytes());
+            h.update([0]);
+            h.update(p.jti.as_bytes());
+            h.finalize().into()
+        };
         Ok(Some(Identity {
             aor,
             until: t.expires,
+            proof,
+            proof_expires,
         }))
     }
 }
@@ -373,6 +453,33 @@ pub async fn refresh(verifier: Arc<Verifier>, cfg: Oidc) {
                 // An unknown key: fetch again ([OIDC Core] §10.1), at most every 10 s.
                 tokio::time::sleep_until(fetched_at + UNKNOWN_KEY_GAP).await;
             }
+        }
+    }
+}
+
+/// SRV-SR-43: removes expired proofs from the pool's record and counts the live ones.
+pub async fn purge_proofs(verifier: Arc<Verifier>) {
+    let mut t = tokio::time::interval(PURGE_EVERY);
+    let mut warned = false;
+    loop {
+        t.tick().await;
+        let Some(store) = verifier.store.get() else {
+            continue;
+        };
+        match tokio::time::timeout(CLAIM_DEADLINE, store.purge_proofs(crate::server::now())).await {
+            Ok(Ok(n)) => {
+                verifier
+                    .stored_proofs
+                    .store(n, std::sync::atomic::Ordering::Relaxed);
+                if n > MAX_STORED_PROOFS && !warned {
+                    audit::warn(&format!(
+                        "oidc: {n} live proofs in the replay record: token sign-ins refused"
+                    ));
+                }
+                warned = n > MAX_STORED_PROOFS;
+            }
+            Ok(Err(e)) => audit::warn(&format!("oidc: expired proofs not removed: {e}")),
+            Err(_) => audit::warn("oidc: expired proofs not removed: no answer in time"),
         }
     }
 }

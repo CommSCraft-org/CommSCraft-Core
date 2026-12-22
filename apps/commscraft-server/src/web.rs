@@ -419,7 +419,7 @@ fn names_dpop(r: &Request) -> bool {
 /// An address book request with an access token: the proof is for the request's method and
 /// the `https` URL the provisioning announces with the request's path (no query; RFC 9449
 /// §4.2–4.3). The user is the token's SIP address and must be an enabled user (SRV-SR-03).
-fn book_with_token(
+async fn book_with_token(
     r: &Request,
     shared: &Shared,
     verifier: &crate::oidc::Verifier,
@@ -448,7 +448,17 @@ fn book_with_token(
         crate::server::now(),
     );
     let aor = match checked {
-        Ok(Some(id)) => id.aor,
+        // SRV-SR-43: the proof is taken once by the pool.
+        Ok(Some(id)) => match verifier.claim(&id, crate::server::now()).await {
+            Ok(()) => id.aor,
+            Err(refusal) => {
+                audit::warn(&format!(
+                    "address book service: access token refused: {} (peer {peer})",
+                    refusal.reason
+                ));
+                return Err(book_challenge(shared, refusal.error));
+            }
+        },
         Ok(None) => return Err(book_challenge(shared, None)),
         Err(refusal) => {
             audit::warn(&format!(
@@ -482,7 +492,7 @@ async fn book_request(r: Request, shared: &Shared, peer: SocketAddr, which: Book
     }
     // An access token (SRV-SR-31) where the provider is configured.
     if let (Some(v), true) = (shared.oidc.get(), names_dpop(&r)) {
-        if let Err(resp) = book_with_token(&r, shared, v, peer) {
+        if let Err(resp) = book_with_token(&r, shared, v, peer).await {
             return resp;
         }
         return match which {

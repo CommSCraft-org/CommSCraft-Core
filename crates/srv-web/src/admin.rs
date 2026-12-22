@@ -85,6 +85,9 @@ pub struct Counters {
     /// SRV-SR-42: failed fetches of the provider's key set, and invalidations.
     pub oidc_fetch_failures: u64,
     pub oidc_invalidations: u64,
+    /// SRV-SR-43: proofs another node had taken, and claims the store did not answer.
+    pub dpop_pool_replays: u64,
+    pub dpop_claim_failures: u64,
     /// Chats or room loads the store refused or failed; chats that did not open.
     pub chat_store_errors: u64,
     /// Relay token requests answered with tokens (SRV-SR-24).
@@ -113,6 +116,8 @@ pub struct Status {
     pub oidc_keys: u64,
     pub oidc_keys_age_seconds: u64,
     pub oidc_keys_expired: bool,
+    /// SRV-SR-43: live proofs in the pool's replay record at the last purge.
+    pub dpop_proofs_stored: u64,
     /// SRV-SR-40: presence state held (users, publications, subscription dialogs,
     /// subscriber list entries) and requests a presence budget refused or cut back.
     pub presence_publishers: u64,
@@ -490,6 +495,24 @@ pub fn metrics(s: &Status) -> String {
         "gauge",
         "1 while the key set is too old to be used (every token is refused).",
         u64::from(s.oidc_keys_expired),
+    );
+    metric(
+        "commscraft_dpop_proofs_stored",
+        "gauge",
+        "Live DPoP proofs in the pool's replay record.",
+        s.dpop_proofs_stored,
+    );
+    metric(
+        "commscraft_dpop_pool_replays",
+        "counter",
+        "DPoP proofs refused because another node had taken them.",
+        s.counters.dpop_pool_replays,
+    );
+    metric(
+        "commscraft_dpop_claim_failures",
+        "counter",
+        "Token sign-ins refused because the replay record did not answer, was busy or full.",
+        s.counters.dpop_claim_failures,
     );
     metric(
         "commscraft_oidc_fetch_failures",

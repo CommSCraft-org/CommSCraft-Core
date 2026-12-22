@@ -584,6 +584,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "rusqlite",
  "rustls",
  "rustls-webpki",
  "serde",

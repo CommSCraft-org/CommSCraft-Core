@@ -222,6 +222,20 @@ fn postgres_when_available() {
             assert_eq!(s.directory_revision().await.unwrap(), rev);
             assert!(!s.delete_user("sip:a@example.org' OR '1'='1").await.unwrap());
             assert!(s.delete_user("sip:a@example.org").await.unwrap());
+            // SRV-SR-43: one claim per proof across connections (nodes), concurrently too.
+            let id: [u8; 32] = std::array::from_fn(|i| (i as u8) ^ (std::process::id() as u8));
+            let now = 1_900_000_000 + u64::from(std::process::id() % 1000);
+            let (x, y) = tokio::join!(
+                s.claim_proof(&id, now + 65, now),
+                s2.claim_proof(&id, now + 65, now)
+            );
+            assert_eq!(
+                u8::from(x.unwrap()) + u8::from(y.unwrap()),
+                1,
+                "exactly one node takes the proof"
+            );
+            s.purge_proofs(now + 66).await.unwrap();
+            assert!(s2.claim_proof(&id, now + 200, now + 100).await.unwrap());
             let book = AddressBook {
                 imported: 7,
                 people: vec![person('a', "Alice")],
@@ -781,4 +795,37 @@ fn bad_rooms_and_chats_are_refused() {
         };
         assert!(s.insert_chat(&c, &key).await.is_err());
     });
+}
+
+/// SRV-SR-43: a proof is taken once until it expires, by any node of the same database.
+#[test]
+fn a_proof_is_claimed_once_until_it_expires() {
+    let dir = std::env::temp_dir().join(format!("cc-proofs-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("store.db");
+    let _ = std::fs::remove_file(&path);
+    let a = Store::open_sqlite(&path).unwrap();
+    let b = Store::open_sqlite(&path).unwrap();
+    block_on(async {
+        let id = [7u8; 32];
+        assert!(a.claim_proof(&id, 1_065, 1_000).await.unwrap());
+        assert!(
+            !b.claim_proof(&id, 1_070, 1_005).await.unwrap(),
+            "another node: replay"
+        );
+        assert!(
+            !a.claim_proof(&id, 1_065, 1_065).await.unwrap(),
+            "still live at expiry"
+        );
+        assert!(b.claim_proof(&[8u8; 32], 1_070, 1_005).await.unwrap());
+        assert_eq!(a.purge_proofs(1_066).await.unwrap(), 1);
+        assert!(
+            b.claim_proof(&id, 1_200, 1_100).await.unwrap(),
+            "expired: new"
+        );
+        assert!(a.claim_proof(&[1u8; 31], 1, 0).await.is_err());
+        assert!(a.claim_proof(&id, u64::MAX, 0).await.is_err());
+    });
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
 }

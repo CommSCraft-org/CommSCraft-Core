@@ -60,6 +60,8 @@ aws-lc-rs = "1.20.0"
 base64 = "0.23.1"
 commscraft-register = { workspace = true }
 commscraft-sipae = { workspace = true }
+# A store whose replay table is gone (SRV-SR-43 tests).
+rusqlite = "0.44"
 # Paused clock for the deadline tests.
 tokio = { version = "1", features = ["test-util"] }
 
