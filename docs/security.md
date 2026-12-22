@@ -161,7 +161,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 - **SRV-SR-14** The audit log is append-only with a hash chain; configuration is checked at start.
   External anchors and failure handling: SRV-SR-45.
 - **SRV-SR-15** Dependencies pinned in `Cargo.lock`, checked with `cargo deny`; a CycloneDX SBOM
-  per release (`tools/sbom.sh`); reproducible builds.
+  per release (`tools/sbom.sh`, and in CI with signatures: SRV-SR-48); reproducible builds.
 - **SRV-SR-16** Secrets and persistent conversation data are encrypted at rest (AES-256-GCM),
   keys kept outside the database. Persistent chats: sealed one by one with a random 96-bit
   nonce, the room, chat ID and time as associated data (a row moved or changed does not open);
