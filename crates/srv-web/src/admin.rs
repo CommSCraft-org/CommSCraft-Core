@@ -99,6 +99,13 @@ pub struct Status {
     pub connections: u64,
     pub registered_endpoints: u64,
     pub security_associations: u64,
+    /// SRV-SR-40: presence state held (users, publications, subscription dialogs,
+    /// subscriber list entries) and requests a presence budget refused or cut back.
+    pub presence_publishers: u64,
+    pub presence_instances: u64,
+    pub presence_dialogs: u64,
+    pub presence_subscriber_entries: u64,
+    pub presence_budget_refusals: u64,
     pub store: String,
     pub schema_version: i64,
     pub counters: Counters,
@@ -397,6 +404,36 @@ pub fn metrics(s: &Status) -> String {
         "counter",
         "Cluster messages dropped: the sending node is not responsible for the user or room.",
         s.counters.peer_refusals,
+    );
+    for (name, help, v) in [
+        (
+            "commscraft_presence_publishers",
+            "Users presence holds state for (at home here or watched from here).",
+            s.presence_publishers,
+        ),
+        (
+            "commscraft_presence_instances",
+            "Presence publications held.",
+            s.presence_instances,
+        ),
+        (
+            "commscraft_presence_dialogs",
+            "Presence subscription dialogs.",
+            s.presence_dialogs,
+        ),
+        (
+            "commscraft_presence_subscriber_entries",
+            "Entries in the users' subscriber lists.",
+            s.presence_subscriber_entries,
+        ),
+    ] {
+        metric(name, "gauge", help, v);
+    }
+    metric(
+        "commscraft_presence_budget_refusals",
+        "counter",
+        "Presence requests a budget refused or cut back (instances, dialogs per user, lists).",
+        s.presence_budget_refusals,
     );
     metric(
         "commscraft_registered_endpoints",

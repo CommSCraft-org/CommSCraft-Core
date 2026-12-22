@@ -116,6 +116,12 @@ pub struct Config {
     pub max_contacts: usize,
     /// Category subscription dialogs per endpoint (one per 100 contacts plus extra watches).
     pub max_category_dialogs: usize,
+    /// Instances of one publisher, whatever their size (SRV-SR-40; 413 beyond).
+    pub max_instances: usize,
+    /// Subscription dialogs of one user over all its endpoints (SRV-SR-40; the oldest dialog
+    /// ends). The registrar bounds the endpoints of a user as well; this bound holds on its
+    /// own, whatever the registrar's setting.
+    pub max_dialogs_per_user: usize,
 }
 
 impl Default for Config {
@@ -132,6 +138,10 @@ impl Default for Config {
             max_subscribers: 5000,
             max_contacts: 1000,
             max_category_dialogs: 32,
+            max_instances: 512,
+            // 8 endpoints (the registrar's default) with a self, a contact list and 32
+            // category dialogs each.
+            max_dialogs_per_user: 8 * 34,
         }
     }
 }
@@ -290,7 +300,28 @@ pub struct Presence {
     next: u64,
     /// The time of the request or tick being processed.
     now: u64,
+    /// SRV-SR-40: subscriber list entries each user caused (at most `max_contacts`).
+    listed: HashMap<String, usize>,
+    /// SRV-SR-40: requests refused or cut back by a budget, per budget.
+    refused: BTreeMap<&'static str, u64>,
 }
+
+/// SRV-SR-40: what presence holds, and how often a budget refused something.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub publishers: usize,
+    pub instances: usize,
+    pub dialogs: usize,
+    pub subscriber_entries: usize,
+    pub contact_books: usize,
+    /// Budget → requests refused or cut back.
+    pub refused: BTreeMap<&'static str, u64>,
+}
+
+/// Most containers of one publisher (the defaults are 9; more are rare).
+pub const MAX_CONTAINERS: usize = 64;
+/// Most subscriber list additions waiting for other nodes.
+const MAX_SUBSCRIBER_ADDS: usize = 10_000;
 
 fn limits() -> Limits {
     Limits {
@@ -419,11 +450,60 @@ impl Presence {
             sync: sync::State::default(),
             next: 1,
             now: 0,
+            listed: HashMap::new(),
+            refused: BTreeMap::new(),
         }
     }
 
     pub fn dialogs(&self) -> usize {
         self.dialogs.len()
+    }
+
+    /// SRV-SR-40: the state held and the budget refusals so far.
+    pub fn usage(&self) -> Usage {
+        Usage {
+            publishers: self.publishers.len(),
+            instances: self.publishers.values().map(|p| p.instances.len()).sum(),
+            dialogs: self.dialogs.len(),
+            subscriber_entries: self.publishers.values().map(|p| p.subscribers.len()).sum(),
+            contact_books: self.books.len(),
+            refused: self.refused.clone(),
+        }
+    }
+
+    fn over_budget(&mut self, budget: &'static str) {
+        let n = self.refused.entry(budget).or_insert(0);
+        *n = n.saturating_add(1);
+    }
+
+    /// Adds `subscriber` to the subscriber list of `publisher` (at home here) within the
+    /// budgets: `max_subscribers` per list, `max_contacts` lists per subscriber (SRV-SR-40).
+    pub(crate) fn list_subscriber(&mut self, publisher: &str, subscriber: &str) {
+        let max = self.cfg.max_subscribers;
+        let max_lists = self.cfg.max_contacts;
+        let listed = self.listed.get(subscriber).copied().unwrap_or(0);
+        if self
+            .publishers
+            .get(publisher)
+            .is_some_and(|p| p.subscribers.contains_key(subscriber))
+        {
+            return;
+        }
+        let full = self
+            .publishers
+            .get(publisher)
+            .is_some_and(|p| p.subscribers.len() >= max);
+        if full || listed >= max_lists {
+            self.over_budget(if full { "subscribers" } else { "listed" });
+            return;
+        }
+        let p = self.publisher(publisher);
+        p.subscribers
+            .insert(subscriber.to_string(), Subscriber::default());
+        p.subscribers_version = p.subscribers_version.saturating_add(1);
+        self.subscribers_changed.insert(publisher.to_string());
+        self.listed
+            .insert(subscriber.to_string(), listed.saturating_add(1));
     }
 
     fn ours(&self, aor: &str) -> bool {
@@ -621,6 +701,13 @@ impl Presence {
             return Err((409, Refusal::Conflict, Some(f)));
         }
         if publisher.size() > self.cfg.max_publisher {
+            return Err((413, Refusal::TooLarge, None));
+        }
+        // SRV-SR-40: the number of instances and containers counts as well, not only bytes.
+        if publisher.instances.len() > self.cfg.max_instances
+            || publisher.containers.len() > MAX_CONTAINERS
+        {
+            self.over_budget("instances");
             return Err((413, Refusal::TooLarge, None));
         }
         let aggregate = changed.iter().any(|(c, cat)| {
@@ -927,6 +1014,10 @@ impl Presence {
             entry.version = entry.version.saturating_add(1);
             touched.push(id);
         }
+        if p.containers.len() > MAX_CONTAINERS {
+            self.over_budget("containers");
+            return Err((413, Refusal::TooLarge, None));
+        }
         self.publishers.insert(ep.aor.to_string(), p);
         self.mark_changed(ep.aor);
         let _ = now;
@@ -1084,6 +1175,16 @@ impl Presence {
             mine.sort_unstable();
             let excess = (mine.len() + 1).saturating_sub(self.cfg.max_category_dialogs.max(1));
             for id in mine.into_iter().take(excess) {
+                self.dialogs.remove(&id);
+            }
+        }
+        // SRV-SR-40: the user's dialogs over all endpoints; the oldest end.
+        let mut all: Vec<u64> = self.dialogs.of_user(ep.aor).map(|(id, _)| id).collect();
+        let excess = (all.len() + 1).saturating_sub(self.cfg.max_dialogs_per_user.max(1));
+        if excess > 0 {
+            self.over_budget("dialogs per user");
+            all.sort_unstable();
+            for id in all.into_iter().take(excess) {
                 self.dialogs.remove(&id);
             }
         }
@@ -1486,20 +1587,17 @@ impl Presence {
             self.new_dialog(req, ep, Kind::Category(resolved.clone()), expires, now, rng)
         };
         // Subscriber list entries (§3.4.5.1.3: a context element adds the subscriber).
-        let max_subscribers = self.cfg.max_subscribers;
         for uri in contexts {
             // A publisher at home on another node keeps its list there.
             if !self.is_local(&uri) {
-                self.sync.subscriber_adds.push((uri, ep.aor.to_string()));
+                if self.sync.subscriber_adds.len() < MAX_SUBSCRIBER_ADDS {
+                    self.sync.subscriber_adds.push((uri, ep.aor.to_string()));
+                } else {
+                    self.over_budget("subscriber adds");
+                }
                 continue;
             }
-            let p = self.publisher(&uri);
-            if !p.subscribers.contains_key(ep.aor) && p.subscribers.len() < max_subscribers {
-                p.subscribers
-                    .insert(ep.aor.to_string(), Subscriber::default());
-                p.subscribers_version = p.subscribers_version.saturating_add(1);
-                self.subscribers_changed.insert(uri.clone());
-            }
+            self.list_subscriber(&uri, ep.aor);
         }
         let fallback;
         let dlg = match dialog_id.and_then(|id| self.dialogs.get(&id)) {
@@ -1800,6 +1898,11 @@ impl Presence {
     pub fn tick(&mut self, now: u64) -> Vec<Notify> {
         self.now = now;
         self.dialogs.retain(|d| d.expires_at > now);
+        // SRV-SR-40: without a cluster nobody takes the node's messages for other nodes.
+        if self.local.is_none() {
+            let _ = self.take_sync();
+        }
+        self.forget_orphans();
         let mut out = Vec::new();
         for aor in std::mem::take(&mut self.subscribers_changed) {
             out.extend(self.notify_self(&aor, None, Scope::Subscribers));
@@ -1825,6 +1928,24 @@ impl Presence {
             out.extend(self.after_change(&aor, changed, now));
         }
         out
+    }
+}
+
+impl Presence {
+    /// SRV-SR-40: publishers nobody needs any more – no instance, no subscriber list, the
+    /// default containers, nobody watching and no dialog of the user – are forgotten.
+    fn forget_orphans(&mut self) {
+        let fresh = Publisher::new();
+        let dialogs = &self.dialogs;
+        self.publishers.retain(|aor, p| {
+            !(p.instances.is_empty()
+                && p.subscribers.is_empty()
+                && p.containers == fresh.containers
+                && p.subscribers_version == 0
+                && p.delegates_version == 0
+                && !dialogs.watched(aor)
+                && dialogs.of_user(aor).next().is_none())
+        });
     }
 }
 

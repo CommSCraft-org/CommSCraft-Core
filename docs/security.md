@@ -450,6 +450,32 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-40** Presence stays within budgets per user, per dialog and per publisher, also
+  for sessions that live for days.
+  - Per publisher:
+    - at most `max_publication` bytes per publication and `max_publisher` bytes in all;
+    - at most 512 instances, however small;
+    - at most 64 containers.
+    - Beyond that the request gets `413`.
+  - Per endpoint: one self and one contact list dialog, and 32 category dialogs.
+  - Per user: at most 272 subscription dialogs over all endpoints. The registrar bounds the
+    endpoints as well, but this limit holds on its own. The oldest dialog ends.
+  - Per subscription: at most 1000 resources.
+  - Subscriber lists:
+    - at most 5000 entries per list;
+    - a user enters at most `max_contacts` (1000) lists;
+    - lists are kept in memory and only grow until a restart, so the limit counts the lists
+      a user entered since the start.
+  - At most 10 000 subscriber-list additions wait for other nodes.
+  - Every tick:
+    - expired dialogs and publications go;
+    - users nobody needs any more go (no publication, no subscriber list, default containers,
+      nobody watching and no dialog of their own);
+    - on a node without a cluster, the queues for other nodes are emptied.
+  - Usage is exported as gauges: `commscraft_presence_publishers`, `_instances`, `_dialogs`,
+    `_subscriber_entries`. Refusals are counted in `commscraft_presence_budget_refusals`.
+  - (BSI IT-Grundschutz APP.4.3/SYS.1.1, NIST SP 800-53 SC-5/SC-6/SI-10, IEC 62443-3-3 SR 7.1/SR 7.2,
+    CIS IG3 Control 13.)
 - **SRV-SR-39** Object authorization of cluster messages. A node certificate (SRV-SR-21/37)
   proves which node sent a message. The node may speak only for the users at home on it and
   for its own rooms, as the receiver's partition map has it when the message arrives.

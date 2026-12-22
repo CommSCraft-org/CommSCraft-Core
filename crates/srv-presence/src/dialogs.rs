@@ -65,6 +65,16 @@ impl Dialogs {
     }
 
     /// Publishers whose watched state changed, with the state now.
+    /// Whether a dialog here watches `publisher`.
+    pub(crate) fn watched(&self, publisher: &str) -> bool {
+        self.watchers.contains_key(publisher)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn transitions_waiting(&self) -> usize {
+        self.transitions.len()
+    }
+
     pub(crate) fn take_transitions(&mut self) -> BTreeMap<String, bool> {
         std::mem::take(&mut self.transitions)
     }

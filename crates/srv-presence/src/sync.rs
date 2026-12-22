@@ -7,7 +7,7 @@
 //! The nodes form one trust domain (SRV-SR-21): a replica is what the home node accepted from
 //! the publisher; it is still bounded here like a publication.
 
-use super::{Container, Expire, Instance, Notify, Presence, Publisher, Subscriber};
+use super::{Container, Expire, Instance, Notify, Presence, Publisher};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Which users are at home on this node.
@@ -50,9 +50,6 @@ pub(crate) struct State {
     pub(crate) subscriber_adds: Vec<(String, String)>,
     changed: BTreeSet<String>,
 }
-
-/// Most containers in a replica (the defaults are 9; more are rare).
-const MAX_CONTAINERS: usize = 64;
 
 impl Presence {
     /// Sets which users are at home on this node (default: all).
@@ -132,7 +129,7 @@ impl Presence {
             .containers
             .iter()
             .all(|(_, m)| m.len() <= self.cfg.max_members);
-        if snap.containers.len() > MAX_CONTAINERS
+        if snap.containers.len() > crate::MAX_CONTAINERS
             || !members_ok
             || size > self.cfg.max_publisher
             || snap
@@ -216,13 +213,6 @@ impl Presence {
         if !self.is_local(publisher) {
             return;
         }
-        let max = self.cfg.max_subscribers;
-        let p = self.publisher(publisher);
-        if !p.subscribers.contains_key(subscriber) && p.subscribers.len() < max {
-            p.subscribers
-                .insert(subscriber.to_string(), Subscriber::default());
-            p.subscribers_version = p.subscribers_version.saturating_add(1);
-            self.subscribers_changed.insert(publisher.to_string());
-        }
+        self.list_subscriber(publisher, subscriber);
     }
 }
