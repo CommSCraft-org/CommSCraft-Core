@@ -627,6 +627,13 @@ impl Proxy {
         if c.conn != conn {
             return Vec::new();
         }
+        // SRV-SR-46: the response carries the forwarded request's Call-ID and CSeq (or is the
+        // answer to our CANCEL of it); anything else changes nothing.
+        if !commscraft_srv_auth::TxKey::of(&c.request)
+            .is_some_and(|tx| tx.answered_by(resp, c.cancelled.then_some("CANCEL")))
+        {
+            return Vec::new();
+        }
         let cseq_method = resp
             .cseq()
             .ok()

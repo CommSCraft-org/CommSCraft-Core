@@ -215,6 +215,8 @@ struct World {
     store_silent: bool,
     /// Every message a core sent: (node, connection, message).
     sent: Vec<(usize, u64, commscraft_sip_msg::Message)>,
+    /// What the clients sent: (connection, message).
+    from_clients: Vec<(u64, commscraft_sip_msg::Message)>,
     /// Disabled addresses (the directory, SRV-SR-34).
     disabled: Vec<String>,
     /// Directory revisions announced by another node, per node.
@@ -269,6 +271,7 @@ impl World {
             store_fails: false,
             store_silent: false,
             sent: Vec::new(),
+            from_clients: Vec::new(),
             disabled: Vec::new(),
             users_changed: vec![Vec::new(); 2],
             rng: Lcg(11),
@@ -400,7 +403,10 @@ impl World {
     ) {
         for o in outs {
             match o {
-                SOut::Send(m) => q.push_back((self.node[i], i as u64 + 1, m)),
+                SOut::Send(m) => {
+                    self.from_clients.push((i as u64 + 1, m.clone()));
+                    q.push_back((self.node[i], i as u64 + 1, m));
+                }
                 SOut::Event(e) => self.events[i].push(e),
                 _ => {}
             }
@@ -1713,4 +1719,66 @@ fn an_answer_from_a_node_that_is_not_the_recipients_home_is_refused() {
     assert!(out.iter().any(|o| matches!(o,
         Output::Audit(AuditEvent::PeerRefused { what: "response", aor, .. }) if aor == "sip:alice@example.test")), "{out:?}");
     assert_eq!(w.cores[0].conferences(), (1, 3), "Alice is still in");
+}
+
+/// SRV-SR-46: Bob's signed answer to his own forward, put on the branch of the forward meant
+/// for Carol (the Via is outside the signature, [MS-SIPAE] §3.2.5.1.2): not Carol's answer.
+/// Nobody leaves, the delivery waits, and Carol is reported with 408 once it times out.
+#[test]
+fn an_answer_moved_to_another_transaction_changes_nothing() {
+    let mut w = World::new();
+    start_group(&mut w);
+    w.gone[2] = true;
+    let before = w.conferences();
+    let conv = w.group_conversation(0);
+    let (mark, from_mark) = (w.sent.len(), w.from_clients.len());
+    w.command(
+        0,
+        Command::SendText {
+            conversation: conv,
+            text: "Hallo?".into(),
+        },
+    );
+    let to_carol = w.sent[mark..]
+        .iter()
+        .find(|(_, c, m)| *c == 3 && m.method() == Some("MESSAGE"))
+        .map(|(_, _, m)| m.clone())
+        .unwrap();
+    let mut moved = w.from_clients[from_mark..]
+        .iter()
+        .find(|(c, m)| {
+            *c == 2
+                && m.status_code() == Some(200)
+                && m.cseq()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|q| q.method == "MESSAGE")
+        })
+        .map(|(_, m)| m.clone())
+        .expect("Bob answered his forward");
+    let carol_via = to_carol.header_values("Via").next().unwrap().to_string();
+    let top = moved
+        .headers
+        .iter_mut()
+        .find(|h| h.name.eq_ignore_ascii_case("Via"))
+        .unwrap();
+    top.value = carol_via;
+    w.run(vec![(1, vec![SOut::Send(moved)])], Vec::new());
+    assert_eq!(w.conferences(), before, "nobody left");
+    assert!(
+        !w.events[0]
+            .iter()
+            .any(|e| matches!(e, Event::NotDeliveredTo { .. })),
+        "{:?}",
+        w.events[0]
+    );
+    w.advance(9);
+    assert!(
+        w.events[0].iter().any(|e| matches!(
+            e,
+            Event::NotDeliveredTo { recipient, status: 408, .. } if recipient == "sip:carol@example.test"
+        )),
+        "{:?}",
+        w.events[0]
+    );
 }

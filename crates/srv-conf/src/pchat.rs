@@ -266,8 +266,8 @@ pub(crate) struct State {
     /// their participants and the users joined here before.
     touched: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
     sessions: HashMap<(String, String), Session>,
-    /// Our INFO branches → (aor, epid, sent).
-    pending: HashMap<String, (String, String, u64)>,
+    /// Our INFO branches → (aor, epid, sent, the request's transaction key: SRV-SR-46).
+    pending: HashMap<String, (String, String, u64, TxKey)>,
     next_envid: u64,
 }
 
@@ -992,10 +992,12 @@ impl Conferencing {
         let mut m = in_dialog_request(&self.cfg, "INFO", &s.local, &s.dlg, &branch);
         m.push_header("Content-Type", "text/plain");
         m.body = body.into_bytes();
-        if self.pchat.pending.len() < self.cfg.max_chat_sessions.saturating_mul(4) {
-            self.pchat
-                .pending
-                .insert(branch, (key.0.clone(), key.1.clone(), now));
+        if let Some(tx) = TxKey::of(&m) {
+            if self.pchat.pending.len() < self.cfg.max_chat_sessions.saturating_mul(4) {
+                self.pchat
+                    .pending
+                    .insert(branch, (key.0.clone(), key.1.clone(), now, tx));
+            }
         }
         Some(Out::Send {
             aor: key.0.clone(),
@@ -1803,15 +1805,26 @@ impl Conferencing {
     /// Whether `msg` answers one of our persistent chat INFOs; an answer that says the endpoint
     /// is gone (404, 408, 410, 480, 481) ends its dialog.
     /// The user a pending chat request with `branch` went to.
-    pub(crate) fn pchat_recipient(&self, branch: &str) -> Option<String> {
-        self.pchat.pending.get(branch).map(|(a, _, _)| a.clone())
+    pub(crate) fn pchat_recipient(&self, branch: &str, msg: &Message) -> Option<String> {
+        self.pchat
+            .pending
+            .get(branch)
+            .filter(|(_, _, _, tx)| tx.answered_by(msg, None))
+            .map(|(a, _, _, _)| a.clone())
     }
 
     pub(crate) fn pchat_response(&mut self, msg: &Message, code: u16) -> bool {
         let Some(branch) = top_branch(msg) else {
             return false;
         };
-        let Some((aor, epid, _)) = self.pchat.pending.remove(&branch) else {
+        let Some((_, _, _, tx)) = self.pchat.pending.get(&branch) else {
+            return false;
+        };
+        // SRV-SR-46: ours, but not an answer to that request: ignored, nothing changes.
+        if !tx.answered_by(msg, None) {
+            return true;
+        }
+        let Some((aor, epid, _, _)) = self.pchat.pending.remove(&branch) else {
             return false;
         };
         if matches!(code, 404 | 408 | 410 | 480 | 481) {
@@ -1828,7 +1841,7 @@ impl Conferencing {
     pub(crate) fn pchat_tick(&mut self, now: u64) {
         self.pchat
             .pending
-            .retain(|_, (_, _, sent)| sent.saturating_add(PENDING_TTL) > now);
+            .retain(|_, (_, _, sent, _)| sent.saturating_add(PENDING_TTL) > now);
         if let Some(keep) = self.cfg.chat_retention {
             for r in self.pchat.rooms.values_mut() {
                 while r

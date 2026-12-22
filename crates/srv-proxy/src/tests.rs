@@ -143,6 +143,22 @@ fn an_invite_is_forked_marked_and_answered_back() {
     assert_eq!(up[0].msg.header_values("Authorization").count(), 0);
     // A response on the wrong connection is ignored.
     assert!(p.on_response(&answer(&b3.msg, 200, "t3"), 2, 1).is_empty());
+    // SRV-SR-46: on the right connection with the right branch, but another Call-ID or CSeq:
+    // ignored, and the transaction is unchanged (the real 200 below still goes up).
+    let with = |name: &str, value: &str| {
+        let mut r = answer(&b3.msg, 200, "t3");
+        r.headers.retain(|h| !h.name.eq_ignore_ascii_case(name));
+        r.push_header(name, value);
+        r
+    };
+    for wrong in [
+        with("Call-ID", "forged@example.test"),
+        with("CSeq", "2 INVITE"),
+        with("CSeq", "1 BYE"),
+        with("CSeq", "1 CANCEL"),
+    ] {
+        assert!(p.on_response(&wrong, 3, 2).is_empty());
+    }
     // 200 from the other: to the caller, and the first branch is cancelled.
     let out2 = p.on_response(&answer(&b3.msg, 200, "t3"), 3, 2);
     assert_eq!(out2.len(), 2);

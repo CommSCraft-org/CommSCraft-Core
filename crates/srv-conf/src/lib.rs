@@ -31,7 +31,7 @@ pub mod pchat;
 pub use av::{media_source_ids, AvMedia, NoAv, AV};
 use c3p::{Admission, Role};
 use commscraft_sip_msg::Message;
-use commscraft_srv_auth::{response, Random};
+use commscraft_srv_auth::{response, Random, TxKey};
 use commscraft_xml::escape;
 pub use meetings::{MeetingRecord, Persist};
 pub use pchat::{Behavior, ChatRecord, RoomRecord};
@@ -562,9 +562,9 @@ pub struct Conferencing {
     conferences: HashMap<Key, Conference>,
     deliveries: HashMap<u64, Delivery>,
     next_delivery: u64,
-    /// Branch of a forwarded MESSAGE → (delivery, recipient URI).
-    /// Our MESSAGE branches → (delivery, recipient AOR, recipient epid).
-    pending: HashMap<String, (u64, String, String)>,
+    /// Our MESSAGE branches → (delivery, recipient AOR, recipient epid, the request's
+    /// transaction key: SRV-SR-46).
+    pending: HashMap<String, (u64, String, String, TxKey)>,
     /// Meetings deleted lately (organizer, lower-case Conference-Id) → when: a load from the
     /// store must not bring one back before its deletion was written (`meetings`).
     deleted: HashMap<(String, String), u64>,
@@ -1910,9 +1910,9 @@ impl Conferencing {
         }
         m.push_header("Message-Id", &s.message_id.to_string());
         m.body = body;
-        if let Some(d) = delivery {
+        if let (Some(d), Some(tx)) = (delivery, TxKey::of(&m)) {
             self.pending
-                .insert(branch, (d, aor.to_string(), ep.epid.clone()));
+                .insert(branch, (d, aor.to_string(), ep.epid.clone(), tx));
         }
         Some(Out::Send {
             aor: aor.to_string(),
@@ -2055,13 +2055,14 @@ impl Conferencing {
     }
 
     /// The user a response to one of our requests has to come from (SRV-SR-39): the
-    /// recipient of the request with the response's branch, if one is waiting.
+    /// recipient of the request with the response's branch, if one is waiting and the
+    /// response carries that request's Call-ID and CSeq (SRV-SR-46).
     pub fn response_recipient(&self, msg: &Message) -> Option<String> {
         let b = top_branch(msg)?;
-        self.pending
-            .get(&b)
-            .map(|(_, r, _)| r.clone())
-            .or_else(|| self.pchat_recipient(&b))
+        match self.pending.get(&b) {
+            Some((_, r, _, tx)) => tx.answered_by(msg, None).then(|| r.clone()),
+            None => self.pchat_recipient(&b, msg),
+        }
     }
 
     /// A response to a request we sent: a forwarded MESSAGE counts for its IMDN; other answers
@@ -2082,7 +2083,15 @@ impl Conferencing {
         let Some(branch) = top_branch(msg) else {
             return Vec::new();
         };
-        let Some((id, recipient, epid)) = self.pending.remove(&branch) else {
+        // SRV-SR-46: an answer that does not match the request changes nothing.
+        if !self
+            .pending
+            .get(&branch)
+            .is_some_and(|(_, _, _, tx)| tx.answered_by(msg, None))
+        {
+            return Vec::new();
+        }
+        let Some((id, recipient, epid, _)) = self.pending.remove(&branch) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -2177,10 +2186,10 @@ impl Conferencing {
             let missing: Vec<String> = self
                 .pending
                 .iter()
-                .filter(|(_, (d, _, _))| *d == id)
-                .map(|(_, (_, r, _))| r.clone())
+                .filter(|(_, (d, _, _, _))| *d == id)
+                .map(|(_, (_, r, _, _))| r.clone())
                 .collect();
-            self.pending.retain(|_, (d, _, _)| *d != id);
+            self.pending.retain(|_, (d, _, _, _)| *d != id);
             if let Some(mut d) = self.deliveries.remove(&id) {
                 for r in missing {
                     d.failures.push((r, 408));
@@ -2290,7 +2299,7 @@ impl Conferencing {
         }
         self.deliveries.retain(|_, d| d.key != *k);
         let live: std::collections::HashSet<u64> = self.deliveries.keys().copied().collect();
-        self.pending.retain(|_, (d, _, _)| live.contains(d));
+        self.pending.retain(|_, (d, _, _, _)| live.contains(d));
         out.push(Out::Audit(Audit::Ended {
             organizer: c.organizer.clone(),
             conference: c.id.clone(),

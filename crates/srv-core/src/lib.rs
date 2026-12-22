@@ -871,7 +871,20 @@ impl Core {
         // Responses: to requests the proxy forwarded, signed by the answering endpoint.
         if msg.is_response() {
             return match self.auth.verify_response(msg, conn) {
-                Ok(_) if Conferencing::owns_response(msg) => {
+                Ok(sa) if Conferencing::owns_response(msg) => {
+                    // SRV-SR-46: an answer to the conferencing comes from the user the request
+                    // went to, and matches that request; anything else changes nothing.
+                    let from = self
+                        .auth
+                        .identity(sa)
+                        .and_then(|(_, aor)| commscraft_srv_auth::normalise_aor(aor));
+                    let to = self
+                        .conferencing
+                        .response_recipient(msg)
+                        .and_then(|r| commscraft_srv_auth::normalise_aor(&r));
+                    if from.is_none() || from != to {
+                        return Vec::new();
+                    }
                     let outs = self.conferencing.on_response(msg, now, &mut *env.rng);
                     self.conf_out(outs, ReplyTo::Nobody, now, &mut *env.rng)
                 }

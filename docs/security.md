@@ -526,6 +526,36 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Without a store (a single node) the node's own cache is the check.
   - Telemetry: `commscraft_dpop_proofs_stored`, `commscraft_dpop_pool_replays` and
     `commscraft_dpop_claim_failures`.
+- **SRV-SR-46** A SIP response changes state only if it answers the request it claims to
+  answer, from the party that request went to.
+  - **Invariant:** a response is matched to one of our client transactions by:
+    - the top Via branch (RFC 3261 §17.1.3);
+    - the connection the request was sent on;
+    - the request's Call-ID and CSeq number and method (§8.2.6.2: a response copies them).
+
+    The answer to our CANCEL of a forwarded INVITE has the same number, with method CANCEL.
+    A response that fails any of these is dropped. It changes no transaction, delivery,
+    roster or dialog, and the request stays pending until its own answer or timeout.
+  - **Where:**
+    - the proxy, for forwarded requests on the right connection;
+    - the conferencing, for chat forwards with their IMDN and for persistent chat INFOs: the
+      transaction key is stored with each pending request.
+  - **Identity:**
+    - From a client connection, the response must verify against that connection's
+      security association (signature, replay counter, or for a transport-authenticated
+      connection the To address). For the conferencing, the authenticated user must also be
+      the request's recipient. That last check is defence in depth: the signature already
+      covers Call-ID, CSeq and To, and the client does not learn another participant's
+      dialog.
+    - From another node, the response must come over the link of the recipient's home node
+      (SRV-SR-39).
+  - **Failover:** a request that is answered by nobody (node or endpoint gone) still ends by
+    its timeout (408 to the sender), as before.
+  - **Frameworks:**
+    - documented: RFC 3261 §8.2.6.2, §16.7, §17.1.3;
+    - inference: IEC 62443-3-3 SR 3.5 (input validation) and SR 3.1 (communication
+      integrity); NIST SP 800-53 SC-23 (session authenticity) and SI-10; BSI IT-Grundschutz
+      APP.3.1.A1/OPS.1.1.6 (secure processing of external input).
 - **SRV-SR-45** The audit chain (SRV-SR-14) is anchored outside the log host, and failures of
   the audit output are handled.
   - Threat model:
