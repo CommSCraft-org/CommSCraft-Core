@@ -44,7 +44,11 @@ comes back (responses with the requester's SA, requests with the SA of the recei
   behaviour PV-12 decides the code).
 - **Roles:** the organizer is presenter; others get at most what they asked for, presenter only as
   preset presenter or through `autopromote` (company or everyone; every user here is an
-  authenticated user of the organization).
+  authenticated user of the organization). That policy only applies where nobody decided: an
+  authorized modifyUserRoles is kept for the conference's life (a scheduled meeting: its current
+  run) and wins on every further endpoint and every re-join, also after removal; a further
+  endpoint never raises a decided role (SRV-SR-35). The organizer may make itself presenter
+  again after demoting itself.
 - **Admission:** `openAuthenticated` admits every authenticated user, `closedAuthenticated` only
   the preset users, `anonymous` is refused. A locked conference admits only the organizer until
   the lobby is built.

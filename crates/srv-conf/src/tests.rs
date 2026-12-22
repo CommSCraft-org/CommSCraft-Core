@@ -1643,3 +1643,133 @@ fn a_meeting_names_its_join_url() {
 
 #[path = "av_tests.rs"]
 mod av_tests;
+
+/// Leaves the focus: BYE in the focus dialog.
+fn leave_focus(e: &mut Conferencing, aor: &str, epid: &str, call_id: &str, tag: &str) {
+    let m = request("BYE", &focus(e), aor, call_id, Some(tag));
+    let t = e.target(&focus(e)).unwrap();
+    let out = e.on_request(&t, &m, &who(aor, epid), NOW, &mut Lcg(6));
+    assert_eq!(status(&out), 200, "{out:?}");
+}
+
+/// The role the focus grants `aor` joining from `epid` (asking for presenter).
+fn granted(e: &mut Conferencing, aor: &str, epid: &str, call_id: &str) -> (String, String) {
+    let (code, out) = join(e, aor, epid, call_id);
+    assert_eq!(code, 200, "{out:?}");
+    (
+        c3p_answer(&out).role.unwrap_or_default(),
+        to_tag(reply_of(&out)),
+    )
+}
+
+/// SRV-SR-35: an explicit demotion outlives further endpoints, leaving and re-joining, and
+/// the autopromote policy; only an authorized decision lifts it. A promotion lasts the same way.
+/// The organizer may make itself presenter again after demoting itself.
+#[test]
+fn explicit_role_decisions_last_for_the_conference() {
+    let mut e = engine();
+    // Autopromote "company": everyone would be presenter by policy.
+    create_chat(&mut e);
+    let (_, ta) = granted(&mut e, ALICE, "e1", "fa");
+    let (role, tb) = granted(&mut e, BOB, "e2", "fb");
+    assert_eq!(role, "presenter");
+    let f = focus(&e);
+    let ok = |out: &[Out]| c3p_answer(out).code == client::Code::Success;
+    let out = info(
+        &mut e,
+        ALICE,
+        "fa",
+        &ta,
+        client::modify_user_roles(1, ALICE, &f, BOB, client::Role::Attendee).unwrap(),
+    );
+    assert!(ok(&out));
+    assert!(out.iter().any(|o| matches!(o, Out::Audit(Audit::Control {
+        by, action: "made attendee", user: Some(u), .. }) if by == ALICE && u == BOB)));
+    // A second endpoint asking for presenter: still attendee, and so is the first.
+    let (role, tb2) = granted(&mut e, BOB, "e4", "fb2");
+    assert_eq!(role, "attendee");
+    // Both endpoints leave; he comes back: attendee, despite autopromote.
+    leave_focus(&mut e, BOB, "e2", "fb", &tb);
+    leave_focus(&mut e, BOB, "e4", "fb2", &tb2);
+    assert_eq!(e.participants(), 1);
+    let (role, tb) = granted(&mut e, BOB, "e2", "fb3");
+    assert_eq!(role, "attendee");
+    // He cannot lift it himself.
+    let out = info(
+        &mut e,
+        BOB,
+        "fb3",
+        &tb,
+        client::modify_user_roles(2, BOB, &f, BOB, client::Role::Presenter).unwrap(),
+    );
+    assert_eq!(c3p_answer(&out).reason.as_deref(), Some("unauthorized"));
+    // Removed and back: the decision stays.
+    let out = info(
+        &mut e,
+        ALICE,
+        "fa",
+        &ta,
+        client::delete_user(3, ALICE, &f, BOB).unwrap(),
+    );
+    assert!(ok(&out));
+    let (role, _) = granted(&mut e, BOB, "e2", "fb4");
+    assert_eq!(role, "attendee");
+    // The organizer promotes him: that lasts across a re-join too.
+    let out = info(
+        &mut e,
+        ALICE,
+        "fa",
+        &ta,
+        client::modify_user_roles(4, ALICE, &f, BOB, client::Role::Presenter).unwrap(),
+    );
+    assert!(ok(&out));
+    let (role, _) = granted(&mut e, BOB, "e5", "fb5");
+    assert_eq!(role, "presenter");
+    // The organizer demotes itself, rejoins as attendee, and may make itself presenter again.
+    let out = info(
+        &mut e,
+        ALICE,
+        "fa",
+        &ta,
+        client::modify_user_roles(5, ALICE, &f, ALICE, client::Role::Attendee).unwrap(),
+    );
+    assert!(ok(&out));
+    leave_focus(&mut e, ALICE, "e1", "fa", &ta);
+    let (role, ta) = granted(&mut e, ALICE, "e1", "fa2");
+    assert_eq!(role, "attendee");
+    let out = info(
+        &mut e,
+        ALICE,
+        "fa2",
+        &ta,
+        client::modify_user_roles(6, ALICE, &f, ALICE, client::Role::Presenter).unwrap(),
+    );
+    assert!(ok(&out), "{out:?}");
+    let (role, _) = granted(&mut e, ALICE, "e6", "fa3");
+    assert_eq!(role, "presenter");
+}
+
+/// SRV-SR-35: without autopromote a promoted attendee stays presenter after re-joining; a user
+/// nobody decided about keeps the policy.
+#[test]
+fn a_promotion_outlives_a_rejoin_and_others_keep_the_policy() {
+    let mut e = engine();
+    create_plain(&mut e);
+    let ta = joined(&mut e, ALICE, "e1", "fa");
+    let (role, tc) = granted(&mut e, CAROL, "e3", "fc");
+    assert_eq!(role, "attendee");
+    let f = focus(&e);
+    let out = info(
+        &mut e,
+        ALICE,
+        "fa",
+        &ta,
+        client::modify_user_roles(1, ALICE, &f, CAROL, client::Role::Presenter).unwrap(),
+    );
+    assert_eq!(c3p_answer(&out).code, client::Code::Success);
+    leave_focus(&mut e, CAROL, "e3", "fc", &tc);
+    let (role, _) = granted(&mut e, CAROL, "e3", "fc2");
+    assert_eq!(role, "presenter");
+    let (role, _) = granted(&mut e, BOB, "e2", "fb");
+    assert_eq!(role, "attendee");
+}

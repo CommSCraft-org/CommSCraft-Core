@@ -450,6 +450,18 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-35** Conference roles are decided once and kept: the initial policy (organizer,
+  preset presenters of a meeting, autopromote; [MS-CONFPRO] 20250520 §2.2.1.2, p. 15) only
+  applies where nobody decided. An authorized role change (a presenter for anyone but the
+  organizer, a user about itself downwards, the organizer about itself either way; [MS-CONFBAS]
+  §3.9) is kept for the conference's life – for a scheduled meeting for its current run – and
+  wins on every further endpoint of the user and on every re-join, also after the user was
+  removed; a further endpoint never raises a decided role, and only another authorized
+  decision changes it. Every change is audited with who made it (`conference-control`). At
+  most 4096 decisions per conference; a decision about a further user is refused rather than
+  one forgotten. The conference lives on its owner node, so requests from other nodes meet
+  the same decisions. (BSI IT-Grundschutz APP.5.4/ORP.4.A2, NIST SP 800-53 AC-3/AC-6/AU-12,
+  IEC 62443-3-3 SR 2.1.)
 - **SRV-SR-34** Account revocation on every node: a user an administrator disables, deletes or
   gives another principal loses every session and media permission on every node within a
   deadline. The store raises one directory revision in the transaction of every change of the

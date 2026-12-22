@@ -455,7 +455,16 @@ struct Conference {
     av: bool,
     /// The audio filter rules of the A/V MCU (mediaFiltersRules).
     av_rules: av::Rules,
+    /// SRV-SR-35: explicit role decisions of presenters (or a user about itself), kept for
+    /// the conference's whole life: they win over the initial policy (organizer, preset
+    /// presenters, autopromote) on every further endpoint and every re-join, and only another
+    /// authorized decision changes them. At most [`MAX_ROLE_DECISIONS`].
+    decided: BTreeMap<String, Role>,
 }
+
+/// Explicit role decisions one conference keeps, at most (beyond, a decision about a further
+/// user is refused rather than one forgotten).
+const MAX_ROLE_DECISIONS: usize = 4096;
 
 impl Conference {
     fn focus_uri(&self) -> String {
@@ -485,6 +494,10 @@ impl Conference {
     /// automatic promotion follows `autopromote` ([MS-CONFPRO] §2.2.1.2, p. 15: every user
     /// here is an authenticated user of the organization); never more than asked for.
     fn role_for(&self, aor: &str, asked: Role) -> Role {
+        // SRV-SR-35: an explicit decision wins over the initial policy.
+        if let Some(r) = self.decided.get(aor) {
+            return (*r).min(asked);
+        }
         let allowed = if aor == self.organizer
             || self
                 .preset
@@ -832,6 +845,7 @@ impl Conferencing {
             join: Conference::join_xml(&t.organizer, &uri_id, self.cfg.join_url_base.as_deref()),
             av: self.cfg.av && new.mcus.iter().any(|m| m == AV),
             av_rules: av::Rules::default(),
+            decided: BTreeMap::new(),
         };
         let focus = conf.focus_uri();
         self.conferences.insert(k, conf);
@@ -961,6 +975,7 @@ impl Conferencing {
             return vec![Out::Reply(reply(msg, 603, "Decline", None))];
         }
         let role = conf.role_for(who.aor, join.role);
+        let decided = conf.decided.get(who.aor).copied();
         let starts = conf.meeting.is_some() && !conf.is_active();
         let member = conf.members.entry(who.aor.to_string()).or_insert(Member {
             role,
@@ -978,7 +993,9 @@ impl Conferencing {
             }
             return vec![Out::Reply(reply(msg, 486, "Busy Here", None))];
         }
-        member.role = member.role.max(role);
+        // A further endpoint takes the user's role; without an explicit decision a higher one
+        // the policy allows and the endpoint asks for raises it (SRV-SR-35).
+        member.role = decided.unwrap_or(member.role.max(role));
         let tag = random_hex(rng);
         member.focus.push(FocusEp {
             entity: join.endpoint.clone(),
@@ -1200,21 +1217,27 @@ impl Conferencing {
             c3p::Control::Roles { user, role: new } => {
                 let own = user == who.aor;
                 // Attendees change only themselves and never upwards; only the organizer
-                // demotes the organizer.
-                if (!presenter && (!own || new == Role::Presenter))
-                    || (!own && user == organizer && new != Role::Presenter)
+                // demotes the organizer, who may always make itself presenter again (else a
+                // demotion of its own would lock it out for the conference's life, SRV-SR-35).
+                let organizer_self = own && user == organizer;
+                if !organizer_self
+                    && ((!presenter && (!own || new == Role::Presenter))
+                        || (!own && user == organizer && new != Role::Presenter))
                 {
                     return unauthorized();
                 }
-                let Some(m) = self
-                    .conferences
-                    .get_mut(k)
-                    .and_then(|c| c.members.get_mut(&user))
-                    .filter(|m| !m.lobby)
-                else {
+                let Some(c) = self.conferences.get_mut(k) else {
+                    return vec![answer(false, Some("conferenceDoesntExist"), "")];
+                };
+                if c.decided.len() >= MAX_ROLE_DECISIONS && !c.decided.contains_key(&user) {
+                    return vec![answer(false, Some("otherFailure"), "")];
+                }
+                let Some(m) = c.members.get_mut(&user).filter(|m| !m.lobby) else {
                     return vec![answer(false, Some("userDoesntExist"), "")];
                 };
                 m.role = new;
+                // SRV-SR-35: kept for every further endpoint and re-join.
+                c.decided.insert(user.clone(), new);
                 let inner = format!(
                     "{keys}<user entity=\"{}\"><roles><entry>{}</entry></roles></user>",
                     escape(&user),
