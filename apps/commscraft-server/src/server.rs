@@ -771,6 +771,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 s.counters.audit_write_failures = h.write_failures;
                 s.counters.audit_state_failures = h.state_failures;
                 s.audit_failing = h.failing;
+                s.sip_response_drops = commscraft_srv_core::DROP_REASONS
+                    .iter()
+                    .zip(commscraft_srv_core::RESPONSE_DROPS.iter())
+                    .map(|(r, n)| ((*r).to_string(), n.load(Ordering::Relaxed)))
+                    .collect();
                 // SRV-SR-42: the provider's key set.
                 if let Some(v) = &keys {
                     let k = v.key_state(now());

@@ -30,6 +30,7 @@ use std::net::IpAddr;
 
 pub use commscraft_srv_auth::Config as AuthConfig;
 pub use commscraft_srv_provisioning::{Config as ProvisioningConfig, VideoRate};
+pub use commscraft_srv_proxy::{DROP_REASONS, RESPONSE_DROPS};
 pub use commscraft_srv_registrar::Config as RegistrarConfig;
 
 /// Security-relevant events for the audit log.
@@ -892,7 +893,10 @@ impl Core {
                     let sends = self.proxy.on_response(msg, conn, now);
                     self.signed(sends, now, &mut *env.rng)
                 }
-                Err(_) => Vec::new(),
+                Err(_) => {
+                    commscraft_srv_proxy::count_drop(6);
+                    Vec::new()
+                }
             };
         }
         let mut out = Vec::new();
