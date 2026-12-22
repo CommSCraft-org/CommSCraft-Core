@@ -881,3 +881,28 @@ fn approvals_are_stored_bounded_and_taken_once() {
         assert!(s.put_approval(&bad, 10, 9).await.is_err());
     });
 }
+
+/// SRV-SR-45: audit anchors are kept per node, listed from a time on, and purged.
+#[test]
+fn audit_anchors_are_kept_per_node() {
+    let s = Store::open_sqlite(std::path::Path::new(":memory:")).unwrap();
+    let (run, c1, c2) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    block_on(async {
+        s.put_audit_anchor("n1", &run, 5, &c1, 100).await.unwrap();
+        s.put_audit_anchor("n1", &run, 5, &c2, 101).await.unwrap(); // kept as first written
+        s.put_audit_anchor("n1", &run, 9, &c2, 160).await.unwrap();
+        s.put_audit_anchor("n2", &run, 1, &c1, 100).await.unwrap();
+        assert_eq!(
+            s.audit_anchors("n1", 0).await.unwrap(),
+            vec![
+                (run.clone(), 5, c1.clone(), 100),
+                (run.clone(), 9, c2.clone(), 160)
+            ]
+        );
+        assert_eq!(s.audit_anchors("n1", 150).await.unwrap().len(), 1);
+        assert!(s.put_audit_anchor("n1", "x", 1, &c1, 1).await.is_err());
+        assert!(s.put_audit_anchor("", &run, 1, &c1, 1).await.is_err());
+        assert_eq!(s.purge_audit_anchors(150).await.unwrap(), 2);
+        assert_eq!(s.audit_anchors("n1", 0).await.unwrap().len(), 1);
+    });
+}

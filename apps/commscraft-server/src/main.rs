@@ -4,7 +4,8 @@
 //! `commscraft-server --check-config <file>`  (GS++ KONF.10.5.1)
 //! `commscraft-server --check-ldap <file>`    read the directory once, print counts only
 //! `commscraft-server --verify-audit <file|->` check the audit chain (SRV-SR-14), e.g.
-//!     `journalctl -u commscraft-server -o cat | commscraft-server --verify-audit -`
+//!     `journalctl -u commscraft-server -o cat | commscraft-server --verify-audit -`;
+//!     with `--anchors <config> [--node ID]` also against the anchors in the store (SRV-SR-45)
 //! `commscraft-server --check-relay <file> [--node ID]` self-check of this node's TURN relay (SRV-SR-25)
 //! `commscraft-server <file>`                  run
 
@@ -45,7 +46,48 @@ fn load_for(path: &str, node: Option<&str>) -> Result<config::Config, String> {
     config::Config::parse_for(&text, node).map_err(|e| format!("{path}: {e}"))
 }
 
-fn verify_audit(path: &str) -> ExitCode {
+/// SRV-SR-45: the anchors of `node` (default: the configuration's) from the log's first time on.
+fn anchors_for(
+    config: &str,
+    node: Option<&str>,
+    since: u64,
+) -> Result<Vec<commscraft_srv_audit::Anchor>, String> {
+    let cfg = load_for(config, node)?;
+    let node = node.map(str::to_string).unwrap_or_else(|| {
+        cfg.cluster
+            .as_ref()
+            .map_or_else(|| cfg.server.fqdn.clone(), |c| c.node.clone())
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime: {e}"))?;
+    rt.block_on(async {
+        let store = server::open_store(&cfg)
+            .await?
+            .ok_or_else(|| "the configuration has no [store]".to_string())?;
+        let list = store
+            .audit_anchors(&node, since)
+            .await
+            .map_err(|e| format!("store: {e}"))?;
+        Ok(list
+            .into_iter()
+            .map(|(run, seq, chain, _)| commscraft_srv_audit::Anchor { run, seq, chain })
+            .collect())
+    })
+}
+
+/// The `ts` of the first JSON line.
+fn first_ts(text: &str) -> u64 {
+    text.lines()
+        .find(|l| l.starts_with('{'))
+        .and_then(|l| l.strip_prefix("{\"ts\":"))
+        .and_then(|l| l.split(',').next())
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(0)
+}
+
+fn verify_audit(path: &str, anchors: Option<(&str, Option<&str>)>) -> ExitCode {
     let text = if path == "-" {
         let mut t = String::new();
         if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut t) {
@@ -62,7 +104,20 @@ fn verify_audit(path: &str) -> ExitCode {
             }
         }
     };
-    let r = commscraft_srv_audit::verify(text.lines());
+    let expected = match anchors {
+        Some((config, node)) => match anchors_for(config, node, first_ts(&text)) {
+            Ok(a) => {
+                println!("{} anchor(s) from the store", a.len());
+                a
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => Vec::new(),
+    };
+    let r = commscraft_srv_audit::verify_with(text.lines(), &expected);
     println!(
         "{} chained line(s), {} run(s), {} without predecessor",
         r.lines, r.runs, r.fresh_runs
@@ -186,7 +241,11 @@ fn main() -> ExitCode {
                 }
             }
         }
-        ["--verify-audit", path] => verify_audit(path),
+        ["--verify-audit", path] => verify_audit(path, None),
+        ["--verify-audit", path, "--anchors", config] => verify_audit(path, Some((config, None))),
+        ["--verify-audit", path, "--anchors", config, "--node", node] => {
+            verify_audit(path, Some((config, Some(node))))
+        }
         ["--check-ldap", path] => check_ldap(path),
         [path] | [path, "--node", _] if !path.starts_with('-') => {
             // Written when the server ends (Ctrl-C): the heap at its largest, by call site.
@@ -219,7 +278,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: commscraft-server [--version | --check-config <file> [--node ID] | --check-ldap <file> | --verify-audit <file|-> | <file> [--node ID]]");
+            eprintln!("usage: commscraft-server [--version | --check-config <file> [--node ID] | --check-ldap <file> | --verify-audit <file|-> [--anchors <file> [--node ID]] | <file> [--node ID]]");
             ExitCode::from(2)
         }
     }

@@ -82,6 +82,10 @@ pub struct Counters {
     /// because the peer did not take our data in time.
     pub unauthenticated_refused: u64,
     pub write_stalls: u64,
+    /// SRV-SR-45: audit lines and chain states not written, and anchors not stored.
+    pub audit_write_failures: u64,
+    pub audit_state_failures: u64,
+    pub audit_anchor_failures: u64,
     /// SRV-SR-42: failed fetches of the provider's key set, and invalidations.
     pub oidc_fetch_failures: u64,
     pub oidc_invalidations: u64,
@@ -116,6 +120,10 @@ pub struct Status {
     pub oidc_keys: u64,
     pub oidc_keys_age_seconds: u64,
     pub oidc_keys_expired: bool,
+    /// SRV-SR-45: the last audit line could not be written (the node reports not ready), and
+    /// the sequence number of the last anchor stored.
+    pub audit_failing: bool,
+    pub audit_anchor_seq: u64,
     /// SRV-SR-43: live proofs in the pool's replay record at the last purge.
     pub dpop_proofs_stored: u64,
     /// SRV-SR-40: presence state held (users, publications, subscription dialogs,
@@ -582,6 +590,30 @@ pub fn metrics(s: &Status) -> String {
         "gauge",
         "1 while the key set is too old to be used (every token is refused).",
         u64::from(s.oidc_keys_expired),
+    );
+    metric(
+        "commscraft_audit_write_failures",
+        "counter",
+        "Audit lines that could not be written.",
+        s.counters.audit_write_failures,
+    );
+    metric(
+        "commscraft_audit_state_failures",
+        "counter",
+        "Writes of the audit chain's state file that failed.",
+        s.counters.audit_state_failures,
+    );
+    metric(
+        "commscraft_audit_anchor_failures",
+        "counter",
+        "Audit chain anchors that could not be stored.",
+        s.counters.audit_anchor_failures,
+    );
+    metric(
+        "commscraft_audit_failing",
+        "gauge",
+        "1 while audit lines cannot be written (the node reports not ready).",
+        u64::from(s.audit_failing),
     );
     metric(
         "commscraft_dpop_proofs_stored",

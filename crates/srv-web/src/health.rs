@@ -13,7 +13,8 @@ pub fn handle(req: &Request, status: &Status) -> Response {
     }
     match req.path.as_str() {
         "/livez" => Response::new(200, "text/plain", "live\n"),
-        "/readyz" if status.ready && !status.draining => {
+        // SRV-SR-45: a node that cannot write its audit lines takes no new work.
+        "/readyz" if status.ready && !status.draining && !status.audit_failing => {
             Response::new(200, "text/plain", "ready\n")
         }
         "/readyz" => Response::new(503, "text/plain", "not ready\n"),
@@ -50,6 +51,14 @@ mod tests {
         assert_eq!((r.status, r.body.as_slice()), (200, b"ready\n".as_slice()));
         s.draining = true;
         assert_eq!(handle(&get("/readyz"), &s).status, 503);
+        // SRV-SR-45: audit lines that cannot be written take the node out of service.
+        s.draining = false;
+        s.audit_failing = true;
+        assert_eq!(handle(&get("/readyz"), &s).status, 503);
+        assert_eq!(handle(&get("/livez"), &s).status, 200, "still live");
+        s.audit_failing = false;
+        assert_eq!(handle(&get("/readyz"), &s).status, 200);
+        s.draining = true;
         for r in [
             handle(&get("/livez"), &s),
             handle(&get("/readyz"), &s),

@@ -142,6 +142,16 @@ const MIGRATIONS: &[&str] = &[
         created BIGINT NOT NULL,
         expires BIGINT NOT NULL
     );",
+    // 8: where each node's audit chain stood, outside the log host (SRV-SR-45).
+    "CREATE TABLE audit_anchors (
+        node TEXT NOT NULL,
+        run TEXT NOT NULL,
+        seq BIGINT NOT NULL,
+        chain TEXT NOT NULL,
+        ts BIGINT NOT NULL,
+        PRIMARY KEY (node, run, seq)
+    );
+    CREATE INDEX audit_anchors_ts ON audit_anchors (node, ts);",
 ];
 
 /// Raises the directory's revision (in the transaction of a change of `sip_users`).
@@ -874,6 +884,98 @@ impl Store {
                     expires: to_u64(r.get(7)),
                 })),
         }
+    }
+
+    /// SRV-SR-45: records where `node`'s audit chain stood at `ts` (an anchor once written is
+    /// kept until [`Store::purge_audit_anchors`]).
+    pub async fn put_audit_anchor(
+        &self,
+        node: &str,
+        run: &str,
+        seq: u64,
+        chain: &str,
+        ts: u64,
+    ) -> Result<(), Error> {
+        let hex = |v: &str| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit());
+        if node.is_empty() || node.len() > 255 || !hex(run) || !hex(chain) {
+            return Err(Error::Invalid("audit anchor"));
+        }
+        let (seq, ts) = (to_i64(seq), to_i64(ts));
+        let sql =
+            "INSERT INTO audit_anchors (node, run, seq, chain, ts) VALUES (P1, P2, P3, P4, P5) \
+                   ON CONFLICT (node, run, seq) DO NOTHING";
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                self.sqlite()?.execute(
+                    &sql.replace('P', "?"),
+                    rusqlite::params![node, run, seq, chain, ts],
+                )?;
+                Ok(())
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    self.pg()
+                        .await?
+                        .execute(&sql.replace('P', "$"), &[&node, &run, &seq, &chain, &ts])
+                        .await?;
+                    Ok(())
+                })
+                .await
+            }
+        }
+    }
+
+    /// SRV-SR-45: `node`'s anchors from `since` on, oldest first: (run, seq, chain, ts).
+    pub async fn audit_anchors(
+        &self,
+        node: &str,
+        since: u64,
+    ) -> Result<Vec<(String, u64, String, u64)>, Error> {
+        let since = to_i64(since);
+        let sql = "SELECT run, seq, chain, ts FROM audit_anchors \
+                   WHERE node = P1 AND ts >= P2 ORDER BY ts, seq";
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let c = self.sqlite()?;
+                let mut st = c.prepare(&sql.replace('P', "?"))?;
+                let rows = st.query_map(rusqlite::params![node, since], |r| {
+                    Ok((r.get(0)?, to_u64(r.get(1)?), r.get(2)?, to_u64(r.get(3)?)))
+                })?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    Ok(self
+                        .pg()
+                        .await?
+                        .query(&sql.replace('P', "$"), &[&node, &since])
+                        .await?
+                        .iter()
+                        .map(|r| (r.get(0), to_u64(r.get(1)), r.get(2), to_u64(r.get(3))))
+                        .collect())
+                })
+                .await
+            }
+        }
+    }
+
+    /// SRV-SR-45: removes anchors older than `before` (retention).
+    pub async fn purge_audit_anchors(&self, before: u64) -> Result<u64, Error> {
+        let before = to_i64(before);
+        let sql = "DELETE FROM audit_anchors WHERE ts < P1";
+        Ok(match &self.backend {
+            Backend::Sqlite(_) => self.sqlite()?.execute(&sql.replace('P', "?"), [before])? as u64,
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    Ok(self
+                        .pg()
+                        .await?
+                        .execute(&sql.replace('P', "$"), &[&before])
+                        .await?)
+                })
+                .await?
+            }
+        })
     }
 
     /// Removes a user; `false` if there was none.
