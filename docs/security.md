@@ -1,6 +1,6 @@
 # Security model – CommsCraft Server
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-22 (SRV-SR-49). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-22 (SRV-SR-49, src-id). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -595,6 +595,10 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     is clearly louder. A leg keeps at most 16 packets between two passes of the media thread.
   - A leg on the terms takes one source from its client; its mix holds only the legs without
     the terms, so no voice reaches it twice.
+  - The roster names a leg's audio SSRC in `src-id` (RFC 4575 §5.8.4) once the MCU has
+    authenticated a packet under it; a new SSRC is reported once with its first packet,
+    a full queue to the core drops the report (the next change reports again). It names a
+    source for the listener's own volume and grants nothing.
   - Trade-off (open): the unit sees the audio (no end-to-end encryption yet); SFrame with MLS
     follows.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.

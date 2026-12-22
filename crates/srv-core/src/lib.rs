@@ -548,6 +548,18 @@ impl Core {
         self.conf_out(outs, ReplyTo::Nobody, now, rng)
     }
 
+    /// The SSRC of a leg's audio, learned by the MCU: into the roster (`src-id`).
+    pub fn av_source(
+        &mut self,
+        leg: u64,
+        ssrc: u32,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Output> {
+        let outs = self.conferencing.av_source(leg, ssrc, now, rng);
+        self.conf_out(outs, ReplyTo::Nobody, now, rng)
+    }
+
     /// A/V legs on this node.
     pub fn av_legs(&self) -> usize {
         self.conferencing.av_legs()

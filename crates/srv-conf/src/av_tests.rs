@@ -449,3 +449,33 @@ fn media_source_ids_are_unique_and_in_range() {
         }
     }
 }
+
+/// SRV-SR-49: the SSRC of a leg's audio, learned by the MCU, goes into the roster as `src-id`
+/// (RFC 4575 §5.8.4, between label and status) with a partial notification; the same SSRC again
+/// changes nothing, an unknown leg nothing either.
+#[test]
+fn the_source_of_a_leg_is_in_the_roster() {
+    let (mut e, _log) = av_engine(None);
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    assert_eq!(status(&invite_av(&mut e, ALICE, "ca", None, "e1")), 200);
+    assert_eq!(status(&invite_av(&mut e, BOB, "cb", None, "e2")), 200);
+    let before = roster_of(&mut e, BOB, "e2", "sb");
+    assert!(!before.contains("<src-id>"));
+    let out = e.av_source(1, 0x1234_5678, NOW, &mut Lcg(5));
+    assert!(
+        sends_to(&out, BOB)
+            .iter()
+            .any(|m| String::from_utf8_lossy(&m.body).contains("<src-id>305419896</src-id>")),
+        "a partial roster with Alice's source"
+    );
+    assert!(e.av_source(1, 0x1234_5678, NOW, &mut Lcg(5)).is_empty());
+    assert!(e.av_source(99, 7, NOW, &mut Lcg(5)).is_empty());
+    let full = roster_of(&mut e, BOB, "e2", "sb2");
+    assert!(
+        full.contains(
+            "<label>main-audio</label><src-id>305419896</src-id><status>sendrecv</status>"
+        ),
+        "{full}"
+    );
+}

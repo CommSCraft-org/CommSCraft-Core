@@ -33,6 +33,16 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// What the media thread reports to the core.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Report {
+    /// The leg's media failed (no ICE pair, consent lost, RTCP BYE).
+    Failed(u64),
+    /// The SSRC a forwarding unit's leg sends its audio under (from its first authenticated
+    /// packet; again when it changes): the roster's `src-id`.
+    Source(u64, u32),
+}
+
 enum Cmd {
     Join {
         leg: u64,
@@ -133,12 +143,12 @@ impl Av {
         ports: Option<(u16, u16)>,
         relay: Option<OwnRelay>,
         sfu: bool,
-        failed: impl Fn(u64) + Send + 'static,
+        report: impl Fn(Report) + Send + 'static,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("avmcu".into())
-            .spawn(move || media_thread(rx, failed))
+            .spawn(move || media_thread(rx, report))
             .map_err(|e| format!("avmcu: thread: {e}"))?;
         Ok(Self {
             address,
@@ -333,6 +343,8 @@ struct Leg {
     video: Option<Box<CallMedia>>,
     /// Its audio is mixed (not muted): only then it can become the dominant speaker.
     heard: bool,
+    /// The SSRC of its client's audio as last reported (forwarding unit legs).
+    ssrc: Option<u32>,
 }
 
 /// Key frame requests of the video switch to the sources.
@@ -344,7 +356,7 @@ fn key_frames(legs: &mut HashMap<u64, Leg>, actions: Vec<Action>, now: u64) {
     }
 }
 
-fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
+fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
     let mut legs: HashMap<u64, Leg> = HashMap::new();
     let mut mixer = Mixer::default();
     let mut switch = VideoSwitch::default();
@@ -394,6 +406,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
                             media,
                             video,
                             heard: true,
+                            ssrc: None,
                         },
                     );
                     key_frames(&mut legs, actions, now);
@@ -432,6 +445,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
         let mut lost = Vec::new();
         let mut asks = Vec::new();
         let mut forwards: Vec<(Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut sources: Vec<(u64, u32)> = Vec::new();
         for (&id, l) in legs.iter_mut() {
             for e in l.media.poll(now) {
                 if matches!(e, Event::Failed(_) | Event::PeerBye) {
@@ -440,6 +454,15 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
             }
             // The forwarding unit: the chosen speakers' packets go to the others on its terms.
             for p in l.media.take_received() {
+                // RFC 3550 §5.1: the SSRC at octets 8–11 of the (authenticated) header.
+                let ssrc = p
+                    .get(8..12)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_be_bytes);
+                if let Some(s) = ssrc.filter(|&s| l.ssrc != Some(s)) {
+                    l.ssrc = Some(s);
+                    sources.push((id, s));
+                }
                 let to = forwarder.on_packet(id, l.media.level_of(&p));
                 if !to.is_empty() {
                     forwards.push((to, p));
@@ -462,6 +485,9 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
                     _ => {}
                 }
             }
+        }
+        for (id, ssrc) in sources {
+            report(Report::Source(id, ssrc));
         }
         for (to, p) in forwards {
             for t in to {
@@ -515,7 +541,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
             forwarder.remove(id);
             let a = switch.remove(id);
             key_frames(&mut legs, a, now);
-            failed(id);
+            report(Report::Failed(id));
         }
         if Instant::now() >= next_frame {
             next_frame += frame;
@@ -597,7 +623,9 @@ mod tests {
     #[test]
     fn the_forwarding_unit_forwards_the_speaker() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let r = reports.clone();
+        let mut av = Av::start(ip, None, None, true, move |x| r.lock().unwrap().push(x)).unwrap();
         let mut a = sfu_client(&mut av, 1, ip);
         let mut b = sfu_client(&mut av, 2, ip);
         let mut c = client(&mut av, 3, ip);
@@ -649,6 +677,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(b.audio_sources(), 1, "A under its own SSRC");
+        // The SSRCs of the legs on the terms are reported once each (the roster's src-id); a
+        // leg without the terms is not.
+        let sources: Vec<u64> = reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|r| match r {
+                Report::Source(leg, _) => Some(*leg),
+                Report::Failed(_) => None,
+            })
+            .collect();
+        assert!(sources.contains(&1) && sources.contains(&2) && !sources.contains(&3));
+        assert_eq!(sources.len(), 2, "{sources:?}");
         assert_eq!(c.audio_sources(), 0);
         for (leg, m) in [(1, &mut a), (2, &mut b), (3, &mut c)] {
             av.leave(leg);
@@ -663,8 +704,10 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let failed = Arc::new(Mutex::new(Vec::new()));
         let f = failed.clone();
-        let mut av = Av::start(ip, None, None, false, move |leg| {
-            f.lock().unwrap().push(leg)
+        let mut av = Av::start(ip, None, None, false, move |r| {
+            if let Report::Failed(leg) = r {
+                f.lock().unwrap().push(leg);
+            }
         })
         .unwrap();
         let mut a = client(&mut av, 1, ip);
