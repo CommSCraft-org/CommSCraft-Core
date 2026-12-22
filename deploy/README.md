@@ -402,6 +402,9 @@ service (OpenShift: passthrough route).
 2. Upgrade the release with `cluster.identity: csi`. The rolling update replaces one pod at a
    time; old and new pods trust each other through the common CA.
 3. Delete the old Secret `secrets.clusterTls` and its copies.
+4. Check the release with `tools/check-k8s-identity.sh NAMESPACE RELEASE`, a read-only test
+   with kubectl and openssl. It fails if a pod mounts the shared Secret or has no key of its
+   own.
 
 A new CA instead needs the CA change described under "Cluster" first.
 
