@@ -133,6 +133,26 @@ podDisruptionBudget:
 # Only the nodes reach each other's cluster port.
 networkPolicy:
   enabled: true
+  # SRV-SR-48: what the pods may connect to. DNS and the other pods are always allowed, media
+  # (UDP) to clients when the relay or the A/V MCU runs. List every other destination the
+  # configuration names: the database, LDAP and the Kerberos KDC, the identity provider (its
+  # key set), the edge link, a syslog/SIEM target. Anything not listed is refused.
+  egress:
+    enabled: true
+    dns:
+      namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+      podSelector: {matchLabels: {k8s-app: kube-dns}}
+    # Networks media must never go to, besides relay.deny (management networks, the cloud
+    # metadata address).
+    mediaDeny: ["169.254.0.0/16", "fd00:ec2::254/128"]
+    # NetworkPolicy egress rules, e.g.:
+    # - to: [{podSelector: {matchLabels: {app: commscraft-db}}}]
+    #   ports: [{port: 5432, protocol: TCP}]
+    # - to: [{ipBlock: {cidr: 192.0.2.10/32}}]          # domain controller: LDAP, KDC
+    #   ports: [{port: 636, protocol: TCP}, {port: 88, protocol: TCP}, {port: 88, protocol: UDP}]
+    # - to: [{ipBlock: {cidr: 198.51.100.20/32}}]       # identity provider (key set)
+    #   ports: [{port: 443, protocol: TCP}]
+    to: []
 
 # Media relay (MRAS + TURN over UDP, SRV-SR-24/25) in the pods, without extra rights: each pod
 # gets a NodePort service with its own ports (NodePorts are unique in the cluster) and

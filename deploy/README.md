@@ -432,6 +432,23 @@ that node leaves it pending: use storage that follows the pod. On Kubernetes set
 PostgreSQL comes from outside or from an operator (e.g. CloudNativePG; its `-rw` service as
 host).
 
+Outgoing connections are limited too (`networkPolicy.egress`, SRV-SR-48). By default only DNS
+and the cluster link to the other pods are open, plus UDP media to clients when the relay or
+the A/V MCU runs. List every destination the configuration names under
+`networkPolicy.egress.to`: the database, LDAP and the Kerberos KDC, the identity provider (its
+key set) and the edge link. Otherwise the pods cannot reach them and the start or the import
+fails. For example:
+
+```yaml
+networkPolicy:
+  egress:
+    to:
+      - to: [{ipBlock: {cidr: 192.0.2.21/32}}, {ipBlock: {cidr: 192.0.2.22/32}}]
+        ports: [{port: 5432, protocol: TCP}]
+      - to: [{ipBlock: {cidr: 192.0.2.10/32}}]
+        ports: [{port: 636, protocol: TCP}, {port: 88, protocol: TCP}, {port: 88, protocol: UDP}]
+```
+
 ## Load generator (`commscraft-loadgen`, test labs only)
 
 Runs many endpoints – each the CommSCraft client's session engine on its own TLS connection –

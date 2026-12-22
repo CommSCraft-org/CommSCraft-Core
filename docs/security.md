@@ -526,6 +526,61 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Without a store (a single node) the node's own cache is the check.
   - Telemetry: `commscraft_dpop_proofs_stored`, `commscraft_dpop_pool_replays` and
     `commscraft_dpop_claim_failures`.
+- **SRV-SR-48** Deployment network boundaries and the supply chain.
+  - **Egress** (Helm chart, `networkPolicy.egress`, on by default): the pods may connect only to:
+    - DNS (CoreDNS);
+    - the cluster port of the other pods;
+    - with the relay or the A/V MCU: UDP to clients, never into `relay.deny`,
+      `networkPolicy.egress.mediaDeny` (link-local and cloud metadata addresses by default);
+    - what the operator lists: the database, LDAP and the Kerberos KDC, the identity
+      provider, the edge link.
+
+    Anything else is refused.
+    - Answers to incoming connections are not affected.
+    - Ingress, as before: the cluster port only from the pods.
+    - `tools/check-chart.sh` checks the rendered chart in CI. It finds a missing egress
+      policy, a default rule that names networks, media into denied networks, a lost operator
+      rule, and a policy that is still there when switched off.
+  - **Scans** (`supply-chain` workflow: pull requests that touch the lock files, the
+    deployment or the image build, every push to `main`, and weekly):
+    - the image is built from the committed sources (`tools/image.sh`, vendored, offline,
+      `--locked`);
+    - Trivy scans its operating system packages and the Rust programs (`cargo auditable`
+      dependency lists), the lock files and the deployment files;
+    - known HIGH or CRITICAL vulnerabilities with a fix, and HIGH or CRITICAL
+      misconfigurations, fail the run;
+    - RustSec advisories, licences and sources also stay checked by `cargo deny` on every
+      change.
+  - **SBOMs:** CycloneDX 1.6 for the program's crates (`cargo cyclonedx`) and for the image
+    (Trivy), with SHA256SUMS.
+  - **Signatures** (tags and manual runs):
+    - every file is signed with Sigstore keyless signing under the workflow's GitHub identity
+      and verified in the same run;
+    - a GitHub build provenance attestation covers all files;
+    - a tag publishes them as a GitHub release.
+    - Verification steps: `SECURITY.md`.
+  - **Fuzzing** (`fuzz` workflow):
+    - every target nightly for 5 minutes, with the corpus kept;
+    - 30 seconds each on pull requests that touch the crates;
+    - a crash or a build failure fails the run and keeps the input as an artifact;
+    - `tools/fuzz.sh` runs the same targets locally.
+  - **Reporting:** a confidential way through GitHub private vulnerability reporting
+    (`SECURITY.md`), with response times.
+  - **Pinning:** tools and actions are pinned by version and checksum or commit. Only standard
+    GitHub-hosted runners are used.
+  - Frameworks:
+    - documented:
+      - BSI Grundschutz++ (catalogue of 2026-12-18): ARCH.2.3 (Mikrosegmentierung), KONF.7.15
+        (ein- und ausgehende Verbindungen einschränken), DEV.4.3 (SBOM), DEV.5.3
+        (Integritätsprüfung), DET.5.3 (Schwachstellenscans), TEST.3.1.3 (Integritätstest),
+        TEST.3.1.8 (Analyse der Zusammensetzung), TEST.3.1.9 (Fuzzing), BES.5.10.3.1
+        (Schwachstellenmeldeprozess);
+      - NIST SP 800-53 SC-7 (boundary protection), SR-3/SR-4 (supply chain controls,
+        provenance), SA-11 (developer testing), RA-5 (vulnerability scanning);
+      - NIST SP 800-218 (SSDF) PS.2, PS.3, PW.8, RV.1.
+    - inference: IEC 62443-4-1 (SM, SVV and DM practices; the text is not at hand); CIS
+      Controls v8.1 IG3 2, 7, 13, 16; NIS2 Art. 21 (2)(d)(e); EU Cyber Resilience Act Annex I
+      part II (SBOM, vulnerability handling); DORA Art. 28.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
