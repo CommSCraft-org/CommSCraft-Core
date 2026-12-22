@@ -19,6 +19,9 @@ pub const SPEECH: u64 = 300 * 300;
 /// Frames a new speaker must stay the loudest before the video switches (design: 1 s at 20 ms,
 /// so a cough does not switch).
 pub const HOLD: u32 = 50;
+/// Further sources a receiver of the forwarding unit may subscribe to besides its main video
+/// (design: the gallery of the client shows four tiles at once).
+pub const MAX_EXTRA: usize = 3;
 
 /// What a receiver asked for (its last video source request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,9 @@ struct VLeg {
     synced: bool,
     /// Smoothed audio energy.
     level: u64,
+    /// Forwarding unit receivers: further sources besides the main video, each in its own slot
+    /// (1 … [`MAX_EXTRA`]) with its own key frame state: `(source, synced)`.
+    extra: Vec<(u64, bool)>,
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +87,7 @@ impl VideoSwitch {
                 source: None,
                 synced: false,
                 level: 0,
+                extra: Vec::new(),
             },
         );
         let c = self.confs.entry(conference.to_string()).or_default();
@@ -100,6 +107,10 @@ impl VideoSwitch {
         if empty {
             self.confs.remove(&conference);
             return Vec::new();
+        }
+        // Nobody keeps a gone source in a further slot.
+        for o in self.legs.values_mut() {
+            o.extra.retain(|(s, _)| *s != leg);
         }
         if let Some(c) = self.confs.get_mut(&conference) {
             if c.previous == Some(leg) {
@@ -227,6 +238,8 @@ impl VideoSwitch {
             if l.source != want {
                 l.source = want;
                 l.synced = false;
+                // The main video never comes twice: a further slot with it is given up.
+                l.extra.retain(|(x, _)| Some(*x) != want);
                 if let Some(s) = want {
                     if !out.contains(&Action::KeyFrame(s)) {
                         out.push(Action::KeyFrame(s));
@@ -253,6 +266,80 @@ impl VideoSwitch {
             }
         }
         to
+    }
+
+    /// A forwarding unit receiver's further sources (its gallery besides the main video):
+    /// only sending legs of its own conference other than itself and its main source, without
+    /// duplicates, at most [`MAX_EXTRA`]. A slot keeps its source (and key frame state) when the
+    /// set is sent again; key frames are asked only for new ones.
+    pub fn subscribe(&mut self, receiver: u64, sources: &[u64]) -> Vec<Action> {
+        let Some(me) = self.legs.get(&receiver) else {
+            return Vec::new();
+        };
+        let mut chosen: Vec<u64> = Vec::new();
+        for &s in sources {
+            let ok = s != receiver
+                && me.source != Some(s)
+                && !chosen.contains(&s)
+                && self
+                    .legs
+                    .get(&s)
+                    .is_some_and(|l| l.sends && l.conference == me.conference);
+            if ok && chosen.len() < MAX_EXTRA {
+                chosen.push(s);
+            }
+        }
+        let Some(l) = self.legs.get_mut(&receiver) else {
+            return Vec::new();
+        };
+        let old = std::mem::take(&mut l.extra);
+        let mut out = Vec::new();
+        for s in chosen {
+            let kept = old.iter().find(|(o, _)| *o == s);
+            let synced = kept.is_some_and(|(_, y)| *y);
+            // Only a new source is asked for a key frame (a set sent again asks nothing).
+            if kept.is_none() && !out.contains(&Action::KeyFrame(s)) {
+                out.push(Action::KeyFrame(s));
+            }
+            l.extra.push((s, synced));
+        }
+        out
+    }
+
+    /// An access unit from `from` for the forwarding unit: `(receiver, slot)` pairs, slot 0
+    /// the main video and 1 … the further sources. Each slot starts at a key frame (`idr`).
+    pub fn forward_slots(&mut self, from: u64, idr: bool) -> Vec<(u64, u8)> {
+        let mut to: Vec<(u64, u8)> = self
+            .forward(from, idr)
+            .into_iter()
+            .map(|id| (id, 0))
+            .collect();
+        for (&id, l) in self.legs.iter_mut() {
+            if id == from {
+                continue;
+            }
+            for (i, (s, synced)) in l.extra.iter_mut().enumerate() {
+                if *s != from {
+                    continue;
+                }
+                if !*synced && idr {
+                    *synced = true;
+                }
+                if *synced {
+                    to.push((id, (i + 1) as u8));
+                }
+            }
+        }
+        to
+    }
+
+    /// The source in a receiver's slot (0: the main video), for its key frame requests.
+    pub fn source_in(&self, receiver: u64, slot: u8) -> Option<u64> {
+        let l = self.legs.get(&receiver)?;
+        match slot {
+            0 => l.source,
+            n => l.extra.get(usize::from(n) - 1).map(|(s, _)| *s),
+        }
     }
 
     /// A receiver's video source request: who it wants to see.
@@ -386,5 +473,54 @@ mod tests {
         s.request(3, Want::Any);
         assert_eq!(s.source_of(3), Some(2));
         assert!(s.request(9, Want::Any).is_empty());
+    }
+
+    /// Forwarding unit: a receiver subscribes to further sources besides its main video, each in
+    /// its own slot from a key frame on; itself, its main source, other conferences, receive-only
+    /// legs and duplicates are refused, at most `MAX_EXTRA`; a gone source leaves its slot.
+    #[test]
+    fn a_receiver_subscribes_to_further_sources() {
+        let mut s = VideoSwitch::default();
+        for id in 1..=5 {
+            let _ = s.add(id, "c", id != 5);
+        }
+        let _ = s.add(9, "other", true);
+        let main = s.source_of(1).unwrap();
+        let a = s.subscribe(1, &[1, main, 2, 2, 3, 4, 5, 9]);
+        let extra: Vec<u64> = [2u64, 3, 4].into_iter().filter(|&x| x != main).collect();
+        assert_eq!(a.len(), extra.len().min(MAX_EXTRA));
+        for (i, &x) in extra.iter().take(MAX_EXTRA).enumerate() {
+            assert_eq!(s.source_in(1, (i + 1) as u8), Some(x));
+        }
+        assert_eq!(s.source_in(1, 0), Some(main));
+        let x = extra[0];
+        // Nothing before the key frame, then the slot.
+        assert!(!s.forward_slots(x, false).contains(&(1, 1)));
+        assert!(s.forward_slots(x, true).contains(&(1, 1)));
+        assert!(s.forward_slots(x, false).contains(&(1, 1)));
+        // The same set again: no new key frame, the slot stays synced.
+        assert!(s.subscribe(1, &extra).is_empty());
+        assert!(s.forward_slots(x, false).contains(&(1, 1)));
+        // The source leaves: its slot goes.
+        let _ = s.remove(x);
+        assert!(s.forward_slots(x, true).iter().all(|(r, _)| *r != 1));
+        assert!(s.subscribe(77, &[1]).is_empty(), "unknown receiver");
+    }
+
+    /// When the main video switches to a subscribed source, that slot is given up (no picture
+    /// twice).
+    #[test]
+    fn the_main_video_is_never_in_a_further_slot() {
+        let mut s = VideoSwitch::default();
+        for id in 1..=3 {
+            let _ = s.add(id, "c", true);
+        }
+        let main = s.source_of(1).unwrap();
+        let other = if main == 2 { 3 } else { 2 };
+        let _ = s.subscribe(1, &[other]);
+        assert_eq!(s.source_in(1, 1), Some(other));
+        let _ = s.request(1, Want::Leg(other));
+        assert_eq!(s.source_of(1), Some(other));
+        assert_eq!(s.source_in(1, 1), None);
     }
 }
