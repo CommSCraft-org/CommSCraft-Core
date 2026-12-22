@@ -528,7 +528,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   user's tokens count again at once); more than 1 000 000 revoked identities at once refuse
   every token for one lifetime instead of forgetting one. Deadline: the poll interval plus one
   load, whether or not a cluster message arrives; a restart loads the users before the SIP
-  listener opens. Store out: the last loaded users stay valid for
+  listener opens. Store out: every read of the store waits at most 10 s (a connection that no
+  longer answers counts as out, and the first failure is logged); the last loaded users stay valid for
   `directory_stale_seconds` (default 300) after the last answer, then the node fails closed –
   only the configuration file's users may sign in, the stored users' sessions are revoked,
   `commscraft_directory_stale` is 1 and the audit log says so – until the store answers again

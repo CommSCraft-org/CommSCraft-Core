@@ -23,6 +23,21 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 
+/// Longest wait for one read of the store (SRV-SR-34): a store that does not answer counts as
+/// out at once, so the stale deadline runs on the wall clock and not on a hanging connection.
+pub const READ_DEADLINE: Duration = Duration::from_secs(10);
+
+/// One read of the store within [`READ_DEADLINE`].
+async fn bounded<T, E: std::fmt::Display>(
+    f: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(READ_DEADLINE, f).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err(format!("no answer within {} s", READ_DEADLINE.as_secs())),
+    }
+}
+
 /// What the watch does after a read of the revision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -128,6 +143,8 @@ pub async fn watch(
         .read()
         .map(|d| d.aors().clone())
         .unwrap_or_default();
+    // Whether the last read failed: the first failure and the return are logged.
+    let mut out = false;
     let mut tick = tokio::time::interval(poll);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -136,13 +153,23 @@ pub async fn watch(
             () = events.here.notified() => true,
             () = events.elsewhere.notified() => false,
         };
-        let now = crate::server::now();
-        let step = w.polled(store.directory_revision().await.ok(), now);
+        let read = bounded(store.directory_revision()).await;
+        match (&read, out) {
+            (Err(e), false) => crate::audit::warn(&format!(
+                "directory: cannot read the revision: {e}; the users loaded last stay valid \
+                 for at most {stale_after} s"
+            )),
+            (Ok(_), true) => crate::audit::info("directory: the store answers again"),
+            _ => {}
+        }
+        out = read.is_err();
+        let step = w.polled(read.ok(), crate::server::now());
         let (users, revision) = match step {
             Step::Nothing => continue,
-            Step::Load => match store.users_at().await {
+            Step::Load => match bounded(store.users_at()).await {
                 Ok((u, r)) => (u, Some(r)),
                 Err(e) => {
+                    out = true;
                     crate::audit::warn(&format!("directory: cannot load the users: {e}"));
                     if w.failed(crate::server::now()) != Step::FailClosed {
                         continue;
@@ -204,6 +231,21 @@ pub async fn watch(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
+
+    /// SRV-SR-34: a store that does not answer (a black-holed connection) counts as out after
+    /// the read deadline; an answer or an error comes through as it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_the_store_does_not_answer_fails_after_the_deadline() {
+        let start = tokio::time::Instant::now();
+        let hung = bounded(std::future::pending::<Result<u64, String>>()).await;
+        assert!(hung.unwrap_err().contains("no answer within 10 s"));
+        assert_eq!(start.elapsed(), READ_DEADLINE);
+        assert_eq!(bounded(async { Ok::<_, String>(7) }).await, Ok(7));
+        assert_eq!(
+            bounded(async { Err::<u64, _>("refused") }).await,
+            Err("refused".to_string())
+        );
+    }
 
     /// SRV-SR-34: a new revision loads; the same one does nothing; a lost announcement is
     /// caught by the next poll (the deadline holds without the cluster); the store out for
