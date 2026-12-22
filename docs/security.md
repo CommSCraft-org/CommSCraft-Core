@@ -450,6 +450,26 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-37** Node identities per workload, renewed in place.
+  - In Kubernetes (the default `cluster.identity: csi`), every pod gets a private key of its
+    own from the cert-manager CSI driver.
+    - The key is made for that pod on its Kubernetes node, kept in memory and never in a
+      Secret or the API server, so no other pod can read it.
+    - The certificate names only that pod (the node id) and carries server and client
+      authentication. A node accepts a peer only if the id it claims is named in its
+      certificate (SRV-SR-21).
+  - The layout with every node's key in one Secret is refused unless explicitly allowed for a
+    migration.
+  - A node takes a renewed certificate from its files while it runs (checked every 30 s), and
+    only if it:
+    - names the node;
+    - chains to the cluster CA for both uses;
+    - is valid now;
+    - matches the key.
+  - Anything else is refused with a warning and the current certificate stays. New handshakes
+    use the new certificate, existing links keep theirs.
+  - (BSI IT-Grundschutz CON.1.A4/APP.4.4.A5/SYS.1.6.A8, NIST SP 800-53 SC-12/SC-17/AC-6,
+    IEC 62443-3-3 SR 1.2/SR 1.9, CIS Kubernetes Benchmark 5.4, ISO 27001 A.8.24.)
 - **SRV-SR-36** Sender identities in group chat are bound to the authenticated user; routing
   information is a separate trust domain. The URI that stands for a participant's endpoint –
   in `Ms-Sender` of every forwarded conference message ([MS-CONFIM] 20250520 §2.2.2, §3.1.3.5.2)

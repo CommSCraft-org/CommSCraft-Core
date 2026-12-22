@@ -1,5 +1,7 @@
 {{- $name := include "cs.name" . -}}
 {{- if or (lt (len .Values.nodes) 1) (gt (len .Values.nodes) 64) }}{{ fail "nodes: 1 … 64" }}{{ end }}
+{{- if not (has .Values.cluster.identity (list "csi" "sharedSecret")) }}{{ fail "cluster.identity: csi or sharedSecret" }}{{ end }}
+{{- if and (eq .Values.cluster.identity "sharedSecret") (not .Values.cluster.allowSharedKeys) }}{{ fail "cluster.identity sharedSecret puts every node's private key in every pod: set cluster.allowSharedKeys for a migration only, or use csi" }}{{ end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,8 +18,14 @@ data:
     node = "{{ $name }}-0"
     listen = "0.0.0.0:{{ .Values.cluster.port }}"
     ca = "/etc/commscraft-server/cluster/ca.crt"
+    {{- if eq .Values.cluster.identity "csi" }}
+    # This pod's own key and certificate (cert-manager CSI driver, renewed in place).
+    certificate = "/etc/commscraft-server/cluster/tls.crt"
+    private_key = "/etc/commscraft-server/cluster/tls.key"
+    {{- else }}
     certificate = "/etc/commscraft-server/cluster/{node}.pem"
     private_key = "/etc/commscraft-server/cluster/{node}.key"
+    {{- end }}
     heartbeat = {{ .Values.cluster.heartbeat }}
     down_after = {{ .Values.cluster.downAfter }}
     hand_over_per_second = {{ .Values.cluster.handOverPerSecond }}
