@@ -258,6 +258,40 @@ pub struct Authenticator {
     bound: HashMap<ConnId, (String, u64)>,
 }
 
+/// SRV-SR-46: what ties a response to one of our requests besides the Via branch: the Call-ID
+/// and the CSeq number and method (RFC 3261 §8.2.6.2: a response copies them; §17.1.3 matches
+/// a client transaction by branch and CSeq method).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxKey {
+    call_id: String,
+    number: u32,
+    method: String,
+}
+
+impl TxKey {
+    /// The key of a request we send; `None` for a request without Call-ID or CSeq.
+    pub fn of(req: &Message) -> Option<Self> {
+        let call_id = req.call_id().ok().flatten()?.to_string();
+        let cseq = req.cseq().ok().flatten()?;
+        Some(Self {
+            call_id,
+            number: cseq.number,
+            method: cseq.method.to_string(),
+        })
+    }
+
+    /// Whether `resp` answers the request: the same Call-ID (compared byte for byte, §19.3),
+    /// CSeq number and method (`also` names a second method on the same transaction, CANCEL).
+    pub fn answered_by(&self, resp: &Message, also: Option<&str>) -> bool {
+        let Some(cseq) = resp.cseq().ok().flatten() else {
+            return false;
+        };
+        resp.call_id().ok().flatten() == Some(self.call_id.as_str())
+            && cseq.number == self.number
+            && (cseq.method == self.method || also.is_some_and(|m| cseq.method == m))
+    }
+}
+
 /// A response to `req` with the dialog-forming headers copied (RFC 3261 §8.2.6.2).
 pub fn response(req: &Message, code: u16, reason: &str, to_tag: Option<&str>) -> Message {
     let mut m = Message::response(code, reason);

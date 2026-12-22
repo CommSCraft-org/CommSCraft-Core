@@ -645,10 +645,30 @@ fn endpoints_leave_with_bye_registration_end_and_dead_answers() {
             _ => None,
         })
         .unwrap();
-    let mut r = Message::response(481, "Call/Transaction Does Not Exist");
-    for v in to_bob.header_values("Via") {
-        r.push_header("Via", v);
+    // SRV-SR-46: answers with the branch but another CSeq or Call-ID change nothing.
+    let dead = |name: &str, value: Option<&str>| {
+        let mut r =
+            commscraft_srv_auth::response(&to_bob, 481, "Call/Transaction Does Not Exist", None);
+        if let Some(v) = value {
+            r.headers.retain(|h| !h.name.eq_ignore_ascii_case(name));
+            r.push_header(name, v);
+        }
+        r
+    };
+    let cseq = to_bob.single("CSeq").unwrap().unwrap().to_string();
+    let (n, method) = cseq.split_once(' ').unwrap();
+    let other_cseq = format!("{} {method}", n.parse::<u32>().unwrap() + 1);
+    for wrong in [
+        dead("CSeq", Some(&other_cseq)),
+        dead("CSeq", Some(&format!("{n} BYE"))),
+        dead("Call-ID", Some("forged@example.test")),
+    ] {
+        assert_eq!(e.response_recipient(&wrong), None);
+        assert!(e.on_response(&wrong, NOW, &mut Lcg(1)).is_empty());
     }
+    assert_eq!(e.rooms().1, 2, "nobody left");
+    let r = dead("CSeq", None);
+    assert!(e.response_recipient(&r).is_some());
     // … and Alice learns that Bob left.
     let parts = infos_to(&e.on_response(&r, NOW, &mut Lcg(1)), ALICE);
     assert_eq!(parts.len(), 1, "{parts:?}");

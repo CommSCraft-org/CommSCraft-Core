@@ -476,16 +476,33 @@ fn the_imdn_follows_the_answers_and_large_messages_are_refused() {
     // Bob answers 200, Carol 480: the IMDN names Carol only.
     let mut ok = response(&f[0].1, 200, "OK", None);
     ok.push_header("Via", f[0].1.header_values("Via").next().unwrap());
-    let answer = |m: &Message, code| {
-        let mut r = Message::response(code, "x");
-        r.push_header("Via", m.header_values("Via").next().unwrap());
-        r
-    };
+    let answer = |m: &Message, code| response(m, code, "x", None);
     let (bob, carol) = if f[0].0.contains("bob") {
         (&f[0].1, &f[1].1)
     } else {
         (&f[1].1, &f[0].1)
     };
+    // SRV-SR-46: Carol's branch with Bob's Call-ID, or another CSeq, is no answer from Carol.
+    let mut crossed = answer(carol, 480);
+    crossed
+        .headers
+        .retain(|h| !h.name.eq_ignore_ascii_case("Call-ID"));
+    crossed.push_header("Call-ID", bob.call_id().unwrap().unwrap());
+    let mut later = answer(carol, 480);
+    later
+        .headers
+        .retain(|h| !h.name.eq_ignore_ascii_case("CSeq"));
+    later.push_header("CSeq", "999999 MESSAGE");
+    let before = e.participants();
+    for wrong in [&crossed, &later] {
+        assert_eq!(e.response_recipient(wrong), None);
+        assert!(e.on_response(wrong, NOW, &mut rng).is_empty());
+    }
+    assert_eq!(e.participants(), before, "nobody left");
+    assert_eq!(
+        e.response_recipient(&answer(carol, 480)).as_deref(),
+        Some("sip:carol@example.test")
+    );
     assert!(Conferencing::owns_response(&answer(bob, 200)));
     assert!(e.on_response(&answer(bob, 200), NOW, &mut rng).is_empty());
     let before = e.participants();
