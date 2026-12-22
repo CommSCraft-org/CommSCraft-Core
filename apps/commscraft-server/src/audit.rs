@@ -423,6 +423,27 @@ pub fn admin(a: &commscraft_srv_web::admin::AdminAudit, peer: SocketAddr) {
                 ("peer", peer),
             ],
         ),
+        AdminAudit::OidcKeys {
+            admin,
+            action,
+            kids,
+        } => line(
+            "audit",
+            &[
+                ("event", "admin-oidc-keys".into()),
+                ("admin", admin.clone()),
+                ("action", (*action).into()),
+                (
+                    "keys",
+                    if kids.is_empty() && *action == "invalidate" {
+                        "all".into()
+                    } else {
+                        kids.join(",")
+                    },
+                ),
+                ("peer", peer),
+            ],
+        ),
         AdminAudit::RoomDeleted { admin, guid } => line(
             "audit",
             &[

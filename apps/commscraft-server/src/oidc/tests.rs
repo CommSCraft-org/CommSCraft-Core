@@ -15,6 +15,7 @@ use std::path::PathBuf;
 pub(crate) const NOW: u64 = 1_800_000_000;
 const ISS: &str = "https://idp.example.test/realms/cs";
 pub(crate) const WSS: &str = "wss://localhost/sip";
+const WSS_HTTPS: &str = "https://localhost/sip";
 
 fn b64(b: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(b)
@@ -63,6 +64,9 @@ fn cfg(require: bool) -> Oidc {
         allow_rs256: false,
         require,
         ca: PathBuf::from("/nonexistent"),
+        jwks_refresh_seconds: 900,
+        jwks_max_age_seconds: 21_600,
+        denied_key_ids: Vec::new(),
     }
 }
 
@@ -78,7 +82,10 @@ pub(crate) fn setup(require: bool) -> Setup {
     let v = Verifier::new(&cfg(require), Some(WSS));
     let mut k = idp.jwk();
     k["kid"] = json!("k1");
-    v.set_jwks(token::Jwks::parse(json!({"keys": [k]}).to_string().as_bytes()).unwrap());
+    v.set_jwks(
+        token::Jwks::parse(json!({"keys": [k]}).to_string().as_bytes()).unwrap(),
+        NOW,
+    );
     Setup {
         idp,
         device,
@@ -352,4 +359,76 @@ fn address_book_requests_are_checked() {
             .error,
         Some("invalid_dpop_proof")
     );
+}
+
+/// SRV-SR-42: a key set older than the maximum age is not used; a fresh fetch restores it.
+/// Denied keys stay out of every later set; dropping the whole set refuses every token until
+/// the next fetch. A token naming an unknown key asks for a fetch.
+#[test]
+fn stale_denied_and_unknown_keys_are_refused() {
+    let s = setup(false);
+    let jwks = |kid: &str| {
+        let mut k = s.idp.jwk();
+        k["kid"] = json!(kid);
+        token::Jwks::parse(json!({"keys": [k]}).to_string().as_bytes()).unwrap()
+    };
+    let ok = |at: u64| {
+        let t = s.token_at(&s.device, at);
+        let p = s.proof_at(&t, &format!("j{at}"), WSS_HTTPS, at);
+        s.v.check(&[&format!("DPoP {t}")], &[&p], at)
+    };
+    assert!(ok(NOW).unwrap().is_some());
+    assert_eq!(
+        s.v.key_state(NOW),
+        KeyState {
+            keys: 1,
+            age: Some(0),
+            expired: false
+        }
+    );
+    // The provider did not answer for longer than the maximum age: refused, fail closed.
+    let late = NOW + 21_600 + 1;
+    assert!(s.v.key_state(late).expired);
+    assert_eq!(ok(late).unwrap_err().reason, "key set too old");
+    s.v.set_jwks(jwks("k1"), late);
+    assert!(ok(late + 1).unwrap().is_some());
+    // An administrator denies k1: refused at once, and also when the provider still lists it.
+    s.v.invalidate(&["k1".to_string()]);
+    assert!(ok(late + 2).is_err());
+    assert_eq!(s.v.set_jwks(jwks("k1"), late + 3), 1, "one key denied");
+    assert_eq!(s.v.key_state(late + 3).keys, 0);
+    assert!(ok(late + 4).is_err());
+    // A token naming a key the set does not have asks the refresh for a fetch.
+    let woke = futures_ready(s.v.unknown_key.notified());
+    assert!(woke, "an unknown key asks for a fetch");
+    // Dropping the whole set: nothing is accepted until the next fetch.
+    let s2 = setup(false);
+    s2.v.invalidate(&[]);
+    assert_eq!(s2.v.key_state(NOW).age, None);
+    let tok = s2.token(&s2.device);
+    let p = s2.proof(&tok, "x1", WSS_HTTPS);
+    assert_eq!(
+        s2.v.check(&[&format!("DPoP {tok}")], &[&p], NOW)
+            .unwrap_err()
+            .reason,
+        "no key set"
+    );
+    assert_eq!(
+        s2.v.invalidations
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+}
+
+/// Whether a `Notify` permit is waiting (the future completes at once).
+fn futures_ready(f: impl std::future::Future<Output = ()>) -> bool {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        tokio::time::timeout(Duration::from_millis(10), f)
+            .await
+            .is_ok()
+    })
 }

@@ -82,6 +82,9 @@ pub struct Counters {
     /// because the peer did not take our data in time.
     pub unauthenticated_refused: u64,
     pub write_stalls: u64,
+    /// SRV-SR-42: failed fetches of the provider's key set, and invalidations.
+    pub oidc_fetch_failures: u64,
+    pub oidc_invalidations: u64,
     /// Chats or room loads the store refused or failed; chats that did not open.
     pub chat_store_errors: u64,
     /// Relay token requests answered with tokens (SRV-SR-24).
@@ -105,6 +108,11 @@ pub struct Status {
     pub security_associations: u64,
     /// SRV-SR-41: client connections that have not signed in yet.
     pub unauthenticated_connections: u64,
+    /// SRV-SR-42: keys in the provider's key set in use, its age in seconds (0: none), and
+    /// whether it is too old to be used.
+    pub oidc_keys: u64,
+    pub oidc_keys_age_seconds: u64,
+    pub oidc_keys_expired: bool,
     /// SRV-SR-40: presence state held (users, publications, subscription dialogs,
     /// subscriber list entries) and requests a presence budget refused or cut back.
     pub presence_publishers: u64,
@@ -176,6 +184,12 @@ pub enum AdminAudit {
         admin: String,
         guid: String,
     },
+    /// SRV-SR-42: a fetch of the key set, or keys invalidated (none named: all).
+    OidcKeys {
+        admin: String,
+        action: &'static str,
+        kids: Vec<String>,
+    },
     /// A request without the needed role or by an unknown certificate.
     Denied {
         admin: Option<String>,
@@ -191,6 +205,8 @@ pub struct Context<'a> {
     pub store: &'a Store,
     pub status: Status,
     pub now: u64,
+    /// Whether `[oidc]` is configured (SRV-SR-42).
+    pub oidc: bool,
 }
 
 pub struct Outcome {
@@ -200,6 +216,25 @@ pub struct Outcome {
     pub reload: bool,
     /// The rooms changed: the core has to load them again.
     pub rooms: bool,
+    /// SRV-SR-42: what to do with the provider's key set.
+    pub oidc: Option<OidcAction>,
+}
+
+/// SRV-SR-42: an administrator's action on the OpenID Connect key set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OidcAction {
+    /// Fetch the key set now.
+    Refresh,
+    /// Never use these keys again (none: drop the whole set), then fetch at once.
+    Invalidate(Vec<String>),
+}
+
+/// Body of `POST /v1/oidc/keys/invalidate` (empty body: the whole set).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Invalidate {
+    #[serde(default)]
+    kids: Vec<String>,
 }
 
 impl Outcome {
@@ -209,6 +244,7 @@ impl Outcome {
             audit: None,
             reload: false,
             rooms: false,
+            oidc: None,
         }
     }
 }
@@ -291,6 +327,7 @@ async fn rooms(method: &str, path: &str, body: &[u8], admin: &str, cx: &Context<
                 }),
                 reload: false,
                 rooms: true,
+                oidc: None,
             },
             Ok(false) => Outcome::plain(Response::error(404, "no such room")),
             Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
@@ -343,6 +380,7 @@ async fn rooms(method: &str, path: &str, body: &[u8], admin: &str, cx: &Context<
             }),
             reload: false,
             rooms: true,
+            oidc: None,
         },
         Ok(false) => Outcome::plain(Response::error(409, "the name is taken in the domain")),
         Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
@@ -435,6 +473,36 @@ pub fn metrics(s: &Status) -> String {
     ] {
         metric(name, "gauge", help, v);
     }
+    metric(
+        "commscraft_oidc_keys",
+        "gauge",
+        "Signing keys of the OpenID Connect provider in use.",
+        s.oidc_keys,
+    );
+    metric(
+        "commscraft_oidc_keys_age_seconds",
+        "gauge",
+        "Seconds since the provider's key set was fetched.",
+        s.oidc_keys_age_seconds,
+    );
+    metric(
+        "commscraft_oidc_keys_expired",
+        "gauge",
+        "1 while the key set is too old to be used (every token is refused).",
+        u64::from(s.oidc_keys_expired),
+    );
+    metric(
+        "commscraft_oidc_fetch_failures",
+        "counter",
+        "Failed fetches of the provider's key set.",
+        s.counters.oidc_fetch_failures,
+    );
+    metric(
+        "commscraft_oidc_invalidations",
+        "counter",
+        "Key invalidations by an administrator.",
+        s.counters.oidc_invalidations,
+    );
     metric(
         "commscraft_unauthenticated_connections",
         "gauge",
@@ -711,6 +779,51 @@ pub fn metrics(s: &Status) -> String {
 }
 
 const USERS: &str = "/v1/users";
+const OIDC_REFRESH: &str = "/v1/oidc/keys/refresh";
+const OIDC_INVALIDATE: &str = "/v1/oidc/keys/invalidate";
+
+/// SRV-SR-42: fetch the provider's key set now, or invalidate keys (an emergency: a key was
+/// compromised or the provider revoked it). 202: the server acts at once; 409 without `[oidc]`.
+fn oidc_keys(path: &str, body: &[u8], admin: &str, cx: &Context<'_>) -> Outcome {
+    if !cx.oidc {
+        return Outcome::plain(Response::error(409, "no [oidc] configured"));
+    }
+    let action = if path == OIDC_REFRESH {
+        OidcAction::Refresh
+    } else {
+        let kids = if body.iter().all(u8::is_ascii_whitespace) {
+            Vec::new()
+        } else {
+            match serde_json::from_slice::<Invalidate>(body) {
+                Ok(i)
+                    if i.kids.len() <= 256
+                        && i.kids.iter().all(|k| {
+                            !k.is_empty() && k.len() <= 256 && !k.chars().any(char::is_control)
+                        }) =>
+                {
+                    i.kids
+                }
+                _ => return Outcome::plain(Response::error(400, "kids: up to 256 key IDs")),
+            }
+        };
+        OidcAction::Invalidate(kids)
+    };
+    let (name, kids) = match &action {
+        OidcAction::Refresh => ("refresh", Vec::new()),
+        OidcAction::Invalidate(k) => ("invalidate", k.clone()),
+    };
+    Outcome {
+        response: Response::json(202, &serde_json::json!({ "action": name })),
+        audit: Some(AdminAudit::OidcKeys {
+            admin: admin.to_string(),
+            action: name,
+            kids,
+        }),
+        reload: false,
+        rooms: false,
+        oidc: Some(action),
+    }
+}
 
 /// Status and metrics on a node without a store (edge, relay; SRV-SR-30): the same certificate
 /// check and `read` role as [`handle`]; every other request is 404.
@@ -737,6 +850,7 @@ pub fn handle_status(
             }),
             reload: false,
             rooms: false,
+            oidc: None,
         };
     }
     if req.path == "/metrics" {
@@ -760,6 +874,7 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
         ("GET", "/v1/status" | "/metrics" | USERS | ROOMS) => Some(Role::Read),
         ("PUT" | "DELETE", p) if p.starts_with("/v1/users/") => Some(Role::Users),
         ("PUT" | "DELETE", p) if p.starts_with("/v1/rooms/") => Some(Role::Chat),
+        ("POST", OIDC_REFRESH | OIDC_INVALIDATE) => Some(Role::System),
         _ => None,
     };
     let Some(need) = need else {
@@ -775,10 +890,12 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
             }),
             reload: false,
             rooms: false,
+            oidc: None,
         };
     };
     match (method.as_str(), req.path.as_str()) {
         ("GET", "/v1/status") => Outcome::plain(Response::json(200, &serde_json::json!(cx.status))),
+        ("POST", p @ (OIDC_REFRESH | OIDC_INVALIDATE)) => oidc_keys(p, &req.body, &admin.name, cx),
         ("GET", "/metrics") => Outcome::plain(Response::new(
             200,
             "application/openmetrics-text; version=1.0.0; charset=utf-8",
@@ -820,6 +937,7 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
                         }),
                         reload: true,
                         rooms: false,
+                        oidc: None,
                     },
                     Ok(false) => Outcome::plain(Response::error(404, "no such user")),
                     Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
@@ -856,6 +974,7 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
                     }),
                     reload: true,
                     rooms: false,
+                    oidc: None,
                 },
                 Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
             }
@@ -891,7 +1010,71 @@ mod tests {
                 fingerprint: "dd".repeat(32),
                 roles: vec![Role::Read, Role::Chat],
             },
+            Admin {
+                name: "security".into(),
+                fingerprint: "5e".repeat(32),
+                roles: vec![Role::Read, Role::System],
+            },
         ]
+    }
+
+    /// SRV-SR-42: fetching or invalidating the provider's keys needs the system role; without
+    /// `[oidc]` there is nothing to do; key IDs are checked; every action is audited.
+    #[test]
+    fn oidc_key_actions_need_the_system_role() {
+        run(async {
+            let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+            let admins = admins();
+            let domains = vec!["example.org".to_string()];
+            let mut cx = Context {
+                admins: &admins,
+                domains: &domains,
+                store: &store,
+                status: Status::default(),
+                now: 1,
+                oidc: true,
+            };
+            let sec = "5e".repeat(32);
+            for fp in ["aa".repeat(32), "bb".repeat(32), "dd".repeat(32)] {
+                let o = handle(&req("POST", OIDC_INVALIDATE, ""), &fp, &cx).await;
+                assert_eq!(o.response.status, 403);
+                assert_eq!(o.oidc, None);
+                assert!(matches!(o.audit, Some(AdminAudit::Denied { .. })));
+            }
+            let o = handle(&req("POST", OIDC_REFRESH, ""), &sec, &cx).await;
+            assert_eq!(
+                (o.response.status, o.oidc),
+                (202, Some(OidcAction::Refresh))
+            );
+            let o = handle(&req("POST", OIDC_INVALIDATE, ""), &sec, &cx).await;
+            assert_eq!(o.oidc, Some(OidcAction::Invalidate(Vec::new())));
+            let o = handle(
+                &req("POST", OIDC_INVALIDATE, r#"{"kids":["k1","k2"]}"#),
+                &sec,
+                &cx,
+            )
+            .await;
+            assert_eq!(
+                o.oidc,
+                Some(OidcAction::Invalidate(vec!["k1".into(), "k2".into()]))
+            );
+            assert!(matches!(&o.audit,
+                Some(AdminAudit::OidcKeys { admin, action: "invalidate", kids }) if admin == "security" && kids.len() == 2));
+            for bad in [r#"{"kids":[""]}"#, r#"{"other":1}"#, "not json"] {
+                let o = handle(&req("POST", OIDC_INVALIDATE, bad), &sec, &cx).await;
+                assert_eq!((o.response.status, o.oidc), (400, None), "{bad}");
+            }
+            assert_eq!(
+                handle(&req("GET", OIDC_REFRESH, ""), &sec, &cx)
+                    .await
+                    .response
+                    .status,
+                404
+            );
+            cx.oidc = false;
+            let o = handle(&req("POST", OIDC_REFRESH, ""), &sec, &cx).await;
+            assert_eq!((o.response.status, o.oidc), (409, None));
+        });
     }
 
     fn req(method: &str, path: &str, body: &str) -> Request {
@@ -926,6 +1109,7 @@ mod tests {
                 store: &store,
                 status: Status::default(),
                 now: 1,
+                oidc: false,
             };
             let put = req(
                 "PUT",
@@ -983,6 +1167,7 @@ mod tests {
                 store: &store,
                 status: Status::default(),
                 now: 1,
+                oidc: false,
             };
             let op = "bb".repeat(32);
             for (path, body) in [
@@ -1030,6 +1215,7 @@ mod tests {
                 store: &store,
                 status: Status::default(),
                 now: 1_800_000_000,
+                oidc: false,
             };
             let path = "/v1/rooms/AAAAAAAA-bbbb-cccc-dddd-eeeeeeeeeeee";
             let put = r#"{"domain":"Example.org","name":" Team ","managers":["sip:Alice@example.org"],
@@ -1117,6 +1303,7 @@ mod tests {
                 store: &store,
                 status,
                 now: 1,
+                oidc: false,
             };
             let o = handle(&req("GET", "/metrics", ""), &"aa".repeat(32), &cx).await;
             let text = String::from_utf8(o.response.body).unwrap();

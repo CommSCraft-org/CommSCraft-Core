@@ -554,6 +554,7 @@ async fn admin_request(
         store,
         status,
         now: crate::server::now(),
+        oidc: shared.oidc.get().is_some(),
     };
     let out = admin::handle(r, fingerprint, &cx).await;
     if let Some(a) = &out.audit {
@@ -564,6 +565,12 @@ async fn admin_request(
         if let Ok(mut s) = shared.status.lock() {
             s.counters.room_changes = s.counters.room_changes.saturating_add(1);
         }
+    }
+    // SRV-SR-42: the administrator's action on the provider's key set, at once.
+    match (&out.oidc, shared.oidc.get()) {
+        (Some(admin::OidcAction::Refresh), Some(v)) => v.fetch_now.notify_one(),
+        (Some(admin::OidcAction::Invalidate(kids)), Some(v)) => v.invalidate(kids),
+        _ => {}
     }
     if out.reload {
         // SRV-SR-34: the watch loads the new revision, revokes what it no longer allows and

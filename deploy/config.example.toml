@@ -91,6 +91,9 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # accept_types = []                        # deviation: e.g. ["JWT"] for providers without at+jwt
 # allow_rs256 = false                      # deviation: RS256 (PKCS#1 v1.5, TR-02102-1 §1.5)
 # require = false                          # true: no WebSocket connection without a token
+# jwks_refresh_seconds = 900               # key set fetched this often (60..=86400)
+# jwks_max_age_seconds = 21600             # older (provider down): every token refused
+# denied_key_ids = []                      # key IDs never used (a compromised key)
 
 # [autodiscover]
 # listen = "0.0.0.0:443"

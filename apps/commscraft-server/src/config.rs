@@ -658,6 +658,25 @@ pub struct Oidc {
     pub require: bool,
     /// Trust anchors (PEM) for the provider's metadata and key set.
     pub ca: PathBuf,
+    /// SRV-SR-42: how often the key set is fetched (seconds, 60..=86400), and how old the
+    /// last fetched key set may get while the provider does not answer before every token is
+    /// refused (seconds, more than the refresh interval, at most 7 days).
+    #[serde(default = "default_jwks_refresh")]
+    pub jwks_refresh_seconds: u64,
+    #[serde(default = "default_jwks_max_age")]
+    pub jwks_max_age_seconds: u64,
+    /// SRV-SR-42: key IDs never used, whatever the provider publishes (a compromised key that
+    /// should stay refused after a restart).
+    #[serde(default)]
+    pub denied_key_ids: Vec<String>,
+}
+
+fn default_jwks_refresh() -> u64 {
+    900
+}
+
+fn default_jwks_max_age() -> u64 {
+    21_600
 }
 
 fn default_oidc_scope() -> String {
@@ -678,6 +697,22 @@ fn scope_token_ok(t: &str) -> bool {
 
 impl Oidc {
     pub fn check(&self) -> Result<(), String> {
+        if !(60..=86_400).contains(&self.jwks_refresh_seconds)
+            || self.jwks_max_age_seconds <= self.jwks_refresh_seconds
+            || self.jwks_max_age_seconds > 7 * 86_400
+        {
+            return Err("[oidc] jwks_refresh_seconds must be 60..=86400 and \
+                 jwks_max_age_seconds more than it, at most 604800"
+                .into());
+        }
+        if self.denied_key_ids.len() > 256
+            || self
+                .denied_key_ids
+                .iter()
+                .any(|k| k.is_empty() || k.len() > 256 || k.chars().any(char::is_control))
+        {
+            return Err("[oidc] denied_key_ids: at most 256 key IDs of 1..=256 characters".into());
+        }
         let plain = |v: &str| {
             !v.is_empty()
                 && v.len() <= 256
@@ -1958,6 +1993,19 @@ sdes = false
             ),
             ("openid", "sip", false, false)
         );
+        // SRV-SR-42: defaults of the key set's refresh and maximum age.
+        assert_eq!(
+            (o.jwks_refresh_seconds, o.jwks_max_age_seconds),
+            (900, 21_600)
+        );
+        assert!(o.denied_key_ids.is_empty());
+        let c =
+            Config::parse(&format!(
+            "{GOOD}\n{ws}{}",
+            oidc("jwks_refresh_seconds = 60\njwks_max_age_seconds = 600\ndenied_key_ids = [\"k9\"]")
+        ))
+            .unwrap();
+        assert_eq!(c.oidc.unwrap().denied_key_ids, vec!["k9".to_string()]);
         assert!(
             Config::parse(&format!("{GOOD}\n{}", oidc(""))).is_err(),
             "needs [websocket] or [edge_link]"
@@ -1972,6 +2020,10 @@ sdes = false
             "scope = \"openid \\\"x\"",
             "identity_claim = \"a b\"",
             "accept_types = [\"JWT;x\"]",
+            "jwks_refresh_seconds = 59",
+            "jwks_max_age_seconds = 900",
+            "jwks_max_age_seconds = 604801",
+            "denied_key_ids = [\"\"]",
         ] {
             let key = bad.split(' ').next().unwrap();
             let text = oidc("")

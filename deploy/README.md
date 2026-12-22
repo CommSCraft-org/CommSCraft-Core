@@ -467,6 +467,8 @@ commscraft-server-admin user-put sip:bob@example.org bob@EXAMPLE.ORG
 commscraft-server-admin users
 commscraft-server-admin user-delete sip:bob@example.org
 commscraft-server-admin metrics        # OpenMetrics text
+commscraft-server-admin oidc-refresh   # role system: fetch the provider's key set now
+commscraft-server-admin oidc-invalidate k1  # role system: never use key k1 (none named: drop all)
 # through an SSH tunnel: ssh -L 18443:127.0.0.1:8443 … and add --connect 127.0.0.1:18443
 ```
 
