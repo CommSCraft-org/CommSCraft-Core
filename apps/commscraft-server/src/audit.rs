@@ -5,12 +5,13 @@
 //! SRV-SR-10: only identities, reasons, addresses and times – never tokens, keys, signatures
 //! or message content. GS++ DET.3.1.1: what, when, where.
 
-use commscraft_srv_audit::{parse_state, Chain};
+use commscraft_srv_audit::{parse_state, Anchor, Chain};
 use commscraft_srv_auth::ConnId;
 use commscraft_srv_core::AuditEvent;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +22,37 @@ struct Writer {
 
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 
+/// SRV-SR-45: failures of the log output and of the state file, and whether the last line
+/// could not be written (the node then reports not ready).
+static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static STATE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static FAILING: AtomicBool = AtomicBool::new(false);
+
+/// SRV-SR-45: the audit output's health.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Health {
+    pub write_failures: u64,
+    pub state_failures: u64,
+    /// The last line could not be written.
+    pub failing: bool,
+}
+
+pub fn health() -> Health {
+    Health {
+        write_failures: WRITE_FAILURES.load(Ordering::Relaxed),
+        state_failures: STATE_FAILURES.load(Ordering::Relaxed),
+        failing: FAILING.load(Ordering::Relaxed),
+    }
+}
+
+/// SRV-SR-45: where this run's chain stands (none before the chain starts).
+pub fn anchor() -> Option<Anchor> {
+    WRITER
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|w| w.chain.anchor()))
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -28,11 +60,9 @@ fn unix_now() -> u64 {
 }
 
 /// Writes the last chain value: a temporary file, then rename (no torn state).
-fn save(path: &PathBuf, value: &str) {
+fn save(path: &PathBuf, value: &str) -> bool {
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, format!("{value}\n")).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    std::fs::write(&tmp, format!("{value}\n")).is_ok() && std::fs::rename(&tmp, path).is_ok()
 }
 
 /// Starts the chain of this run (once, before the first line).
@@ -46,18 +76,35 @@ pub fn init() {
         .and_then(|s| parse_state(&s));
     let (chain, first) = Chain::start(previous, unix_now());
     let w = Writer { chain, state };
-    emit(&first, &w);
+    let _ = emit(&first, &w);
     if let Ok(mut g) = WRITER.lock() {
         *g = Some(w);
     }
 }
 
-fn emit(line: &str, w: &Writer) {
+/// Writes a sealed line and the state; returns whether the state file failed for the first
+/// time in 1000 (to be warned about once the writer is free again).
+fn emit(line: &str, w: &Writer) -> bool {
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
-    let _ = out.flush();
-    if let Some(p) = &w.state {
-        save(p, &w.chain.last());
+    let written = writeln!(out, "{line}").and_then(|()| out.flush()).is_ok();
+    drop(out);
+    if written {
+        FAILING.store(false, Ordering::Relaxed);
+    } else {
+        FAILING.store(true, Ordering::Relaxed);
+        // Standard output is gone: tell standard error, once in 1000.
+        if WRITE_FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0 {
+            let _ = writeln!(
+                std::io::stderr(),
+                "commscraft-server: audit lines cannot be written; the node reports not ready"
+            );
+        }
+    }
+    match &w.state {
+        Some(p) if !save(p, &w.chain.last()) => {
+            STATE_FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0
+        }
+        _ => false,
     }
 }
 
@@ -94,7 +141,18 @@ pub fn line(kind: &str, fields: &[(&str, String)]) {
     match g.as_mut() {
         Some(w) => {
             let sealed = w.chain.seal(&s);
-            emit(&sealed, w);
+            if emit(&sealed, w) {
+                drop(g);
+                // SRV-SR-45: a controlled warning; the next run would not continue the chain.
+                line(
+                    "warn",
+                    &[(
+                        "msg",
+                        "audit: the chain state file cannot be written; a restart will show a gap"
+                            .to_string(),
+                    )],
+                );
+            }
         }
         None => {
             // Before the chain starts (command-line use): unchained.

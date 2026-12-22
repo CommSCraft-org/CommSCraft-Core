@@ -12,6 +12,12 @@
 //! only visible against a copy held elsewhere – the operator forwards the log to the SIEM
 //! (OPS.1.1.5.A3), which then holds the chain values. The chain is unkeyed on purpose: anyone may
 //! verify it without a secret.
+//!
+//! External anchors (SRV-SR-45): the writer reports its state as an [`Anchor`] – the run (the
+//! chain value of its `chain-start` record), the sequence number and the chain value of the
+//! last line. The server stores anchors outside the log host (the shared store); [`verify_with`]
+//! checks a log against them: a line that differs from its anchor, a log that ends before an
+//! anchored line (its end removed) and an anchored run missing from the log are found.
 
 use sha2::{Digest, Sha256};
 
@@ -45,6 +51,16 @@ fn link(prev: &[u8; 32], hashed: &str) -> [u8; 32] {
 pub struct Chain {
     seq: u64,
     prev: [u8; 32],
+    /// The chain value of the run's `chain-start` record.
+    run: [u8; 32],
+}
+
+/// SRV-SR-45: where a run stood – the line `seq` of run `run` has the chain value `chain`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Anchor {
+    pub run: String,
+    pub seq: u64,
+    pub chain: String,
 }
 
 impl Chain {
@@ -54,12 +70,23 @@ impl Chain {
         let mut c = Self {
             seq: 0,
             prev: previous.unwrap_or(SEED),
+            run: SEED,
         };
         let prev = previous.map_or_else(|| "none".to_string(), |p| hex(&p));
         let line = c.seal(&format!(
             "{{\"ts\":{ts},\"type\":\"chain-start\",\"prev\":\"{prev}\""
         ));
+        c.run = c.prev;
         (c, line)
+    }
+
+    /// SRV-SR-45: the state after the last line sealed.
+    pub fn anchor(&self) -> Anchor {
+        Anchor {
+            run: hex(&self.run),
+            seq: self.seq.saturating_sub(1),
+            chain: hex(&self.prev),
+        }
     }
 
     /// Seals an open JSON object (`{"ts":…,"type":…` without the closing brace).
@@ -90,6 +117,12 @@ pub enum Problem {
     Broken(usize),
     /// Line `n` starts a run that does not continue the previous run.
     Gap(usize),
+    /// SRV-SR-45: line `n` is not what its anchor says (changed, or the chain was recomputed).
+    AnchorMismatch(usize),
+    /// The log ends before line `seq` of run `run`, which is anchored: its end is missing.
+    Truncated { run: String, seq: u64 },
+    /// An anchored run is not in the log.
+    MissingRun(String),
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -108,6 +141,24 @@ const CHAIN_KEY: &str = ",\"chain\":\"";
 /// Checks a log. Lines that are not JSON objects (systemd messages) are skipped; every JSON line
 /// must be chained. Stops collecting after 100 problems.
 pub fn verify<'a>(lines: impl IntoIterator<Item = &'a str>) -> Report {
+    verify_with(lines, &[])
+}
+
+/// SRV-SR-45: checks a log as [`verify`] does, and against `anchors` (all of them expected in
+/// the log).
+pub fn verify_with<'a>(lines: impl IntoIterator<Item = &'a str>, anchors: &[Anchor]) -> Report {
+    // Per run: the anchored sequence numbers and their chain values.
+    let mut expected: std::collections::HashMap<String, std::collections::HashMap<u64, String>> =
+        std::collections::HashMap::new();
+    for a in anchors {
+        expected
+            .entry(a.run.clone())
+            .or_default()
+            .insert(a.seq, a.chain.clone());
+    }
+    // Per run seen: the last sequence number.
+    let mut seen: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut run: Option<String> = None;
     let mut r = Report::default();
     let mut prev: Option<[u8; 32]> = None;
     let mut seq = 0u64;
@@ -140,6 +191,20 @@ pub fn verify<'a>(lines: impl IntoIterator<Item = &'a str>) -> Report {
             continue;
         };
         let start = hashed.contains("\"type\":\"chain-start\"");
+        if start {
+            run = Some(hex(&value));
+        }
+        if let Some(id) = &run {
+            seen.insert(id.clone(), line_seq);
+            if let Some(want) = expected
+                .get_mut(id.as_str())
+                .and_then(|m| m.remove(&line_seq))
+            {
+                if want != hex(&value) {
+                    r.problems.push(Problem::AnchorMismatch(n));
+                }
+            }
+        }
         let base = if start {
             r.runs = r.runs.saturating_add(1);
             let named = hashed
@@ -196,6 +261,28 @@ pub fn verify<'a>(lines: impl IntoIterator<Item = &'a str>) -> Report {
         prev = Some(value);
         seq = line_seq.saturating_add(1);
     }
+    // Anchors the log did not reach.
+    let mut left: Vec<(String, u64)> = expected
+        .into_iter()
+        .flat_map(|(id, m)| m.into_keys().map(move |q| (id.clone(), q)))
+        .collect();
+    left.sort_unstable();
+    for (id, at) in left {
+        if r.problems.len() >= 100 {
+            break;
+        }
+        match seen.get(&id) {
+            Some(last) if at > *last => r.problems.push(Problem::Truncated { run: id, seq: at }),
+            // Inside the run but not met: the chain was broken there.
+            Some(_) => {}
+            None => {
+                let missing = Problem::MissingRun(id);
+                if !r.problems.contains(&missing) {
+                    r.problems.push(missing);
+                }
+            }
+        }
+    }
     r
 }
 
@@ -218,6 +305,56 @@ mod tests {
 
     fn check(lines: &[String]) -> Report {
         verify(lines.iter().map(String::as_str))
+    }
+
+    /// SRV-SR-45: anchors taken while writing find a changed line, a recomputed chain, a lost
+    /// end and a lost run; a restart that continues the chain passes, also strictly.
+    #[test]
+    fn anchors_find_what_the_chain_alone_cannot() {
+        let (mut c, mut lines) = run(None, 3);
+        let mut anchors = vec![c.anchor()];
+        lines.push(c.seal("{\"ts\":200,\"type\":\"audit\",\"event\":\"x\""));
+        anchors.push(c.anchor());
+        // Restart: the next run continues the chain.
+        let (mut c2, second) = Chain::start(Some(parse_state(&c.last()).unwrap()), 300);
+        lines.push(second);
+        lines.push(c2.seal("{\"ts\":301,\"type\":\"audit\",\"event\":\"y\""));
+        anchors.push(c2.anchor());
+        let all = |l: &[String]| verify_with(l.iter().map(String::as_str), &anchors).problems;
+        assert_eq!(all(&lines), [], "untouched, across a restart");
+        // The end removed: the chain is fine, the anchor finds it.
+        let cut = &lines[..lines.len() - 1];
+        assert_eq!(check(cut).problems, []);
+        assert!(matches!(&all(cut)[..], [Problem::Truncated { seq: 1, .. }]));
+        // The whole second run removed.
+        let first_run = &lines[..5];
+        assert!(matches!(&all(first_run)[..], [Problem::MissingRun(_)]));
+        // The log rewritten from scratch with a consistent chain: the anchors differ.
+        let (mut f, forged_start) = Chain::start(None, 100);
+        let mut forged = vec![forged_start];
+        for i in 0..4 {
+            forged.push(f.seal(&format!("{{\"ts\":{},\"type\":\"audit\"", 101 + i)));
+        }
+        assert_eq!(check(&forged).problems, []);
+        assert!(!all(&forged).is_empty());
+        // One line changed and the rest of its run recomputed: the anchor of that run differs.
+        let mut changed = lines.clone();
+        let (mut g, s0) = Chain::start(None, 100);
+        changed[0] = s0;
+        for (i, line) in changed.iter_mut().enumerate().take(5).skip(1) {
+            *line = g.seal(&format!(
+                "{{\"ts\":{},\"type\":\"audit\",\"event\":\"other\"",
+                100 + i
+            ));
+        }
+        assert!(all(&changed)
+            .iter()
+            .any(|p| matches!(p, Problem::MissingRun(_) | Problem::AnchorMismatch(_))));
+        // A run without a predecessor (the state file lost) after others: a gap.
+        let (_, lost) = Chain::start(None, 400);
+        let mut fresh = lines.clone();
+        fresh.push(lost);
+        assert!(matches!(&check(&fresh).problems[..], [Problem::Gap(8)]));
     }
 
     #[test]

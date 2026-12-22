@@ -159,6 +159,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 - **SRV-SR-13** Cluster traffic uses mTLS with node certificates from the own CA; a node only
   serves the partitions assigned to it.
 - **SRV-SR-14** The audit log is append-only with a hash chain; configuration is checked at start.
+  External anchors and failure handling: SRV-SR-45.
 - **SRV-SR-15** Dependencies pinned in `Cargo.lock`, checked with `cargo deny`; a CycloneDX SBOM
   per release (`tools/sbom.sh`); reproducible builds.
 - **SRV-SR-16** Secrets and persistent conversation data are encrypted at rest (AES-256-GCM),
@@ -525,6 +526,44 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Without a store (a single node) the node's own cache is the check.
   - Telemetry: `commscraft_dpop_proofs_stored`, `commscraft_dpop_pool_replays` and
     `commscraft_dpop_claim_failures`.
+- **SRV-SR-45** The audit chain (SRV-SR-14) is anchored outside the log host, and failures of
+  the audit output are handled.
+  - Threat model:
+    - an attacker who can change or delete the log on the node (files, journal) and also the
+      state file. They can recompute an unkeyed chain, insert, change, remove lines or cut off
+      the end;
+    - out of scope: an attacker who also holds the node's database credentials and rewrites
+      the anchors. Against that, the copy in the SIEM (OPS.1.1.5.A3) and the database's own
+      logging apply.
+  - Anchors: every minute in which the chain moved, the node writes its state into the shared
+    store, in the table `audit_anchors`:
+    - its node ID (cluster node, else `server.fqdn`);
+    - the run (the chain value of its `chain-start`);
+    - the last sequence number and chain value.
+    - Anchors are kept 400 days. With PostgreSQL the anchors live on other hosts. With SQLite
+      they are on the same host and only help against changes of the log alone.
+  - Verification: `commscraft-server --verify-audit <log|-> --anchors <config> [--node ID]`
+    checks the chain and every anchor from the log's first line on. It finds:
+    - a line that is not what its anchor says (`AnchorMismatch`; also a log rewritten with a
+      consistent chain);
+    - a log that ends before an anchored line (`Truncated`: the end was removed);
+    - an anchored run that is missing (`MissingRun`);
+    - a run that does not continue the previous one (`Gap`, SRV-SR-14).
+    - The last minute before a cut (lines after the last anchor) is not covered. That is the
+      bound of the method.
+  - Failures:
+    - Audit lines that cannot be written: counted (`commscraft_audit_write_failures`), noted
+      on standard error once per 1000, and `commscraft_audit_failing` is set. `/readyz` then
+      answers 503, so the load balancer takes the node out of service; `/livez` stays 200
+      (NIST SP 800-53 AU-5).
+    - A state file that cannot be written: counted (`commscraft_audit_state_failures`) and
+      warned about once per 1000 (the next run would show a gap).
+    - Anchors that cannot be stored: counted (`commscraft_audit_anchor_failures`), warned
+      about once per outage, with a note when they are stored again.
+  - Frameworks:
+    - documented: BSI IT-Grundschutz OPS.1.1.5.A12 (protection of log data); NIST SP 800-53
+      AU-5, AU-9, AU-10 and AU-11.
+    - inference: ISO/IEC 27001:2022 A.8.15; IEC 62443-3-3 SR 2.8–2.10; DORA Art. 12.
 - **SRV-SR-44** Four-eyes principle for listed administrator changes (SRV-SR-11).
   - Catalogue: `admin.dual_control`. Default: changes of users (`PUT`/`DELETE /v1/users/…`)
     and rooms (`PUT`/`DELETE /v1/rooms/…`). The emergency actions on the provider's keys

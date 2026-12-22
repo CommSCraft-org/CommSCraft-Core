@@ -31,6 +31,69 @@ pub(crate) const WRITE_DEADLINE: Duration = Duration::from_secs(30);
 /// SRV-SR-41: how long closing a connection may take (TLS close_notify to a peer that does not
 /// read).
 pub(crate) const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// SRV-SR-45: how often the audit chain is anchored, and how long anchors are kept.
+const ANCHOR_EVERY: Duration = Duration::from_secs(60);
+const ANCHOR_DAYS: u64 = 400;
+
+/// SRV-SR-45: writes this node's audit chain state to the store every minute (when it moved),
+/// warns when it cannot, and removes anchors past their retention once a day.
+async fn anchor_audit(
+    store: commscraft_srv_store::Store,
+    node: String,
+    status: Arc<Mutex<commscraft_srv_web::admin::Status>>,
+) {
+    let mut t = tokio::time::interval(ANCHOR_EVERY);
+    let mut last: Option<commscraft_srv_audit::Anchor> = None;
+    let mut ticks = 0u64;
+    let mut failing = false;
+    loop {
+        t.tick().await;
+        ticks = ticks.wrapping_add(1);
+        if ticks % (24 * 60) == 1 {
+            let before = now().saturating_sub(ANCHOR_DAYS * 86_400);
+            if let Err(e) = store.purge_audit_anchors(before).await {
+                crate::audit::warn(&format!("audit: old anchors not removed: {e}"));
+            }
+        }
+        let Some(a) = crate::audit::anchor() else {
+            continue;
+        };
+        if last.as_ref() == Some(&a) {
+            continue;
+        }
+        let put = tokio::time::timeout(
+            Duration::from_secs(10),
+            store.put_audit_anchor(&node, &a.run, a.seq, &a.chain, now()),
+        )
+        .await;
+        match put {
+            Ok(Ok(())) => {
+                if failing {
+                    crate::audit::info("audit: anchors are stored again");
+                }
+                failing = false;
+                if let Ok(mut s) = status.lock() {
+                    s.audit_anchor_seq = a.seq;
+                }
+                last = Some(a);
+            }
+            Ok(Err(_)) | Err(_) => {
+                if let Ok(mut s) = status.lock() {
+                    s.counters.audit_anchor_failures =
+                        s.counters.audit_anchor_failures.saturating_add(1);
+                }
+                if !failing {
+                    crate::audit::warn(
+                        "audit: the chain's anchor cannot be stored; tampering with the end of \
+                         the log would go unnoticed until it can",
+                    );
+                }
+                failing = true;
+            }
+        }
+    }
+}
 /// Connections closed because the peer did not take our bytes (SRV-SR-41).
 pub(crate) static WRITE_STALLS: AtomicU64 = AtomicU64::new(0);
 pub(crate) const IDLE_TIMER: Duration = Duration::from_secs(15 * 60 + 32);
@@ -140,7 +203,9 @@ pub fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-async fn open_store(cfg: &Config) -> Result<Option<commscraft_srv_store::Store>, String> {
+pub(crate) async fn open_store(
+    cfg: &Config,
+) -> Result<Option<commscraft_srv_store::Store>, String> {
     let Some(s) = &cfg.store else {
         return Ok(None);
     };
@@ -684,6 +749,14 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             .min(cfg.limits.max_connections),
         cfg.limits.max_unauthenticated_per_source,
     );
+    // SRV-SR-45: the audit chain's state goes to the shared store, outside the log host.
+    if let Some(store) = shared.store.clone() {
+        let node = cfg
+            .cluster
+            .as_ref()
+            .map_or_else(|| cfg.server.fqdn.clone(), |c| c.node.clone());
+        tokio::spawn(anchor_audit(store, node, shared.status.clone()));
+    }
     let (adm, st, keys) = (admission.clone(), shared.status.clone(), oidc.clone());
     tokio::spawn(async move {
         let mut t = tokio::time::interval(Duration::from_secs(1));
@@ -693,6 +766,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 s.unauthenticated_connections = adm.waiting() as u64;
                 s.counters.unauthenticated_refused = adm.refused.load(Ordering::Relaxed);
                 s.counters.write_stalls = WRITE_STALLS.load(Ordering::Relaxed);
+                // SRV-SR-45: the audit output.
+                let h = crate::audit::health();
+                s.counters.audit_write_failures = h.write_failures;
+                s.counters.audit_state_failures = h.state_failures;
+                s.audit_failing = h.failing;
                 // SRV-SR-42: the provider's key set.
                 if let Some(v) = &keys {
                     let k = v.key_state(now());

@@ -493,6 +493,16 @@ A change takes effect at the user's next authentication; existing security assoc
 when they expire. Every change and every refused request is in the audit log.
 
 The audit log is written as JSON lines to the journal (`journalctl -u commscraft-server -o cat`).
+Its hash chain is anchored in the store every minute (SRV-SR-45). Check a log, also against
+the anchors (this finds a removed end or a rewritten log):
+
+```
+journalctl -u commscraft-server -o cat | commscraft-server --verify-audit - \
+    --anchors /etc/commscraft-server/config.toml
+```
+
+With SQLite the anchors are on the same host. Use PostgreSQL on other hosts, and forward the
+log to the SIEM, for protection against an attacker on the node.
 
 Kerberos realm on the client: since CommSCraft 1.7.7 the principal is the user name in UPN form,
 else the user in the domain given as DNS name (domain field, `--domain`), else in the SIP domain.
