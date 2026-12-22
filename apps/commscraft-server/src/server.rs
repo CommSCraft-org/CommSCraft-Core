@@ -856,7 +856,17 @@ async fn core_task(
                 if let Ok(mut l) = blocked.lock() {
                     l.retain(|_, u| *u > t);
                 }
-                core.tick(t, &mut rng)
+                let out = core.tick(t, &mut rng);
+                // SRV-SR-40: presence's state and budgets, once a second.
+                let u = core.presence_usage();
+                if let Ok(mut s) = status.lock() {
+                    s.presence_publishers = u.publishers as u64;
+                    s.presence_instances = u.instances as u64;
+                    s.presence_dialogs = u.dialogs as u64;
+                    s.presence_subscriber_entries = u.subscriber_entries as u64;
+                    s.presence_budget_refusals = u.refused.values().sum();
+                }
+                out
             }
             ToCore::Cluster(id, msg) => core.on_cluster(id, msg, now(), &mut rng),
             ToCore::Meetings(records) => {

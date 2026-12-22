@@ -626,6 +626,11 @@ impl Core {
         &self.registrar
     }
 
+    /// What presence holds and how often its budgets refused something (SRV-SR-40).
+    pub fn presence_usage(&self) -> presence::Usage {
+        self.presence.usage()
+    }
+
     /// A connection authenticated by its transport (an access token at the WebSocket handshake,
     /// SRV-SR-31) for `principal` until `until`.
     pub fn bind_connection(&mut self, conn: ConnId, principal: String, until: u64) {

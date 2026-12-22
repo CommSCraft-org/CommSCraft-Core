@@ -714,3 +714,109 @@ fn replicas_follow_their_home_node_within_limits() {
     publish_endpoint(&mut p, 3500);
     assert!(p.apply_snapshot(BOB, snap(9500), 5).is_empty());
 }
+
+/// A batch subscription of `aor` from its registered endpoint `epid` to `targets`, adding
+/// itself to their subscriber lists.
+fn batch_as(p: &mut Presence, aor: &str, epid: &str, call_id: &str, targets: &[String], now: u64) {
+    let mut m = Message::request("SUBSCRIBE", aor);
+    m.push_header("Via", "SIP/2.0/TLS 192.0.2.1:5000;branch=z9hG4bK2");
+    m.push_header("From", &format!("<{aor}>;tag=t{call_id};epid={epid}"));
+    m.push_header("To", &format!("<{aor}>"));
+    m.push_header("Call-ID", call_id);
+    m.push_header("CSeq", "1 SUBSCRIBE");
+    m.push_header("Contact", &format!("<{aor};opaque=user:epid:x;gruu>"));
+    client::batch_headers(&mut m, false);
+    m.body = client::batch_body(aor, targets, 1, true, &[])
+        .unwrap()
+        .into_bytes();
+    let instance = format!(
+        "1b2c3d4e-0000-4000-8000-{:0>12}",
+        epid.trim_start_matches('e')
+    );
+    let e = Endpoint {
+        aor,
+        epid,
+        instance: Some(&instance),
+    };
+    let (r, _, why) = p.subscribe(&m, &e, now, &mut Lcg(7));
+    assert_eq!((r.status_code(), why), (Some(200), None), "{r:?}");
+}
+
+/// SRV-SR-40: budgets per user, per dialog and per publisher hold, also with more endpoints
+/// than the registrar would let in; what nobody needs any more is freed, also the queues for other nodes on a
+/// node without a cluster.
+#[test]
+fn presence_state_stays_within_its_budgets() {
+    let mut p = Presence::new(Config {
+        domains: vec!["example.test".into()],
+        fqdn: "cs01.example.test".into(),
+        max_instances: 8,
+        max_dialogs_per_user: 5,
+        max_contacts: 3,
+        ..Config::default()
+    });
+    let targets = |from: usize, n: usize| -> Vec<String> {
+        (from..from + n)
+            .map(|i| format!("sip:t{i:04}@example.test"))
+            .collect()
+    };
+    // One user with 20 endpoints, each watching 50 others: at most 5 dialogs of the user stay.
+    for i in 0..20 {
+        batch_as(
+            &mut p,
+            BOB,
+            &format!("e{i}"),
+            &format!("c{i}"),
+            &targets(i * 50, 50),
+            10,
+        );
+    }
+    // And a self subscription: the oldest batch makes room.
+    let mut m = subscribe(BOB, BOB, "self-b");
+    client::self_subscribe(&mut m);
+    let (r, _, why) = p.subscribe(&m, &ep(BOB), 10, &mut Lcg(3));
+    assert_eq!((r.status_code(), why), (Some(200), None));
+    let u = p.usage();
+    assert_eq!(u.dialogs, 5);
+    assert_eq!(u.refused.get("dialogs per user"), Some(&16));
+    // Bob added himself to at most 3 subscriber lists, whatever he watched.
+    assert_eq!(u.subscriber_entries, 3);
+    assert!(u.refused.get("listed").copied().unwrap_or(0) > 0);
+    assert!(p.dialogs.check());
+    // Publications: at most 8 instances, however small.
+    let publication = |i: u32| {
+        format!("<publication categoryName=\"state\" instance=\"{i}\" container=\"3\" version=\"0\" expireType=\"static\"><state xmlns=\"{NS_STATE}\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" manual=\"true\" xsi:type=\"userState\"><availability>3500</availability></state></publication>")
+    };
+    let publish = |p: &mut Presence, from: u32, n: u32| {
+        let all: String = (from..from + n).map(publication).collect();
+        let body = format!("<publish xmlns=\"{NS_PUBLISH}\"><publications uri=\"{ALICE}\">{all}</publications></publish>");
+        let (r, _, why) = p.service(
+            &service(ALICE, ALICE, CT_PUBLISH, body),
+            &ep(ALICE),
+            20,
+            &mut Lcg(1),
+        );
+        (r.status_code(), why)
+    };
+    assert_eq!(publish(&mut p, 1, 6), (Some(200), None));
+    assert_eq!(
+        publish(&mut p, 100, 6),
+        (Some(413), Some(Refusal::TooLarge))
+    );
+    assert_eq!(p.usage().refused.get("instances"), Some(&1));
+    // The dialogs expire: the watched users nobody needs any more are forgotten, and no
+    // queue for other nodes is left behind.
+    let before = p.usage().publishers;
+    let _ = p.tick(10 + 43_200 + 1);
+    let after = p.usage();
+    assert_eq!(after.dialogs, 0);
+    assert!(
+        after.publishers < before,
+        "{before} -> {}",
+        after.publishers
+    );
+    // Bob's own entry (from his self subscription) is gone; left: Alice (her publications)
+    // and the three users with Bob in their lists.
+    assert_eq!(after.publishers, 4);
+    assert_eq!(p.dialogs.transitions_waiting(), 0);
+}
