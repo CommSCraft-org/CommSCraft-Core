@@ -4,7 +4,7 @@ Status: P0 draft, 2026-12-15 (**inference**: own protocol, not in any public spe
 The sections after "As built" are the original draft; the code (`crates/srv-cluster/src/proto.rs`)
 is the reference.
 
-## As built (version 3, 2026-12-19)
+## As built (version 4, 2026-12-22)
 
 Own binary encoding (no Protocol Buffers): `u32` length, one type byte, fields; strings `u16`
 length (at most 4096, no control characters), texts `u32` length. An unknown type, a bad
@@ -21,6 +21,7 @@ field or trailing bytes close the link.
 | 10 | `Chat(RoomChat)` | 2 | room owner → every node | a chat the owner accepted (ID, time, originatingMessageId) |
 | 11 | `RoomsChanged` | 2 | node → every node | an administrator changed the rooms; read them again |
 | 12 | `RoomUsers { room, users }` | 3 | node → every node | all users joined to a room on the sender (on every change and when a link opens) |
+| 13 | `UsersChanged { revision }` | 4 | node → every node | an administrator changed the users; the store's directory is at `revision`: load it and revoke what it no longer allows (SRV-SR-34; a version 3 node learns it by its poll) |
 
 Rolling update: a node never sends a frame above the version agreed on the link (a node of
 version 1 would close the link on it) and closes a link on which it receives one. Until every

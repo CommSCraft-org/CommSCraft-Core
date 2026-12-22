@@ -124,7 +124,14 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (guid, chat_id)
     );
     CREATE INDEX chat_messages_at ON chat_messages (at);",
+    // 5: the directory's revision (SRV-SR-34): one counter, raised in the same transaction as
+    // every change of `sip_users`, so each node sees when it must load the users again.
+    "CREATE TABLE directory_revision (id BIGINT PRIMARY KEY, revision BIGINT NOT NULL);
+    INSERT INTO directory_revision (id, revision) VALUES (1, 0);",
 ];
+
+/// Raises the directory's revision (in the transaction of a change of `sip_users`).
+const RAISE_REVISION: &str = "UPDATE directory_revision SET revision = revision + 1 WHERE id = 1";
 
 /// The schema version this program needs.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
@@ -495,32 +502,72 @@ impl Store {
     }
 
     pub async fn users(&self) -> Result<Vec<User>, Error> {
+        Ok(self.users_at().await?.0)
+    }
+
+    /// The directory's revision (SRV-SR-34): raised by every change of the users.
+    pub async fn directory_revision(&self) -> Result<u64, Error> {
+        let sql = "SELECT revision FROM directory_revision WHERE id = 1";
+        match &self.backend {
+            Backend::Sqlite(_) => Ok(to_u64(self.sqlite()?.query_row(sql, [], |r| r.get(0))?)),
+            Backend::Postgres(_) => Ok(to_u64(
+                self.retry(|| async { Ok(self.pg().await?.query_one(sql, &[]).await?.get(0)) })
+                    .await?,
+            )),
+        }
+    }
+
+    /// The users and the revision they belong to, read in one transaction (a change between
+    /// the two reads cannot pair old users with a new revision).
+    pub async fn users_at(&self) -> Result<(Vec<User>, u64), Error> {
         let sql = "SELECT sip, principal, enabled, updated FROM sip_users ORDER BY sip";
+        let rev = "SELECT revision FROM directory_revision WHERE id = 1";
         match &self.backend {
             Backend::Sqlite(_) => {
-                let c = self.sqlite()?;
-                let mut st = c.prepare(sql)?;
-                let rows = st.query_map([], |r| {
-                    Ok(User {
-                        sip: r.get(0)?,
-                        principal: r.get(1)?,
-                        enabled: r.get(2)?,
-                        updated: to_u64(r.get(3)?),
-                    })
-                })?;
-                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                let mut c = self.sqlite()?;
+                let tx = c.transaction()?;
+                let revision: i64 = tx.query_row(rev, [], |r| r.get(0))?;
+                let users = {
+                    let mut st = tx.prepare(sql)?;
+                    let rows = st.query_map([], |r| {
+                        Ok(User {
+                            sip: r.get(0)?,
+                            principal: r.get(1)?,
+                            enabled: r.get(2)?,
+                            updated: to_u64(r.get(3)?),
+                        })
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                tx.commit()?;
+                Ok((users, to_u64(revision)))
             }
-            Backend::Postgres(_) => Ok(self
-                .retry(|| async { Ok(self.pg().await?.query(sql, &[]).await?) })
-                .await?
-                .iter()
-                .map(|r| User {
-                    sip: r.get(0),
-                    principal: r.get(1),
-                    enabled: r.get(2),
-                    updated: to_u64(r.get(3)),
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    let mut c = self.pg().await?;
+                    let tx = c
+                        .build_transaction()
+                        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+                        .read_only(true)
+                        .start()
+                        .await?;
+                    let revision: i64 = tx.query_one(rev, &[]).await?.get(0);
+                    let users = tx
+                        .query(sql, &[])
+                        .await?
+                        .iter()
+                        .map(|r| User {
+                            sip: r.get(0),
+                            principal: r.get(1),
+                            enabled: r.get(2),
+                            updated: to_u64(r.get(3)),
+                        })
+                        .collect();
+                    tx.commit().await?;
+                    Ok((users, to_u64(revision)))
                 })
-                .collect()),
+                .await
+            }
         }
     }
 
@@ -530,22 +577,30 @@ impl Store {
         let updated = to_i64(u.updated);
         match &self.backend {
             Backend::Sqlite(_) => {
-                self.sqlite()?.execute(
+                let mut c = self.sqlite()?;
+                let tx = c.transaction()?;
+                tx.execute(
                     "INSERT INTO sip_users (sip, principal, enabled, updated) VALUES (?1, ?2, ?3, ?4)
                      ON CONFLICT (sip) DO UPDATE SET principal = excluded.principal,
                      enabled = excluded.enabled, updated = excluded.updated",
                     rusqlite::params![u.sip, u.principal, u.enabled, updated],
                 )?;
+                tx.execute(RAISE_REVISION, [])?;
+                tx.commit()?;
             }
             Backend::Postgres(_) => {
                 self.retry(|| async {
-                    Ok(self.pg().await?.execute(
+                    let mut c = self.pg().await?;
+                    let tx = c.transaction().await?;
+                    tx.execute(
                         "INSERT INTO sip_users (sip, principal, enabled, updated) VALUES ($1, $2, $3, $4)
                          ON CONFLICT (sip) DO UPDATE SET principal = excluded.principal,
                          enabled = excluded.enabled, updated = excluded.updated",
                         &[&u.sip, &u.principal, &u.enabled, &updated],
                     )
-                    .await?)
+                    .await?;
+                    tx.execute(RAISE_REVISION, &[]).await?;
+                    Ok(tx.commit().await?)
                 })
                 .await?;
             }
@@ -560,17 +615,27 @@ impl Store {
         }
         Ok(match &self.backend {
             Backend::Sqlite(_) => {
-                self.sqlite()?
-                    .execute("DELETE FROM sip_users WHERE sip = ?1", [sip])?
-                    > 0
+                let mut c = self.sqlite()?;
+                let tx = c.transaction()?;
+                let n = tx.execute("DELETE FROM sip_users WHERE sip = ?1", [sip])?;
+                if n > 0 {
+                    tx.execute(RAISE_REVISION, [])?;
+                }
+                tx.commit()?;
+                n > 0
             }
             Backend::Postgres(_) => {
                 self.retry(|| async {
-                    Ok(self
-                        .pg()
-                        .await?
+                    let mut c = self.pg().await?;
+                    let tx = c.transaction().await?;
+                    let n = tx
                         .execute("DELETE FROM sip_users WHERE sip = $1", &[&sip])
-                        .await?)
+                        .await?;
+                    if n > 0 {
+                        tx.execute(RAISE_REVISION, &[]).await?;
+                    }
+                    tx.commit().await?;
+                    Ok(n)
                 })
                 .await?
                     > 0

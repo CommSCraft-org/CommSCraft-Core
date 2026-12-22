@@ -12,6 +12,7 @@ mod audit;
 mod avmcu;
 mod cluster;
 mod config;
+mod directory;
 mod edge;
 mod ldap;
 mod meetings;

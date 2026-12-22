@@ -128,6 +128,9 @@ pub struct Config {
     /// Also serve TURN after RFC 8656 on the same listener (SRV-SR-33). Off: RFC-form requests
     /// are dropped; existing RFC allocations run out.
     pub rfc8656: bool,
+    /// The longest token lifetime in seconds (MRAS `lifetime_minutes`): how long a revoked
+    /// identity is remembered (SRV-SR-34; afterwards every token issued before has run out).
+    pub token_lifetime: u64,
 }
 
 impl Default for Config {
@@ -146,6 +149,7 @@ impl Default for Config {
             challenges_per_second: 20,
             ipv6: false,
             rfc8656: true,
+            token_lifetime: 480 * 60,
         }
     }
 }
@@ -317,7 +321,16 @@ pub struct Turn {
     challenges: Limiter,
     refusals: Limiter,
     stats: Stats,
+    /// SRV-SR-34: identity hashes whose tokens are refused → when that ends (Unix seconds).
+    revoked: HashMap<[u8; 12], u64>,
+    /// More revocations than [`MAX_REVOKED`] at once: every token is refused until then (fail
+    /// closed; clients fetch new tokens, which a disabled account no longer gets).
+    refuse_all_until: u64,
 }
+
+/// Revoked identity hashes remembered at most (two per user and key at 100 000 users is far
+/// below; reaching it refuses all tokens for one token lifetime rather than forget one).
+const MAX_REVOKED: usize = 1_000_000;
 
 fn be32(v: &[u8]) -> Option<u32> {
     <[u8; 4]>::try_from(v).ok().map(u32::from_be_bytes)
@@ -418,7 +431,56 @@ impl Turn {
             challenges: Limiter::new(100_000),
             refusals: Limiter::new(100_000),
             stats: Stats::default(),
+            revoked: HashMap::new(),
+            refuse_all_until: 0,
         }
+    }
+
+    /// SRV-SR-34: the directory no longer allows `revoked` (account disabled or deleted) and
+    /// allows `restored` again. Tokens of a revoked identity are refused from now on and its
+    /// allocations are freed at once; a restored one's tokens count again. A revocation is
+    /// remembered for one token lifetime: afterwards no token issued before it is valid.
+    pub fn revoke(
+        &mut self,
+        revoked: &[String],
+        restored: &[String],
+        now_ms: u64,
+        ports: &mut dyn Ports,
+    ) -> Vec<Out> {
+        let now_s = now_ms / 1000;
+        let until = now_s.saturating_add(self.cfg.token_lifetime);
+        for id in restored {
+            for h in self.keys.identity_hashes(id) {
+                self.revoked.remove(&h);
+            }
+        }
+        let mut hashes = Vec::new();
+        for id in revoked {
+            hashes.extend(self.keys.identity_hashes(id));
+        }
+        for h in &hashes {
+            if self.revoked.len() >= MAX_REVOKED && !self.revoked.contains_key(h) {
+                self.refuse_all_until = until;
+                break;
+            }
+            self.revoked.insert(*h, until);
+        }
+        let gone: Vec<Client> = self
+            .allocs
+            .iter()
+            .filter(|(_, a)| hashes.contains(&a.identity))
+            .map(|(c, _)| *c)
+            .collect();
+        let mut out = Vec::new();
+        for c in gone {
+            out.extend(self.free(c, "account revoked", ports));
+        }
+        out
+    }
+
+    /// A token of a revoked identity (SRV-SR-34).
+    fn token_revoked(&self, identity: &[u8; 12], now_s: u64) -> bool {
+        now_s < self.refuse_all_until || self.revoked.get(identity).is_some_and(|u| now_s < *u)
     }
 
     pub fn stats(&self) -> Stats {
@@ -601,6 +663,9 @@ impl Turn {
             return Err(400);
         }
         let v = self.keys.verify(user, now_s).ok_or(436u16)?;
+        if self.token_revoked(&v.identity, now_s) {
+            return Err(436);
+        }
         match self.nonce_valid(nonce, client, now_s) {
             Some(true) => {}
             Some(false) if !fresh_nonce => {}
@@ -1207,6 +1272,7 @@ impl Turn {
     /// second.
     pub fn tick(&mut self, now_ms: u64, ports: &mut dyn Ports) -> Vec<Out> {
         let now_s = now_ms / 1000;
+        self.revoked.retain(|_, until| now_s < *until);
         let mut gone = Vec::new();
         for (c, a) in self.allocs.iter_mut() {
             if a.token_expires <= now_s {

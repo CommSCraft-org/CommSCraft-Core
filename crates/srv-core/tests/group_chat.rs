@@ -76,16 +76,18 @@ impl Acceptor for ServerKerberos {
     }
 }
 
-struct Dir;
+/// The directory; `0`: disabled addresses (SRV-SR-34).
+struct Dir<'a>(&'a [String]);
 
-impl Directory for Dir {
+impl Directory for Dir<'_> {
     fn may_use(&self, principal: &str, aor: &str) -> bool {
-        matches!(
-            (principal, aor),
-            ("alice@EXAMPLE.TEST", "sip:alice@example.test")
-                | ("bob@EXAMPLE.TEST", "sip:bob@example.test")
-                | ("carol@EXAMPLE.TEST", "sip:carol@example.test")
-        )
+        !self.0.iter().any(|d| d == aor)
+            && matches!(
+                (principal, aor),
+                ("alice@EXAMPLE.TEST", "sip:alice@example.test")
+                    | ("bob@EXAMPLE.TEST", "sip:bob@example.test")
+                    | ("carol@EXAMPLE.TEST", "sip:carol@example.test")
+            )
     }
     fn knows(&self, aor: &str) -> bool {
         matches!(
@@ -207,6 +209,10 @@ struct World {
     persisted: Vec<commscraft_srv_conf::Persist>,
     /// Room changes announced by another node.
     rooms_changed: usize,
+    /// Disabled addresses (the directory, SRV-SR-34).
+    disabled: Vec<String>,
+    /// Directory revisions announced by another node, per node.
+    users_changed: Vec<Vec<u64>>,
     rng: Lcg,
     now: u64,
 }
@@ -254,6 +260,8 @@ impl World {
             audit: Vec::new(),
             persisted: Vec::new(),
             rooms_changed: 0,
+            disabled: Vec::new(),
+            users_changed: vec![Vec::new(); 2],
             rng: Lcg(11),
             now: NOW,
         }
@@ -284,7 +292,7 @@ impl World {
             } else if let Some((n, conn, m)) = to_core.pop_front() {
                 let mut env = Env {
                     acceptor: &mut ServerKerberos,
-                    directory: &Dir,
+                    directory: &Dir(&self.disabled),
                     rng: &mut self.rng,
                 };
                 if std::env::var_os("TRACE").is_some() {
@@ -332,6 +340,16 @@ impl World {
                     Output::Audit(a) => self.audit.push(a),
                     Output::Persist(p) => self.persisted.push(p),
                     Output::RoomsChanged => self.rooms_changed += 1,
+                    // As the app: load the directory, then revoke.
+                    Output::UsersChanged(rev) => {
+                        self.users_changed[n].push(rev);
+                        let outs =
+                            self.cores[n].revoke(&Dir(&self.disabled), self.now, &mut Lcg(4));
+                        pending.push((n, outs));
+                    }
+                    Output::Close(c) if c != PEER => {
+                        self.gone[(c - 1) as usize] = true;
+                    }
                     Output::Cluster(c, msg) => {
                         assert_eq!(c, PEER);
                         let frame = commscraft_srv_cluster::proto::encode(&msg);
@@ -757,7 +775,7 @@ fn conference_requests_from_another_node_need_a_matching_identity() {
     let mut on_node0 = |m: commscraft_sip_msg::Message| {
         let mut env = Env {
             acceptor: &mut ServerKerberos,
-            directory: &Dir,
+            directory: &Dir(&[]),
             rng: &mut Lcg(3),
         };
         w.cores[0].on_message(PEER, &m, NOW, &mut env)
@@ -1383,4 +1401,91 @@ fn chats_from_other_nodes_are_checked_again() {
             &mut rng
         )
         .is_empty());
+}
+
+/// SRV-SR-34 across nodes: an administrator disables bob on node 0, where he is not at home;
+/// node 0 tells node 1, which revokes his session at once – the connection closes, his
+/// registration ends, he leaves the conference, nobody else is touched – and his sign-in is
+/// refused afterwards. Re-enabled, he signs in again.
+#[test]
+fn a_disabled_account_loses_its_session_on_every_node() {
+    let mut w = World::cluster();
+    start_group(&mut w);
+    assert_eq!(w.conferences(), (1, 3));
+    w.disabled.push("sip:bob@example.test".into());
+    // Node 0 (the admin's node): nothing of bob here; it announces revision 7.
+    let mut outs = w.cores[0].revoke(&Dir(&w.disabled), w.now, &mut Lcg(4));
+    assert!(
+        !outs
+            .iter()
+            .any(|o| matches!(o, Output::Audit(AuditEvent::SessionRevoked { .. }))),
+        "{outs:?}"
+    );
+    outs.extend(w.cores[0].announce_users(7));
+    w.run(Vec::new(), vec![(0, outs)]);
+    assert_eq!(w.users_changed, vec![Vec::new(), vec![7]]);
+    assert!(w.gone[1], "bob's connection is closed");
+    assert!(!w.gone[0] && !w.gone[2]);
+    assert!(w.audit.iter().any(|a| matches!(
+        a,
+        AuditEvent::SessionRevoked { conn: 2, aor } if aor == "sip:bob@example.test"
+    )));
+    assert!(w.audit.iter().any(|a| matches!(
+        a,
+        AuditEvent::Unregistered { aor, why: "connection closed", .. } if aor == "sip:bob@example.test"
+    )));
+    assert_eq!(
+        w.cores[1]
+            .registrar()
+            .lookup("sip:bob@example.test")
+            .count(),
+        0
+    );
+    assert_eq!(
+        w.cores[1]
+            .registrar()
+            .lookup("sip:carol@example.test")
+            .count(),
+        1
+    );
+    // A new sign-in of bob: refused.
+    let _ = w.cores[1].on_opened(2, [192, 0, 2, 2].into(), w.now);
+    w.gone[1] = false;
+    w.clients[1] = session("bob", "bob@EXAMPLE.TEST", "b2b2b2b2", 17);
+    w.events[1].clear();
+    let start = w.clients[1].start(w.now);
+    w.run(vec![(1, start)], Vec::new());
+    assert!(
+        !w.events[1]
+            .iter()
+            .any(|e| matches!(e, Event::Registered(_))),
+        "{:?}",
+        w.events[1]
+    );
+    assert!(w.audit.iter().any(|a| matches!(
+        a,
+        AuditEvent::Rejected { principal: Some(p), .. } if p == "bob@EXAMPLE.TEST"
+    )));
+    assert_eq!(
+        w.cores[1]
+            .registrar()
+            .lookup("sip:bob@example.test")
+            .count(),
+        0
+    );
+    // Enabled again: the next revocation run leaves everyone, and he signs in.
+    w.disabled.clear();
+    let outs = w.cores[1].revoke(&Dir(&w.disabled), w.now, &mut Lcg(4));
+    assert!(outs.is_empty(), "{outs:?}");
+    w.clients[1] = session("bob", "bob@EXAMPLE.TEST", "b2b2b2b2", 19);
+    w.events[1].clear();
+    let start = w.clients[1].start(w.now);
+    w.run(vec![(1, start)], Vec::new());
+    assert!(
+        w.events[1]
+            .iter()
+            .any(|e| matches!(e, Event::Registered(_))),
+        "{:?}",
+        w.events[1]
+    );
 }

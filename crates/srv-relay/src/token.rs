@@ -120,6 +120,18 @@ impl Keys {
         Some(Token { username, password })
     }
 
+    /// The identity hashes of `identity` under every key (what a token's user name carries),
+    /// for revocation (SRV-SR-34).
+    pub fn identity_hashes(&self, identity: &str) -> Vec<[u8; 12]> {
+        self.keys
+            .iter()
+            .filter_map(|k| {
+                let h = hmac(k.identity.as_slice(), &[identity.as_bytes()]);
+                h.get(..12).and_then(|s| <[u8; 12]>::try_from(s).ok())
+            })
+            .collect()
+    }
+
     /// Checks a user name as the TURN server receives it: format, a known key, not expired.
     pub fn verify(&self, username: &[u8], now: u64) -> Option<Verified> {
         if username.len() != USERNAME_LEN {

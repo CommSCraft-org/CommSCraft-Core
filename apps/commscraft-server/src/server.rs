@@ -102,6 +102,9 @@ pub(crate) enum ToCore {
     Chats(Vec<commscraft_srv_conf::ChatRecord>),
     /// The media of an A/V leg failed.
     AvFailed(u64),
+    /// SRV-SR-34: the directory was loaded; end the sessions it no longer allows, and tell the
+    /// other nodes its revision when the change was made here.
+    Revoke(Option<u64>),
 }
 
 /// CSPRNG for opaque, srand and tags.
@@ -249,6 +252,19 @@ async fn start_cluster(
     Ok(result)
 }
 
+/// Starts the directory watch (SRV-SR-34) when there is a store.
+fn start_directory_watch(cfg: &Config, shared: &Shared, core: Option<mpsc::Sender<ToCore>>) {
+    let Some(st) = &cfg.store else {
+        return;
+    };
+    tokio::spawn(crate::directory::watch(
+        shared.clone(),
+        core,
+        Duration::from_secs(st.directory_poll_seconds),
+        st.directory_stale_seconds,
+    ));
+}
+
 /// Starts the media relay (TURN) of `[relay]` on this node.
 fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result<(), String> {
     let service = cfg.service_ports();
@@ -290,8 +306,11 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
             .map_or_else(|| "off".to_string(), |a| a.to_string())
     ));
     let status = shared.status.clone();
+    // SRV-SR-34: revocations from the directory watch.
+    let (rtx, rrx) = mpsc::channel(16);
+    let _ = shared.relay_revocations.set(rtx);
     tokio::spawn(async move {
-        if let Err(e) = crate::relay::run(turn, at, status).await {
+        if let Err(e) = crate::relay::run(turn, at, status, rrx).await {
             audit::fatal(&e);
             std::process::exit(1);
         }
@@ -320,6 +339,8 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             _ => None,
         },
         oidc: Arc::default(),
+        directory_events: Arc::default(),
+        relay_revocations: Arc::default(),
     };
     let n = shared.reload().await.map_err(|e| format!("store: {e}"))?;
     audit::info(&format!(
@@ -373,6 +394,8 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             r.mras_config()?;
             start_turn(&cfg, r, &shared)?;
         }
+        // The relay's revocations (SRV-SR-34) need the users here too.
+        start_directory_watch(&cfg, &shared, None);
         if let Ok(mut s) = shared.status.lock() {
             s.ready = true;
         }
@@ -626,12 +649,16 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     tokio::spawn(core_task(
         core,
         acceptor,
-        SharedDirectory(shared.directory.clone()),
+        (
+            SharedDirectory(shared.directory.clone()),
+            shared.directory_events.clone(),
+        ),
         shared.status.clone(),
         core_rx,
         blocked.clone(),
         meeting_jobs,
     ));
+    start_directory_watch(&cfg, &shared, Some(core_tx.clone()));
     let ticker = core_tx.clone();
     tokio::spawn(async move {
         let mut t = tokio::time::interval(Duration::from_secs(1));
@@ -789,7 +816,8 @@ fn add_block(list: &Blocklist, source: Source, until: u64, now: u64) {
 async fn core_task(
     mut core: Core,
     mut acceptor: KerberosAcceptor,
-    directory: SharedDirectory,
+    // The directory and the wake-ups of its watch (SRV-SR-34).
+    (directory, directory_events): (SharedDirectory, Arc<crate::directory::Events>),
     status: Arc<Mutex<Status>>,
     mut rx: mpsc::Receiver<ToCore>,
     blocked: Blocklist,
@@ -846,6 +874,13 @@ async fn core_task(
                 Vec::new()
             }
             ToCore::AvFailed(leg) => core.av_failed(leg, now(), &mut rng),
+            ToCore::Revoke(announce) => {
+                let mut out = core.revoke(&directory, now(), &mut rng);
+                if let Some(revision) = announce {
+                    out.extend(core.announce_users(revision));
+                }
+                out
+            }
             ToCore::Bound(id, aor, until) => {
                 core.bind_connection(id, aor, until);
                 Vec::new()
@@ -921,6 +956,7 @@ async fn core_task(
                         s.rooms_changed_elsewhere = s.rooms_changed_elsewhere.wrapping_add(1);
                     }
                 }
+                Output::UsersChanged(_) => directory_events.elsewhere.notify_one(),
                 Output::SourceBlocked { source, until } => {
                     add_block(&blocked, source, until, now());
                 }
@@ -961,6 +997,7 @@ fn count(status: &Mutex<Status>, a: &AuditEvent) {
         AuditEvent::Redirected { .. } => &mut c.redirects,
         AuditEvent::RelayIssued { .. } => &mut c.relay_tokens,
         AuditEvent::RelayRefused { .. } => &mut c.relay_refusals,
+        AuditEvent::SessionRevoked { .. } => &mut c.sessions_revoked,
         AuditEvent::Conference(commscraft_srv_conf::Audit::Created { .. }) => {
             &mut c.conferences_created
         }

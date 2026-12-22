@@ -42,6 +42,32 @@ fn users_are_stored_replaced_and_deleted() {
     });
 }
 
+/// SRV-SR-34: every change of the users raises the directory's revision in its transaction; a
+/// refused change and a delete of nobody leave it; users and revision are read together.
+#[test]
+fn user_changes_raise_the_directory_revision() {
+    block_on(async {
+        let s = Store::open_sqlite(Path::new(":memory:")).unwrap();
+        assert_eq!(s.directory_revision().await.unwrap(), 0);
+        s.put_user(&user("sip:a@example.org", "a@EXAMPLE.ORG"))
+            .await
+            .unwrap();
+        let mut off = user("sip:a@example.org", "a@EXAMPLE.ORG");
+        off.enabled = false;
+        s.put_user(&off).await.unwrap();
+        assert_eq!(s.directory_revision().await.unwrap(), 2);
+        assert!(s
+            .put_user(&user("sip:a b@example.org", "a@R"))
+            .await
+            .is_err());
+        assert!(!s.delete_user("sip:nobody@example.org").await.unwrap());
+        assert_eq!(s.directory_revision().await.unwrap(), 2);
+        assert_eq!(s.users_at().await.unwrap(), (vec![off], 2));
+        assert!(s.delete_user("sip:a@example.org").await.unwrap());
+        assert_eq!(s.users_at().await.unwrap(), (Vec::new(), 3));
+    });
+}
+
 #[test]
 fn a_reopened_database_keeps_data_and_schema() {
     let dir = std::env::temp_dir().join(format!("srv-store-test-{}", std::process::id()));
@@ -189,7 +215,11 @@ fn postgres_when_available() {
             let mut b = user("sip:a@example.org", "b@R");
             b.enabled = false;
             s2.put_user(&b).await.unwrap();
-            assert_eq!(s.users().await.unwrap(), vec![b]);
+            assert_eq!(s.users().await.unwrap(), vec![b.clone()]);
+            // SRV-SR-34: both writes raised the revision; the snapshot pairs them.
+            let (users, rev) = s2.users_at().await.unwrap();
+            assert_eq!(users, vec![b]);
+            assert_eq!(s.directory_revision().await.unwrap(), rev);
             assert!(!s.delete_user("sip:a@example.org' OR '1'='1").await.unwrap());
             assert!(s.delete_user("sip:a@example.org").await.unwrap());
             let book = AddressBook {
@@ -215,7 +245,8 @@ fn postgres_when_available() {
                     "DROP TABLE chat_messages; DROP TABLE chat_room_users; DROP TABLE chat_rooms; \
                      DROP TABLE meeting_views; DROP TABLE meeting_users; DROP TABLE meetings; \
                      DROP TABLE ab_members; DROP TABLE ab_groups; DROP TABLE ab_people; \
-                     DROP TABLE ab_meta; DROP TABLE sip_users; DROP TABLE schema_version;",
+                     DROP TABLE ab_meta; DROP TABLE sip_users; DROP TABLE directory_revision; \
+                     DROP TABLE schema_version;",
                 )
                 .await
                 .unwrap();
@@ -401,7 +432,8 @@ fn postgres_failover_when_available() {
                 .is_err());
             b.batch_execute(
                 "DROP TABLE ab_members; DROP TABLE ab_groups; DROP TABLE ab_people; \
-                 DROP TABLE ab_meta; DROP TABLE sip_users; DROP TABLE schema_version;",
+                 DROP TABLE ab_meta; DROP TABLE sip_users; DROP TABLE directory_revision; \
+                     DROP TABLE schema_version;",
             )
             .await
             .unwrap();

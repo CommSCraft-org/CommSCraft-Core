@@ -10,11 +10,13 @@
 //! ([`version_of`]).
 //!
 //! Version 2 adds the persistent chat rooms across nodes ([`Msg::ChatPost`], [`Msg::Chat`],
-//! [`Msg::RoomsChanged`]); version 3 their participants ([`Msg::RoomUsers`]).
+//! [`Msg::RoomsChanged`]); version 3 their participants ([`Msg::RoomUsers`]); version 4 the
+//! directory's changes ([`Msg::UsersChanged`], SRV-SR-34; a node of version 3 learns them by
+//! polling the store, within the same deadline).
 
 /// Protocol versions this build speaks.
 pub const VERSION_MIN: u16 = 1;
-pub const VERSION_MAX: u16 = 3;
+pub const VERSION_MAX: u16 = 4;
 
 /// Largest frame payload.
 pub const MAX_FRAME: usize = 1024 * 1024;
@@ -61,6 +63,9 @@ pub enum Msg {
     RoomsChanged,
     /// (v3) The users joined to a room on the sender, all of them (none: nobody any more).
     RoomUsers { room: String, users: Vec<String> },
+    /// (v4) An administrator changed the users: the store's directory is at `revision` now;
+    /// the receiver loads it (if it has not yet) and revokes what it no longer allows.
+    UsersChanged { revision: u64 },
 }
 
 /// Users of a [`Msg::RoomUsers`], at most.
@@ -139,12 +144,14 @@ const T_CHAT_POST: u8 = 9;
 const T_CHAT: u8 = 10;
 const T_ROOMS_CHANGED: u8 = 11;
 const T_ROOM_USERS: u8 = 12;
+const T_USERS_CHANGED: u8 = 13;
 
 /// The protocol version that brought `msg`.
 pub fn version_of(msg: &Msg) -> u16 {
     match msg {
         Msg::ChatPost(_) | Msg::Chat(_) | Msg::RoomsChanged => 2,
         Msg::RoomUsers { .. } => 3,
+        Msg::UsersChanged { .. } => 4,
         _ => 1,
     }
 }
@@ -156,6 +163,7 @@ pub fn frame_version(frame: &[u8]) -> u16 {
         Some(&t) if t <= T_STATE => 1,
         Some(&t) if t <= T_ROOMS_CHANGED => 2,
         Some(&T_ROOM_USERS) => 3,
+        Some(&T_USERS_CHANGED) => 4,
         _ => u16::MAX,
     }
 }
@@ -267,6 +275,10 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             put_chat(&mut p, c);
         }
         Msg::RoomsChanged => p.push(T_ROOMS_CHANGED),
+        Msg::UsersChanged { revision } => {
+            p.push(T_USERS_CHANGED);
+            p.extend_from_slice(&revision.to_be_bytes());
+        }
         Msg::RoomUsers { room, users } => {
             p.push(T_ROOM_USERS);
             put_str(&mut p, room);
@@ -431,6 +443,7 @@ pub fn decode(payload: &[u8]) -> Result<Msg, Error> {
         T_CHAT_POST => Msg::ChatPost(chat(&mut r)?),
         T_CHAT => Msg::Chat(chat(&mut r)?),
         T_ROOMS_CHANGED => Msg::RoomsChanged,
+        T_USERS_CHANGED => Msg::UsersChanged { revision: r.u64()? },
         T_ROOM_USERS => {
             let room = r.string()?;
             let n = r.count(MAX_ROOM_USERS)?;

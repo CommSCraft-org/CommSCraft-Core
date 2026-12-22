@@ -85,6 +85,9 @@ pub enum AuditEvent {
         aor: String,
         why: &'static str,
     },
+    /// SRV-SR-34: the directory no longer allows the session's identity (account disabled or
+    /// deleted, address given to another principal): its connection is closed.
+    SessionRevoked { conn: ConnId, aor: String },
 }
 
 /// Where a user is at home in a cluster (plan §5, owner decision: redirect to the home node).
@@ -150,6 +153,9 @@ pub enum Output {
     /// Another node says an administrator changed the persistent chat rooms: the app reads
     /// them from the store again.
     RoomsChanged,
+    /// Another node says the store's directory is at this revision now (SRV-SR-34): the app
+    /// loads it if it has not yet, then calls [`Core::revoke`].
+    UsersChanged(u64),
     /// The transport refuses new connections from `source` until `until` (before TLS).
     SourceBlocked {
         source: Source,
@@ -647,6 +653,7 @@ impl Core {
                 out.extend(self.conf_out(outs, None, now, rng));
             }
             ClusterMsg::RoomsChanged => out.push(Output::RoomsChanged),
+            ClusterMsg::UsersChanged { revision } => out.push(Output::UsersChanged(revision)),
             ClusterMsg::RoomUsers { room, users } => {
                 let outs = self
                     .conferencing
@@ -1359,6 +1366,44 @@ impl Core {
             .into_iter()
             .map(|n| Output::Cluster(n, ClusterMsg::RoomsChanged))
             .collect()
+    }
+
+    /// Tells the other nodes that the store's directory is at `revision` (SRV-SR-34; after an
+    /// administrator changed it here).
+    pub fn announce_users(&self, revision: u64) -> Vec<Output> {
+        let mut nodes: Vec<ConnId> = self.peer_conns.iter().copied().collect();
+        nodes.sort_unstable();
+        nodes
+            .into_iter()
+            .map(|n| Output::Cluster(n, ClusterMsg::UsersChanged { revision }))
+            .collect()
+    }
+
+    /// SRV-SR-34: the directory changed; every session it no longer allows ends now. Its SAs
+    /// are gone at once (no further request on them is accepted), its registrations,
+    /// subscriptions, dialogs and conference legs end as if the connection had closed, and the
+    /// connection is closed. Sign-ins blocked by the lockout count as allowed here (they end
+    /// with their SA).
+    pub fn revoke(
+        &mut self,
+        directory: &dyn Directory,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Output> {
+        let mut out = Vec::new();
+        for (conn, aor) in self.auth.revoke(directory) {
+            if self.peer_conns.contains(&conn) {
+                continue;
+            }
+            out.push(Output::Audit(AuditEvent::SessionRevoked {
+                conn,
+                aor: aor.clone(),
+            }));
+            out.extend(self.on_closed_inner(conn, now, rng));
+            out.push(Output::Close(conn));
+        }
+        out.extend(self.flush_sync());
+        out
     }
 
     /// Takes over the stored meetings of the organizers at home on this node (at start and

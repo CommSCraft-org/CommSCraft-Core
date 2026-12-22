@@ -506,7 +506,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     | Msg::ChatPost(_)
                     | Msg::Chat(_)
                     | Msg::RoomsChanged
-                    | Msg::RoomUsers { .. }),
+                    | Msg::RoomUsers { .. }
+                    | Msg::UsersChanged { .. }),
                 ) => {
                     if let (Some(core), Some(conn)) = (&ctx.core, conn) {
                         if core.send(ToCore::Cluster(conn, m)).await.is_err() {

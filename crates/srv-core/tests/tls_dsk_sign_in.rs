@@ -225,6 +225,7 @@ fn sign_in(
                 Output::Close(_)
                 | Output::SourceBlocked { .. }
                 | Output::RoomsChanged
+                | Output::UsersChanged(_)
                 | Output::Cluster(..)
                 | Output::Persist(_) => {
                     panic!("closed, blocked or cluster")

@@ -1417,6 +1417,38 @@ impl Authenticator {
         self.sas.remove(&sa);
     }
 
+    /// SRV-SR-34: after the directory changed, the connections whose SAs it no longer allows
+    /// (account disabled or deleted, principal moved to another address). Their SAs are removed
+    /// at once (no further request is accepted on them); the caller closes the connections,
+    /// which ends their registrations, subscriptions and dialogs. A connection authenticated
+    /// by its transport whose principal may no longer use its own address goes as well.
+    pub fn revoke(&mut self, directory: &dyn Directory) -> Vec<(ConnId, String)> {
+        let gone: Vec<(SaId, ConnId, String)> = self
+            .sas
+            .iter()
+            .filter(|(_, s)| !directory.may_use(&s.principal, &s.aor))
+            .map(|(id, s)| (*id, s.conn, s.aor.clone()))
+            .collect();
+        let mut conns: Vec<(ConnId, String)> = Vec::new();
+        for (id, conn, aor) in gone {
+            self.sas.remove(&id);
+            if !conns.iter().any(|(c, _)| *c == conn) {
+                conns.push((conn, aor));
+            }
+        }
+        for (conn, (principal, _)) in &self.bound {
+            if !conns.iter().any(|(c, _)| c == conn) && !directory.may_use(principal, principal) {
+                conns.push((*conn, principal.clone()));
+            }
+        }
+        for (conn, _) in &conns {
+            self.pending.retain(|_, p| p.conn != *conn);
+            self.bound.remove(conn);
+        }
+        conns.sort_unstable_by_key(|(c, _)| *c);
+        conns
+    }
+
     /// Removes all SAs of a connection; returns them.
     pub fn drop_connection(&mut self, conn: ConnId) -> Vec<SaId> {
         self.pending.retain(|_, p| p.conn != conn);

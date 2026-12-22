@@ -15,6 +15,7 @@ Status: P0 draft, 2026-12-15 (**inference**: own design; no Microsoft schema use
 | `delegates` | delegate relations | [MS-PRES] §3.9 |
 | `meetings`, `meeting_users`, `meeting_views` | scheduled and static meetings per organizer: Conference-Id (key, case-insensitive), server-chosen 128-bit URI id, static flag, version, created/updated/activated, expiry, subject, admission, autopromote, locked; invitees with presenter flag; conference views with server-written settings; server-written roaming and notification data | schema 3 (P4); own design over the [MS-CONFPRO] §2.2.1 fields; version-guarded writes |
 | `chat_rooms`, `chat_room_users`, `chat_messages` | persistent chat rooms (GUID key, domain, name unique per domain case-insensitively, description, behavior, open, disabled, created/updated); their users by role (member, manager, presenter); chats as (room, chat ID, time, nonce, sealed) with author, name, text and alert inside the AES-256-GCM ciphertext | schema 4 (P4); own design; rooms by the administrator only; retention by time (SRV-SR-16, SRV-SR-22) |
+| `sip_users`, `directory_revision` | which principal may use which SIP address, enabled; one revision counter raised in the transaction of every change | schema 1 and 5; every node polls the revision (SRV-SR-34) |
 | `audit_log` | append-only, hash chain | SRV-SR-14 |
 | `nodes`, `partition_map` | cluster members, assignment with epoch | see cluster protocol |
 | `keys` | wrapped data keys (key-encryption key outside the database) | SRV-SR-16 |

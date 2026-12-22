@@ -621,7 +621,8 @@ mod tests {
             tls: None,
         };
         let status = Arc::new(Mutex::new(commscraft_srv_web::admin::Status::default()));
-        tokio::spawn(crate::relay::run(turn, at, status));
+        let (_revoke, revocations) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(crate::relay::run(turn, at, status, revocations));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let own = OwnRelay {
             server: std::net::SocketAddr::new(ip, udp),
