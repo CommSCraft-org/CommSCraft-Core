@@ -106,6 +106,8 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # web_port = 443               # port clients reach (behind a load balancer); default: listen
 # access_location = "internal"                            # internal or external
 # external_access = "sip.example.org:443"                 # e.g. an Access Edge
+# kerberos_channel_binding = "verify"  # HTTP Negotiate bound to this TLS channel (RFC 5929):
+#                                      # verify (default: a wrong binding is refused) or require
 
 # TLS-DSK with the server's own certificate service ([MS-OCAUTHWS] GetAndPublishCert on the
 # [autodiscover] listener; the keytab also needs HTTP/<web_host>). Users get a certificate of

@@ -76,11 +76,45 @@ impl CertService {
         )
         .map_err(|e| format!("tls_dsk: {e}"))?;
         let host = cfg.web_host().ok_or("tls_dsk needs [autodiscover]")?;
-        let kerberos = commscraft_srv_gssapi::KerberosAcceptor::http(&host)?;
+        let kerberos = http_kerberos(cfg, &host)?;
         Ok(Some(Self {
             issuer,
             kerberos: Mutex::new(kerberos),
         }))
+    }
+}
+
+/// SRV-SR-47: the HTTP Kerberos acceptor of the web listener, verifying the TLS channel
+/// binding of the listener's certificate (RFC 5929 `tls-server-end-point`).
+pub(crate) fn http_kerberos(
+    cfg: &Config,
+    host: &str,
+) -> Result<commscraft_srv_gssapi::KerberosAcceptor, String> {
+    let acceptor = commscraft_srv_gssapi::KerberosAcceptor::http(host)?;
+    let Some(a) = &cfg.autodiscover else {
+        return Ok(acceptor);
+    };
+    let cert = a
+        .certificate
+        .clone()
+        .unwrap_or_else(|| cfg.server.certificate.clone());
+    let require = a.kerberos_channel_binding == crate::config::ChannelBinding::Require;
+    let (chain, _) = crate::tls::identity(
+        &cert,
+        &a.private_key
+            .clone()
+            .unwrap_or_else(|| cfg.server.private_key.clone()),
+    )?;
+    let leaf = chain.first().ok_or("web certificate: empty chain")?;
+    match commscraft_srv_web::channel_binding::tls_server_end_point(leaf.as_ref()) {
+        Ok(b) => Ok(acceptor.with_channel_binding(b, require)),
+        Err(e) if require => Err(format!(
+            "autodiscover: kerberos_channel_binding = \"require\", but {e}"
+        )),
+        Err(e) => {
+            audit::warn(&format!("HTTP Negotiate without TLS channel binding: {e}"));
+            Ok(acceptor)
+        }
     }
 }
 

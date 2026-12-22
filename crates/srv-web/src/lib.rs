@@ -11,6 +11,7 @@ pub mod abs;
 pub mod admin;
 pub mod autodiscover;
 pub mod certprov;
+pub mod channel_binding;
 pub mod dlx;
 pub mod health;
 pub mod meet;
