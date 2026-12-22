@@ -81,21 +81,30 @@ async fn tls_connection(
     if tx.send(In::TlsOpen(remote, otx)).await.is_err() {
         return;
     }
-    let writer = tokio::spawn(async move {
+    // SRV-SR-41: a client that does not take our data within the write deadline is gone; the
+    // reader stops with the writer.
+    let mut writer = tokio::spawn(async move {
         while let Some(b) = orx.recv().await {
-            if wr.write_all(&b).await.is_err() {
+            let w = tokio::time::timeout(crate::server::WRITE_DEADLINE, wr.write_all(&b)).await;
+            if !matches!(w, Ok(Ok(()))) {
+                if w.is_err() {
+                    crate::server::WRITE_STALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 break;
             }
         }
-        let _ = wr.shutdown().await;
+        let _ = tokio::time::timeout(crate::server::CLOSE_DEADLINE, wr.shutdown()).await;
     });
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 16 * 1024];
     let mut wait = TLS_FIRST;
     'read: loop {
-        let n = match tokio::time::timeout(wait, rd.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => break,
+        let n = tokio::select! {
+            r = tokio::time::timeout(wait, rd.read(&mut chunk)) => match r {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => break,
+            },
+            _ = &mut writer => break,
         };
         buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
         loop {

@@ -1157,8 +1157,8 @@ async fn forward(
                     queued.fetch_sub(n, Ordering::AcqRel);
                     if sent.is_err() { core_closed = false; break; }
                 }
-                // Cluster frames never go to a client.
-                Some(ToConn::Frame(_)) => {}
+                // Cluster frames never go to a client; edge clients have the edge's budgets.
+                Some(ToConn::Frame(_) | ToConn::SignedIn) => {}
                 None => break,
             },
             _ = tokio::time::sleep_until(deadline), if !succeeded => {

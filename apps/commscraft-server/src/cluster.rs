@@ -604,6 +604,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                         proto::encode(&Msg::Sip(data))
                     }
+                    Some(ToConn::SignedIn) => continue,
                     Some(ToConn::Frame(frame)) => {
                         queued.fetch_sub(frame.len(), Ordering::AcqRel);
                         // A node of an older version would close the link on it (rolling

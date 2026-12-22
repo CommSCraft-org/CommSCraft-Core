@@ -450,6 +450,32 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   cache) for the `https` form of the URL the edge names when the tunnel comes up; before that,
   every token fails. The edge holds no key set and answers only as the front end decides; both
   close the connection when the token expires.
+- **SRV-SR-41** Connection deadlines and fair capacity on every transport.
+  - Client connections that have not signed in yet (SIP over TLS and over WebSocket) have
+    their own budgets:
+    - at most `limits.max_unauthenticated` (default 10 000, at most `max_connections`) in all;
+    - at most `limits.max_unauthenticated_per_source` (default 64) per source (IPv4 address
+      or IPv6 /64).
+  - Signing in, or a WebSocket bound to an access token, frees the place. A flood of
+    connections that never sign in therefore cannot take the capacity of signed-in users.
+  - Refusals are counted (`commscraft_unauthenticated_refused`, one log line per 1000), and
+    the gauge `commscraft_unauthenticated_connections` shows the current number.
+  - Deadlines:
+    - TLS handshake: 10 s.
+    - First successful transaction: 32 s, an absolute deadline before sign-in.
+    - Idle: 15 min 32 s.
+    - Write: 30 s for every write on SIP/TLS, SIP/WebSocket and TURN/TLS. A peer that does not
+      take our data is closed (`commscraft_write_stalls`), and the reader of a TURN/TLS
+      connection stops with its writer.
+    - Close (TLS `close_notify`): 5 s.
+    - Store reads of the directory: 10 s (SRV-SR-34).
+    - Cluster frames: within the link's silence deadline (SRV-SR-21).
+    - HTTP: headers within 10 s, a connection within 60 s.
+  - Messages are bounded in size before they are buffered (SRV-SR-07). A partial message is
+    bounded in time by the 32 s deadline until sign-in, and by the idle timer after it.
+  - Shutdown and draining end every connection within these deadlines.
+  - (BSI IT-Grundschutz APP.3.2/NET.1.1, NIST SP 800-53 SC-5/SC-10/AC-12, IEC 62443-3-3 SR 7.1,
+    CIS IG3 Control 13, ISO/IEC 27001 A.8.20.)
 - **SRV-SR-40** Presence stays within budgets per user, per dialog and per publisher, also
   for sessions that live for days.
   - Per publisher:

@@ -185,8 +185,9 @@ pub async fn connection(
     tcp: TcpStream,
     tls: TlsAcceptor,
     core: mpsc::Sender<ToCore>,
-    path: Arc<str>,
-    oidc: Option<Arc<Verifier>>,
+    // The SIP path and the access token verifier of the listener.
+    (path, oidc): (Arc<str>, Option<Arc<Verifier>>),
+    mut pending: crate::admission::Pending,
 ) {
     let limits = Limits::default();
     let Some((ws, identity)) = accept(peer, tcp, tls, path, &limits, oidc).await else {
@@ -207,6 +208,8 @@ pub async fn connection(
             + std::time::Duration::from_secs(i.until.saturating_sub(crate::server::now()))
     });
     if let Some(i) = identity {
+        // Signed in with the handshake's access token (SRV-SR-41).
+        pending.signed_in();
         if core.send(ToCore::Bound(id, i.aor, i.until)).await.is_err() {
             return;
         }
@@ -239,13 +242,15 @@ pub async fn connection(
                 match m {
                     // Cluster frames never go to a client.
                     Some(ToConn::Frame(_)) => {}
+                    Some(ToConn::SignedIn) => pending.signed_in(),
                     Some(ToConn::Bytes { data, success }) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMER);
                         succeeded |= success;
                         let n = data.len();
-                        let written = sink.send(frame(data)).await;
+                        let write = async { sink.send(frame(data)).await.map_err(std::io::Error::other) };
+                        let written = crate::server::send_within(peer, write).await;
                         queued.fetch_sub(n, Ordering::AcqRel);
-                        if written.is_err() { break; }
+                        if !written { break; }
                     }
                     None => break,
                 }
@@ -269,7 +274,7 @@ pub async fn connection(
             }
         }
     }
-    let _ = sink.close().await;
+    let _ = tokio::time::timeout(crate::server::CLOSE_DEADLINE, sink.close()).await;
     let _ = core.send(ToCore::Closed(id)).await;
 }
 
@@ -337,18 +342,20 @@ mod tests {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = l.local_addr().unwrap();
             let (core_tx, core_rx) = mpsc::channel(16);
+            let admission = crate::admission::Admission::new(64, 64);
             tokio::spawn(async move {
                 let mut id = 1;
                 while let Ok((tcp, peer)) = l.accept().await {
                     let (tls, core) = (tls.clone(), core_tx.clone());
+                    let pending = admission.admit(peer.ip()).unwrap();
                     tokio::spawn(connection(
                         id,
                         peer,
                         tcp,
                         tls,
                         core,
-                        Arc::from("/sip"),
-                        oidc.clone(),
+                        (Arc::from("/sip"), oidc.clone()),
+                        pending,
                     ));
                     id += 1;
                 }
