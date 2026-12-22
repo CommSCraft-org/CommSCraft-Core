@@ -12,6 +12,7 @@ use commscraft_call_media::{CallMedia, Event};
 use commscraft_media::VideoEvent;
 use commscraft_rtp::feedback;
 use commscraft_sdp as sdp;
+use commscraft_srv_avmcu::sfu::Forwarder;
 use commscraft_srv_avmcu::video::{Action, VideoSwitch, Want};
 use commscraft_srv_avmcu::{energy, frame_at, Mixer, FRAME_MS};
 use commscraft_srv_conf::AvMedia;
@@ -39,6 +40,8 @@ enum Cmd {
         media: Box<CallMedia>,
         /// The video stream and whether the client sends video.
         video: Option<(Box<CallMedia>, bool)>,
+        /// The client took the forwarding unit's terms (SRV-SR-49).
+        forwarded: bool,
     },
     Update(u64, Box<sdp::Negotiated>),
     Heard(u64, bool),
@@ -69,6 +72,8 @@ pub struct Av {
     /// Our SDP parameters per leg (for answers to re-INVITEs: same key, same candidates).
     locals: HashMap<u64, sdp::Local>,
     videos: HashMap<u64, sdp::video::VideoLocal>,
+    /// Answer the forwarding unit's terms (`[media] sfu`, SRV-SR-49).
+    sfu: bool,
 }
 
 /// What the MCU sends: VGA at 30 fps, one base layer (what the CommSCraft client sends; the
@@ -127,6 +132,7 @@ impl Av {
         address: IpAddr,
         ports: Option<(u16, u16)>,
         relay: Option<OwnRelay>,
+        sfu: bool,
         failed: impl Fn(u64) + Send + 'static,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
@@ -141,6 +147,7 @@ impl Av {
             tx,
             locals: HashMap::new(),
             videos: HashMap::new(),
+            sfu,
         })
     }
 }
@@ -173,6 +180,9 @@ impl AvMedia for Av {
         }
         .map_err(|_| 503u16)?;
         drop(relay);
+        if self.sfu {
+            media.serve_forwarding();
+        }
         // Video only when offered; without sockets for it the leg gets audio alone.
         let mut video = if sdp::video::offered_video(offer) {
             let relay = relay_for("-v");
@@ -269,6 +279,7 @@ impl AvMedia for Av {
                 None
             }
         };
+        let forwarded = media.forwards();
         self.locals.insert(leg, local);
         if let Some(v) = vlocal {
             self.videos.insert(leg, v);
@@ -279,6 +290,7 @@ impl AvMedia for Av {
                 conference: conference.to_string(),
                 media: Box::new(media),
                 video,
+                forwarded,
             })
             .map_err(|_| 503u16)?;
         Ok(body)
@@ -336,6 +348,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
     let mut legs: HashMap<u64, Leg> = HashMap::new();
     let mut mixer = Mixer::default();
     let mut switch = VideoSwitch::default();
+    let mut forwarder = Forwarder::default();
     let frame = Duration::from_millis(u64::from(FRAME_MS));
     let mut next_frame = Instant::now() + frame;
     loop {
@@ -355,8 +368,13 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
                     conference,
                     media,
                     video,
+                    forwarded,
                 } => {
                     mixer.add(leg, &conference, media.sample_rate());
+                    if forwarded {
+                        mixer.set_forwarded(leg);
+                        forwarder.add(leg, &conference);
+                    }
                     let now = now_ms();
                     let video = video.map(|(mut v, sends)| {
                         // Ask a sender for its video (as a CommSCraft client asks its peer).
@@ -388,6 +406,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
                 }
                 Cmd::Heard(leg, heard) => {
                     mixer.set_heard(leg, heard);
+                    forwarder.set_heard(leg, heard);
                     if let Some(l) = legs.get_mut(&leg) {
                         l.heard = heard;
                     }
@@ -400,6 +419,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
                         }
                     }
                     mixer.remove(leg);
+                    forwarder.remove(leg);
                     let a = switch.remove(leg);
                     key_frames(&mut legs, a, now_ms());
                 }
@@ -411,10 +431,18 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
         let mut units = Vec::new();
         let mut lost = Vec::new();
         let mut asks = Vec::new();
+        let mut forwards: Vec<(Vec<u64>, Vec<u8>)> = Vec::new();
         for (&id, l) in legs.iter_mut() {
             for e in l.media.poll(now) {
                 if matches!(e, Event::Failed(_) | Event::PeerBye) {
                     gone.push(id);
+                }
+            }
+            // The forwarding unit: the chosen speakers' packets go to the others on its terms.
+            for p in l.media.take_received() {
+                let to = forwarder.on_packet(id, l.media.level_of(&p));
+                if !to.is_empty() {
+                    forwards.push((to, p));
                 }
             }
             let Some(v) = l.video.as_mut() else {
@@ -432,6 +460,13 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
                         video_gone.push(id);
                     }
                     _ => {}
+                }
+            }
+        }
+        for (to, p) in forwards {
+            for t in to {
+                if let Some(l) = legs.get_mut(&t) {
+                    l.media.forward_rtp(&p, now);
                 }
             }
         }
@@ -477,6 +512,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
                 }
             }
             mixer.remove(id);
+            forwarder.remove(id);
             let a = switch.remove(id);
             key_frames(&mut legs, a, now);
             failed(id);
@@ -494,6 +530,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, failed: impl Fn(u64)) {
             }
             let a = switch.tick();
             key_frames(&mut legs, a, now);
+            forwarder.tick();
             for (id, pcm) in mixer.mix() {
                 if let Some(l) = legs.get_mut(&id) {
                     let rate = l.media.sample_rate();
@@ -535,6 +572,90 @@ mod tests {
         c
     }
 
+    /// A client on the forwarding unit's terms (as the CommSCraft client at this server).
+    fn sfu_client(av: &mut Av, leg: u64, ip: IpAddr) -> CallMedia {
+        let now = now_ms();
+        let (mut c, _) = CallMedia::prepare(ip, None, now).unwrap();
+        c.allow_sources();
+        let local = c.local_description();
+        let offer = sdp::offer(&local, sdp::Encryption::Required);
+        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let n = sdp::answer_to_offer(
+            answer.as_bytes(),
+            local.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap();
+        assert!(n.sfu.is_some(), "the unit took the terms");
+        c.start(&n, true, "client@test", now).unwrap();
+        c
+    }
+
+    /// SRV-SR-49: two clients on the forwarding unit's terms and one without. A's voice reaches
+    /// B forwarded (a further source under A's SSRC, not in B's mix) and C in the mix; A hears
+    /// neither itself nor anything forwarded back.
+    #[test]
+    fn the_forwarding_unit_forwards_the_speaker() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let mut a = sfu_client(&mut av, 1, ip);
+        let mut b = sfu_client(&mut av, 2, ip);
+        let mut c = client(&mut av, 3, ip);
+        let tone: Vec<i16> = (0..320)
+            .map(|i| {
+                (8000.0 * (2.0 * std::f64::consts::PI * 1020.0 * f64::from(i) / 16000.0).sin())
+                    as i16
+            })
+            .collect();
+        let silence = vec![0i16; 320];
+        let (mut at_b, mut at_c, mut at_a) = (0f64, 0f64, 0f64);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        while now_ms() < deadline && (at_b < 1e9 || at_c < 1e9) {
+            let now = now_ms();
+            a.poll(now);
+            b.poll(now);
+            c.poll(now);
+            if Instant::now() >= next {
+                next += Duration::from_millis(20);
+                a.send_frame(&tone, now);
+                b.send_frame(&silence, now);
+                c.send_frame(&silence, now);
+                at_a += energy(&a.playout());
+                at_b += energy(&b.playout());
+                at_c += energy(&c.playout());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(at_b > 1e9, "A forwarded to B: {at_b}");
+        assert!(at_c > 1e9, "A mixed for C: {at_c}");
+        assert!(at_a < at_b / 100.0, "A hears nothing of itself: {at_a}");
+        // The unit's first sender report makes its stream B's peer; A stays a source.
+        let deadline = now_ms() + 15_000;
+        while now_ms() < deadline && b.audio_sources() != 1 {
+            let now = now_ms();
+            a.poll(now);
+            b.poll(now);
+            c.poll(now);
+            if Instant::now() >= next {
+                next += Duration::from_millis(20);
+                a.send_frame(&tone, now);
+                b.send_frame(&silence, now);
+                c.send_frame(&silence, now);
+                a.playout();
+                b.playout();
+                c.playout();
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(b.audio_sources(), 1, "A under its own SSRC");
+        assert_eq!(c.audio_sources(), 0);
+        for (leg, m) in [(1, &mut a), (2, &mut b), (3, &mut c)] {
+            av.leave(leg);
+            m.stop(now_ms());
+        }
+    }
+
     /// Two clients over loopback: ICE completes, A's tone reaches B through the mixer, A does
     /// not hear itself; a client that hangs up (RTCP BYE) is reported as failed.
     #[test]
@@ -542,7 +663,10 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let failed = Arc::new(Mutex::new(Vec::new()));
         let f = failed.clone();
-        let mut av = Av::start(ip, None, None, move |leg| f.lock().unwrap().push(leg)).unwrap();
+        let mut av = Av::start(ip, None, None, false, move |leg| {
+            f.lock().unwrap().push(leg)
+        })
+        .unwrap();
         let mut a = client(&mut av, 1, ip);
         let mut b = client(&mut av, 2, ip);
         // A plain RTP offer is refused (SRV-SR-26).
@@ -637,7 +761,7 @@ mod tests {
         // On the only worker, as the core task does (no spawn_blocking): the relay task needs
         // that worker to answer.
         let answer = tokio::spawn(async move {
-            let mut av = Av::start(ip, Some(range), Some(own), |_| {}).unwrap();
+            let mut av = Av::start(ip, Some(range), Some(own), false, |_| {}).unwrap();
             let (c, _) = CallMedia::prepare(ip, None, now_ms()).unwrap();
             let offer = sdp::offer(&c.local_description(), sdp::Encryption::Required);
             let answer = av.join(1, "conf", offer.as_bytes()).unwrap();
@@ -706,7 +830,7 @@ mod tests {
     #[test]
     fn video_of_one_client_reaches_the_other_through_the_mcu() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, |_| {}).unwrap();
+        let mut av = Av::start(ip, None, None, false, |_| {}).unwrap();
         let (mut aa, mut av_a) = video_client(&mut av, 1, ip);
         let (mut ab, mut av_b) = video_client(&mut av, 2, ip);
         // Audio only: no video line in the answer.

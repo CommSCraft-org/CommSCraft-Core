@@ -5,30 +5,30 @@ members = ["apps/commscraft-server", "apps/commscraft-server-admin", "apps/comms
 # The CommSCraft client's crates (MIT OR Apache-2.0), pinned to a client release. Local
 # development against a client working tree: a [patch] in the untracked .cargo/config.toml.
 [workspace.dependencies]
-commscraft-abs = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-avedgea = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-call-media = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-conf = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-discovery = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-dlx = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-h264uc = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-media = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-ntlm = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-ocauthws = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-presence = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-provisioning = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-register = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-rtp = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-sdp = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-session = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-sip-identity = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-sip-msg = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-sipae = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-stun = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-tlsdsk = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-turn = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-xccos = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
-commscraft-xml = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.2" }
+commscraft-abs = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-avedgea = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-call-media = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-conf = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-discovery = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-dlx = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-h264uc = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-media = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-ntlm = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-ocauthws = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-presence = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-provisioning = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-register = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-rtp = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-sdp = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-session = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-sip-identity = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-sip-msg = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-sipae = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-stun = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-tlsdsk = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-turn = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-xccos = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
+commscraft-xml = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.3" }
 
 [workspace.package]
 version = "0.1.0"

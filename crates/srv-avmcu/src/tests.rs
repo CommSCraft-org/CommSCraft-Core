@@ -83,3 +83,22 @@ fn resampling_keeps_the_signal() {
     assert_eq!(frame_at(8_000), FRAME / 2);
     assert_eq!(frame_at(16_000), FRAME);
 }
+
+/// Legs on the forwarding unit's terms hear only the legs without them in the mix (the others
+/// come forwarded); the legs without them hear everyone.
+#[test]
+fn forwarded_legs_get_only_the_unforwarded_mix() {
+    let mut m = Mixer::default();
+    m.add(1, "c", 16_000);
+    m.add(2, "c", 16_000);
+    m.add(3, "c", 16_000);
+    m.set_forwarded(1);
+    m.set_forwarded(2);
+    m.push(1, &tone(100, FRAME));
+    m.push(2, &tone(20, FRAME));
+    m.push(3, &tone(3, FRAME));
+    let out = m.mix();
+    assert_eq!(of(&out, 1)[0], 3, "only the unforwarded leg");
+    assert_eq!(of(&out, 2)[0], 3);
+    assert_eq!(of(&out, 3)[0], 120, "everyone but himself");
+}

@@ -107,6 +107,8 @@ pub fn check_url(url: &str) -> Result<(), String> {
 pub struct Media {
     pub dtls_srtp: bool,
     pub turn_rfc8656: bool,
+    /// Conferences forward each participant's audio to clients on the unit's terms.
+    pub sfu: bool,
 }
 
 /// The document for the configured endpoint (checked with [`check_url`] at start-up); 404 when
@@ -130,6 +132,9 @@ pub fn handle(
     }
     if media.turn_rfc8656 {
         announced.insert("turn_rfc8656".into(), true.into());
+    }
+    if media.sfu {
+        announced.insert("sfu".into(), true.into());
     }
     if let (false, Some(m)) = (announced.is_empty(), doc.as_object_mut()) {
         m.insert("media".into(), announced.into());
@@ -229,6 +234,7 @@ mod tests {
                 Media {
                     dtls_srtp,
                     turn_rfc8656,
+                    sfu: false,
                 },
             );
             serde_json::from_slice(&r.body).unwrap()
@@ -246,6 +252,26 @@ mod tests {
             serde_json::json!({"turn_rfc8656": true})
         );
         assert!(doc(false, false).get("media").is_none());
+    }
+
+    /// SRV-SR-49: the forwarding unit is announced unless switched off.
+    #[test]
+    fn announces_the_forwarding_unit_when_on() {
+        let doc = |sfu: bool| -> serde_json::Value {
+            let r = handle(
+                &req("GET", PATH),
+                Some("wss://pool.contoso.test/sip"),
+                None,
+                Media {
+                    dtls_srtp: false,
+                    turn_rfc8656: false,
+                    sfu,
+                },
+            );
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        assert_eq!(doc(true)["media"], serde_json::json!({"sfu": true}));
+        assert!(doc(false).get("media").is_none());
     }
 
     #[test]

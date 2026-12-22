@@ -685,7 +685,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 }
                 _ => None,
             };
-            let av = crate::avmcu::Av::start(address, a.ports, own, move |leg| {
+            let av = crate::avmcu::Av::start(address, a.ports, own, cfg.media.sfu, move |leg| {
                 // The media thread never waits on the core; a full queue drops the report
                 // (the dialog then ends with the conference or the endpoint).
                 let _ = tx.try_send(ToCore::AvFailed(leg));
