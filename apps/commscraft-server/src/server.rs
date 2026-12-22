@@ -1019,6 +1019,7 @@ fn count(status: &Mutex<Status>, a: &AuditEvent) {
         AuditEvent::RelayIssued { .. } => &mut c.relay_tokens,
         AuditEvent::RelayRefused { .. } => &mut c.relay_refusals,
         AuditEvent::SessionRevoked { .. } => &mut c.sessions_revoked,
+        AuditEvent::PeerRefused { .. } => &mut c.peer_refusals,
         AuditEvent::Conference(commscraft_srv_conf::Audit::Created { .. }) => {
             &mut c.conferences_created
         }

@@ -658,8 +658,25 @@ fn requests_from_another_node_end_here() {
     assert!(on_node1(raw("SERVICE", "alice", Some("sip:alice@example.test"))).is_empty());
     // The asserted identity must match From (the node speaks for its own user only).
     let out = on_node1(raw("MESSAGE", "bob", Some("sip:carol@example.test")));
+    assert!(out.iter().all(
+        |o| matches!(o, Output::Send(PEER, m) if m.status_code() == Some(403))
+            || matches!(o, Output::Audit(AuditEvent::PeerRefused { .. }))
+    ));
+    // SRV-SR-39: node 0 asserts only its own users – not Bob, who is at home here (on node 1),
+    // even with a matching From: 403 and audited.
+    let mut spoof = raw("MESSAGE", "bob", Some("sip:bob@example.test"));
+    spoof
+        .headers
+        .retain(|h| !h.name.eq_ignore_ascii_case("From"));
+    spoof.push_header("From", "<sip:bob@example.test>;tag=1");
+    let out = on_node1(spoof);
+    assert!(out.iter().any(|o| matches!(o,
+        Output::Audit(AuditEvent::PeerRefused { what: "asserted identity", aor, .. }) if aor == "sip:bob@example.test")));
     assert!(out
         .iter()
-        .all(|o| matches!(o, Output::Send(PEER, m) if m.status_code() == Some(403))));
+        .any(|o| matches!(o, Output::Send(PEER, m) if m.status_code() == Some(403))));
+    assert!(!out
+        .iter()
+        .any(|o| matches!(o, Output::Send(c, _) if *c != PEER)));
     assert!(w.cores[1].registrar().is_empty());
 }

@@ -76,6 +76,8 @@ pub struct Counters {
     pub room_changes: u64,
     /// Sessions ended because the directory no longer allows them (SRV-SR-34).
     pub sessions_revoked: u64,
+    /// SRV-SR-39: cluster messages about users or rooms the sending node is not responsible for.
+    pub peer_refusals: u64,
     /// Chats or room loads the store refused or failed; chats that did not open.
     pub chat_store_errors: u64,
     /// Relay token requests answered with tokens (SRV-SR-24).
@@ -389,6 +391,12 @@ pub fn metrics(s: &Status) -> String {
         "counter",
         "Sessions ended because the directory no longer allows them.",
         s.counters.sessions_revoked,
+    );
+    metric(
+        "commscraft_peer_refusals",
+        "counter",
+        "Cluster messages dropped: the sending node is not responsible for the user or room.",
+        s.counters.peer_refusals,
     );
     metric(
         "commscraft_registered_endpoints",

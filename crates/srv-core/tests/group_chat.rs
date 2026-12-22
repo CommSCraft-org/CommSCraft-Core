@@ -213,6 +213,8 @@ struct World {
     store_fails: bool,
     /// The store does not answer changes with a ticket.
     store_silent: bool,
+    /// Every message a core sent: (node, connection, message).
+    sent: Vec<(usize, u64, commscraft_sip_msg::Message)>,
     /// Disabled addresses (the directory, SRV-SR-34).
     disabled: Vec<String>,
     /// Directory revisions announced by another node, per node.
@@ -266,6 +268,7 @@ impl World {
             rooms_changed: 0,
             store_fails: false,
             store_silent: false,
+            sent: Vec::new(),
             disabled: Vec::new(),
             users_changed: vec![Vec::new(); 2],
             rng: Lcg(11),
@@ -323,6 +326,7 @@ impl World {
             for o in outs {
                 match o {
                     Output::Send(c, m) => {
+                        self.sent.push((n, c, m.clone()));
                         if std::env::var_os("TRACE").is_some() {
                             eprintln!(
                                 "  node {n} -> C{c}: {:?} {:?}",
@@ -1668,4 +1672,45 @@ fn a_change_the_store_does_not_confirm_in_time_is_undone() {
         a,
         AuditEvent::Conference(commscraft_srv_conf::Audit::NotStored { .. })
     )));
+}
+
+/// SRV-SR-39: an answer to the conferencing counts only from the home node of the user the
+/// request went to. Alice (at home on node 0, the conference's node) does not answer a chat;
+/// a "481" for her from node 1 is refused – she stays in the conference.
+#[test]
+fn an_answer_from_a_node_that_is_not_the_recipients_home_is_refused() {
+    let mut w = World::cluster();
+    start_group(&mut w);
+    assert_eq!(w.cores[0].conferences(), (1, 3));
+    // Alice's client no longer answers (its messages are not delivered).
+    w.gone[0] = true;
+    let conv = w.group_conversation(2);
+    let from = w.sent.len();
+    w.command(
+        2,
+        Command::SendText {
+            conversation: conv,
+            text: "Hallo".into(),
+        },
+    );
+    let to_alice = w.sent[from..]
+        .iter()
+        .find(|(n, c, m)| *n == 0 && *c == 1 && m.method() == Some("MESSAGE"))
+        .map(|(_, _, m)| m.clone())
+        .expect("the chat to Alice");
+    let gone = commscraft_srv_auth::response(
+        &to_alice,
+        481,
+        "Call Leg/Transaction Does Not Exist",
+        Some("x"),
+    );
+    let mut env = Env {
+        acceptor: &mut ServerKerberos,
+        directory: &Dir(&[]),
+        rng: &mut Lcg(8),
+    };
+    let out = w.cores[0].on_message(PEER, &wire(&gone), w.now, &mut env);
+    assert!(out.iter().any(|o| matches!(o,
+        Output::Audit(AuditEvent::PeerRefused { what: "response", aor, .. }) if aor == "sip:alice@example.test")), "{out:?}");
+    assert_eq!(w.cores[0].conferences(), (1, 3), "Alice is still in");
 }
