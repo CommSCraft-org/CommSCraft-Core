@@ -175,6 +175,8 @@ pub(crate) enum ToCore {
     Chats(Vec<commscraft_srv_conf::ChatRecord>),
     /// The media of an A/V leg failed.
     AvFailed(u64),
+    /// The SSRC of a leg's audio (forwarding unit; the roster's `src-id`).
+    AvSource(u64, u32),
     /// SRV-SR-38: the store's outcome for a change with a ticket (`true`: committed).
     Persisted(u64, bool),
     /// SRV-SR-34: the directory was loaded; end the sessions it no longer allows, and tell the
@@ -685,10 +687,14 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 }
                 _ => None,
             };
-            let av = crate::avmcu::Av::start(address, a.ports, own, cfg.media.sfu, move |leg| {
+            let av = crate::avmcu::Av::start(address, a.ports, own, cfg.media.sfu, move |r| {
                 // The media thread never waits on the core; a full queue drops the report
-                // (the dialog then ends with the conference or the endpoint).
-                let _ = tx.try_send(ToCore::AvFailed(leg));
+                // (the dialog then ends with the conference or the endpoint; a source is
+                // reported again with its next packet).
+                let _ = tx.try_send(match r {
+                    crate::avmcu::Report::Failed(leg) => ToCore::AvFailed(leg),
+                    crate::avmcu::Report::Source(leg, ssrc) => ToCore::AvSource(leg, ssrc),
+                });
             })?;
             audit::info(&format!(
                 "A/V MCU on: audio, media from {address} (ports {}), relay {}, at most {} legs",
@@ -1030,6 +1036,7 @@ async fn core_task(
                 Vec::new()
             }
             ToCore::AvFailed(leg) => core.av_failed(leg, now(), &mut rng),
+            ToCore::AvSource(leg, ssrc) => core.av_source(leg, ssrc, now(), &mut rng),
             ToCore::Persisted(ticket, stored) => core.persisted(ticket, stored, now(), &mut rng),
             ToCore::Revoke(announce) => {
                 let mut out = core.revoke(&directory, now(), &mut rng);

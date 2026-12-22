@@ -194,7 +194,10 @@ Design (inference unless cited):
   leg's keys and Cryptex; its own stream carries the mix of the legs without the terms. The
   client decodes each source on its own and mixes locally – the base for volume per
   participant and speaker attribution. Choice of speakers: running loudness from the RFC 6464
-  levels, a margin against flapping, muted legs never (inference, `srv-avmcu::sfu`). Video
+  levels, a margin against flapping, muted legs never (inference, `srv-avmcu::sfu`). The
+  roster's `main-audio` carries the leg's SSRC as `src-id` ([RFC 4575] §5.8.4) once the MCU
+  has authenticated a packet under it, so the client can name each source and give it a volume
+  of its own. Video
   through the unit (simulcast/SVC) and end-to-end encryption (SFrame, MLS) follow.
 
 | What | Bound |
@@ -226,3 +229,4 @@ Design (inference unless cited):
 5. Done: `join-url` and the Join Manager (see *Join links*).
 
 [RFC 7667]: https://www.rfc-editor.org/rfc/rfc7667
+[RFC 4575]: https://www.rfc-editor.org/rfc/rfc4575
