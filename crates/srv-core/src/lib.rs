@@ -894,7 +894,7 @@ impl Core {
                     self.signed(sends, now, &mut *env.rng)
                 }
                 Err(_) => {
-                    commscraft_srv_proxy::count_drop(6);
+                    commscraft_srv_proxy::count_drop(msg, 6);
                     Vec::new()
                 }
             };

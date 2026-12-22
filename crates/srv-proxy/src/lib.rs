@@ -30,13 +30,22 @@ pub const DROP_REASONS: [&str; 7] = [
     "no_caller",
     "unauthenticated",
 ];
-/// Responses that changed nothing, by reason: an answer that is lost here is visible to the
-/// operator (metrics), never only as a missing message at the caller.
-pub static RESPONSE_DROPS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// Responses that changed nothing, by reason, for INVITE (first row) and other methods: an
+/// answer that is lost here is visible to the operator (metrics), never only as a missing
+/// message at the caller.
+pub static RESPONSE_DROPS: [[AtomicU64; 7]; 2] = [const { [const { AtomicU64::new(0) }; 7] }; 2];
 
 /// Counts a response dropped for `reason` (an index into [`DROP_REASONS`]).
-pub fn count_drop(reason: usize) {
-    if let Some(c) = RESPONSE_DROPS.get(reason) {
+pub fn count_drop(resp: &Message, reason: usize) {
+    let invite = resp
+        .cseq()
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.method.eq_ignore_ascii_case("INVITE"));
+    if let Some(c) = RESPONSE_DROPS
+        .get(usize::from(!invite))
+        .and_then(|row| row.get(reason))
+    {
         c.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -632,7 +641,7 @@ impl Proxy {
     /// A response from an endpoint (its signature checked by the core).
     pub fn on_response(&mut self, resp: &Message, conn: ConnId, now: u64) -> Vec<Send> {
         let drop = |reason| {
-            count_drop(reason);
+            count_drop(resp, reason);
             Vec::new()
         };
         let Some(via) = top_via(resp) else {
@@ -678,7 +687,7 @@ impl Proxy {
             if c.final_code.is_some() && code < 300 && cseq_method == "INVITE" {
                 // A retransmitted 2xx goes on; anything else after a final is dropped.
             } else if c.final_code.is_some() {
-                count_drop(4);
+                count_drop(resp, 4);
                 return out;
             }
             c.final_code = Some(code);
@@ -702,7 +711,7 @@ impl Proxy {
             ],
         );
         let Some(tx) = self.servers.get_mut(&server_key) else {
-            count_drop(5);
+            count_drop(resp, 5);
             return out;
         };
         if code == 100 {

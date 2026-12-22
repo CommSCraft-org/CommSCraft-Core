@@ -771,10 +771,17 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 s.counters.audit_write_failures = h.write_failures;
                 s.counters.audit_state_failures = h.state_failures;
                 s.audit_failing = h.failing;
-                s.sip_response_drops = commscraft_srv_core::DROP_REASONS
+                s.sip_response_drops = ["INVITE", "other"]
                     .iter()
                     .zip(commscraft_srv_core::RESPONSE_DROPS.iter())
-                    .map(|(r, n)| ((*r).to_string(), n.load(Ordering::Relaxed)))
+                    .flat_map(|(m, row)| {
+                        commscraft_srv_core::DROP_REASONS
+                            .iter()
+                            .zip(row.iter())
+                            .map(move |(r, n)| {
+                                (format!("{m}\",reason=\"{r}"), n.load(Ordering::Relaxed))
+                            })
+                    })
                     .collect();
                 // SRV-SR-42: the provider's key set.
                 if let Some(v) = &keys {

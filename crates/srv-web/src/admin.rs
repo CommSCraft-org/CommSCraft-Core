@@ -925,7 +925,7 @@ pub fn metrics(s: &Status) -> String {
         );
         for (reason, n) in &s.sip_response_drops {
             out.push_str(&format!(
-                "commscraft_sip_responses_dropped_total{{reason=\"{reason}\"}} {n}\n"
+                "commscraft_sip_responses_dropped_total{{method=\"{reason}\"}} {n}\n"
             ));
         }
     }
