@@ -71,6 +71,11 @@ pub struct Media {
     /// end to end with DTLS instead of SDES keys in the SIP signalling. Default on.
     #[serde(default = "yes")]
     pub dtls_srtp: bool,
+    /// Announce AEAD_AES_256_GCM over SDES in `/.well-known/commscraft` and offer and take it on
+    /// the conferencing unit's legs (SRV-SR-50): the key travels in the SIP signalling over TLS
+    /// with a hybrid post-quantum key exchange; clients prefer it to DTLS-SRTP. Default on.
+    #[serde(default = "yes")]
+    pub srtp_gcm: bool,
     /// Serve TURN after RFC 8656 on the relay next to MS-TURN and announce it in
     /// `/.well-known/commscraft` (SRV-SR-33): CommSCraft clients then use it at this server.
     /// Default on.
@@ -86,6 +91,7 @@ impl Default for Media {
     fn default() -> Self {
         Self {
             dtls_srtp: true,
+            srtp_gcm: true,
             turn_rfc8656: true,
             sfu: true,
         }
@@ -2025,6 +2031,16 @@ turn_rfc8656 = false
         ))
         .unwrap();
         assert!(!no_turn.media.turn_rfc8656 && no_turn.media.dtls_srtp);
+        // SRV-SR-50: AES-256-GCM over SDES is on by default and can be switched off on its own.
+        assert!(Config::parse(GOOD).unwrap().media.srtp_gcm);
+        let no_gcm = Config::parse(&format!(
+            "{GOOD}
+[media]
+srtp_gcm = false
+"
+        ))
+        .unwrap();
+        assert!(!no_gcm.media.srtp_gcm && no_gcm.media.dtls_srtp);
         assert!(
             Config::parse(&format!(
                 "{GOOD}

@@ -165,6 +165,8 @@ struct Site {
     idp: RwLock<Option<commscraft_srv_web::wellknown::Oidc>>,
     /// `[media] dtls_srtp`, for `/.well-known/commscraft` (SRV-SR-32).
     dtls_srtp: bool,
+    /// `[media] srtp_gcm` (SRV-SR-50).
+    srtp_gcm: bool,
     /// `[media] turn_rfc8656` (SRV-SR-33).
     turn_rfc8656: bool,
     /// `[media] sfu` (SRV-SR-49).
@@ -201,6 +203,7 @@ pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
         },
         idp: RwLock::new(None),
         dtls_srtp: cfg.media.dtls_srtp,
+        srtp_gcm: cfg.media.srtp_gcm,
         turn_rfc8656: cfg.media.turn_rfc8656,
         sfu: cfg.media.sfu,
     });
@@ -306,6 +309,7 @@ async fn external_connection(
                             idp.as_ref(),
                             commscraft_srv_web::wellknown::Media {
                                 dtls_srtp: site.dtls_srtp,
+                                srtp_gcm: site.srtp_gcm,
                                 turn_rfc8656: site.turn_rfc8656,
                                 sfu: site.sfu,
                             },

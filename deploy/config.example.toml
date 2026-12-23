@@ -205,6 +205,7 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # the clients key SRTP end to end on the media path instead of SDES keys in SIP.
 # [media]
 # dtls_srtp = true                 # default; false: clients keep SDES
+# srtp_gcm = true                  # default; AES-256-GCM SDES keys over post-quantum TLS (preferred by clients); false: AES_CM or DTLS-SRTP
 # turn_rfc8656 = true              # default; the relay also serves RFC 8656 TURN; false: MS-TURN only
 
 # Users from this file, in addition to the store (the admin API manages the store).

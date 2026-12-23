@@ -19,6 +19,12 @@
 //! dtls_srtp = false` leaves it out and clients keep SDES. A Skype for Business Server has no
 //! such document, so its clients and calls never see DTLS offers.
 //!
+//! `media.srtp_gcm` (**inference**, our own member) tells the client that the server's clients
+//! and its conferencing unit take AEAD_AES_256_GCM SDES keys ([RFC 7714] §14.1). The key then
+//! travels in the SIP signalling, over TLS with a hybrid post-quantum key exchange, so clients
+//! prefer it to DTLS-SRTP, whose key exchange is classical (SRV-SR-50). Default on; `[media]
+//! srtp_gcm = false` leaves it out and clients keep AES_CM or DTLS-SRTP.
+//!
 //! `media.turn_rfc8656` (**inference**, our own member) tells the client that the media relay
 //! named by the Media Relay Authentication Service also speaks TURN after [RFC 8656] on the same
 //! address and port, with the same credentials and SHA-256 integrity ([RFC 8489] §9.2), so it
@@ -106,6 +112,8 @@ pub fn check_url(url: &str) -> Result<(), String> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Media {
     pub dtls_srtp: bool,
+    /// AEAD_AES_256_GCM over SDES (SRV-SR-50).
+    pub srtp_gcm: bool,
     pub turn_rfc8656: bool,
     /// Conferences forward each participant's audio to clients on the unit's terms.
     pub sfu: bool,
@@ -129,6 +137,9 @@ pub fn handle(
     let mut announced = serde_json::Map::new();
     if media.dtls_srtp {
         announced.insert("dtls_srtp".into(), true.into());
+    }
+    if media.srtp_gcm {
+        announced.insert("srtp_gcm".into(), true.into());
     }
     if media.turn_rfc8656 {
         announced.insert("turn_rfc8656".into(), true.into());
@@ -234,7 +245,7 @@ mod tests {
                 Media {
                     dtls_srtp,
                     turn_rfc8656,
-                    sfu: false,
+                    ..Media::default()
                 },
             );
             serde_json::from_slice(&r.body).unwrap()
@@ -254,6 +265,25 @@ mod tests {
         assert!(doc(false, false).get("media").is_none());
     }
 
+    /// SRV-SR-50: AES-256-GCM over SDES is announced unless switched off.
+    #[test]
+    fn announces_srtp_gcm_when_on() {
+        let doc = |srtp_gcm: bool| -> serde_json::Value {
+            let r = handle(
+                &req("GET", PATH),
+                Some("wss://pool.contoso.test/sip"),
+                None,
+                Media {
+                    srtp_gcm,
+                    ..Media::default()
+                },
+            );
+            serde_json::from_slice(&r.body).unwrap()
+        };
+        assert_eq!(doc(true)["media"], serde_json::json!({"srtp_gcm": true}));
+        assert!(doc(false).get("media").is_none());
+    }
+
     /// SRV-SR-49: the forwarding unit is announced unless switched off.
     #[test]
     fn announces_the_forwarding_unit_when_on() {
@@ -263,9 +293,8 @@ mod tests {
                 Some("wss://pool.contoso.test/sip"),
                 None,
                 Media {
-                    dtls_srtp: false,
-                    turn_rfc8656: false,
                     sfu,
+                    ..Media::default()
                 },
             );
             serde_json::from_slice(&r.body).unwrap()
