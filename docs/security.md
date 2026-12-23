@@ -1,6 +1,6 @@
 # Security model – CommsCraft Server
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-22 (SRV-SR-49, src-id). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -599,8 +599,13 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     authenticated a packet under it; a new SSRC is reported once with its first packet,
     a full queue to the core drops the report (the next change reports again). It names a
     source for the listener's own volume and grants nothing.
-  - Trade-off (open): the unit sees the audio (no end-to-end encryption yet); SFrame with MLS
-    follows.
+  - Video: on the client's `a=x-commscraft-sfu` on the main video line a receiver names a
+    further source per slot (at most 3, the client's SR-95 slots) by its MSI; only a sending leg
+    of its own conference other than itself, its main source and its other slots is taken, each
+    slot from a key frame on, and a source asks for a key frame only when it is new to the slot.
+    A gone source and a source that becomes the main video leave their slots.
+  - Trade-off (open): the unit sees the audio and video (no end-to-end encryption yet); SFrame
+    with MLS follows.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only

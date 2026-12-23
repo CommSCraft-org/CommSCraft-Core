@@ -204,6 +204,10 @@ impl AvMedia for Av {
         } else {
             None
         };
+        // The forwarding unit's terms on the video line too: further sources in slots.
+        if let (true, Some((v, _))) = (self.sfu, video.as_mut()) {
+            v.serve_forwarding();
+        }
         let video_first = video.as_mut().map(|(_, f)| std::mem::take(f));
         if !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty()) {
             // The relayed candidates belong in the answer: wait (bounded) for the local relay.
@@ -444,6 +448,8 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
         let mut units = Vec::new();
         let mut lost = Vec::new();
         let mut asks = Vec::new();
+        let mut slot_asks: Vec<(u64, u8, u32)> = Vec::new();
+        let mut slot_lost: Vec<(u64, u8)> = Vec::new();
         let mut forwards: Vec<(Vec<u64>, Vec<u8>)> = Vec::new();
         let mut sources: Vec<(u64, u32)> = Vec::new();
         for (&id, l) in legs.iter_mut() {
@@ -478,6 +484,12 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                     }
                     Event::Video(VideoEvent::KeyFrameRequested) => lost.push(id),
                     Event::Video(VideoEvent::SourceRequested { msi, .. }) => asks.push((id, msi)),
+                    Event::Video(VideoEvent::SlotRequested { slot, msi }) => {
+                        slot_asks.push((id, slot, msi))
+                    }
+                    Event::Video(VideoEvent::SlotKeyFrameRequested { slot }) => {
+                        slot_lost.push((id, slot))
+                    }
                     // The video alone failed or ended: the leg keeps its audio.
                     Event::Failed(_) | Event::PeerBye | Event::Video(VideoEvent::Bye) => {
                         video_gone.push(id);
@@ -509,18 +521,37 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
             let a = switch.request(id, want);
             key_frames(&mut legs, a, now);
         }
-        // The dominant speaker's pictures to those who see it.
+        // Slot requests of the forwarding unit's receivers (SRV-SR-49): the MSI names a leg.
+        for (id, slot, msi) in slot_asks {
+            let source = legs
+                .keys()
+                .find(|&&l| commscraft_srv_conf::media_source_ids(l).1 == msi)
+                .copied();
+            let a = switch.set_slot(id, slot, source);
+            key_frames(&mut legs, a, now);
+        }
+        // The dominant speaker's pictures to those who see it, and every slot's source to its
+        // receivers.
         let ts = video_clock(now);
         for (from, data, idr) in units {
-            for to in switch.forward(from, idr) {
+            for (to, slot) in switch.forward_slots(from, idr) {
                 if let Some(v) = legs.get_mut(&to).and_then(|l| l.video.as_mut()) {
-                    v.send_access_unit(&data, ts, now);
+                    if slot == 0 {
+                        v.send_access_unit(&data, ts, now);
+                    } else {
+                        v.send_slot_access_unit(slot, &data, ts, now);
+                    }
                 }
             }
         }
         let sources: Vec<Action> = lost
             .into_iter()
             .filter_map(|r| switch.key_frame_for(r).map(Action::KeyFrame))
+            .chain(
+                slot_lost
+                    .into_iter()
+                    .filter_map(|(r, k)| switch.source_in(r, k).map(Action::KeyFrame)),
+            )
             .collect();
         key_frames(&mut legs, sources, now);
         for id in video_gone {
@@ -831,9 +862,18 @@ mod tests {
     /// A client with audio and video as the CommSCraft client joins (`/confvideo`): one offer
     /// with both lines, the MCU's answer, ICE controlling on both streams.
     fn video_client(av: &mut Av, leg: u64, ip: IpAddr) -> (CallMedia, CallMedia) {
+        video_client_on(av, leg, ip, false)
+    }
+
+    /// A client with video; `sfu`: it offers the forwarding unit's terms.
+    fn video_client_on(av: &mut Av, leg: u64, ip: IpAddr, sfu: bool) -> (CallMedia, CallMedia) {
         let now = now_ms();
         let (mut a, _) = CallMedia::prepare(ip, None, now).unwrap();
         let (mut v, _) = CallMedia::prepare_video(ip, None, now).unwrap();
+        if sfu {
+            a.allow_sources();
+            v.allow_sources();
+        }
         let local = a.local_description();
         let range = ssrc_range();
         let vlocal = sdp::video::VideoLocal {
@@ -926,6 +966,70 @@ mod tests {
             av.leave(l);
         }
         for m in [&mut aa, &mut ab, &mut av_a, &mut av_b, &mut c] {
+            m.stop(now_ms());
+        }
+    }
+
+    /// SRV-SR-49: a receiver of the forwarding unit names a further source in slot 1 by its
+    /// MSI; that source's pictures reach it in the slot from a key frame on, beside its main
+    /// video.
+    #[test]
+    fn the_forwarding_unit_forwards_a_video_slot() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let (mut aa, mut va) = video_client_on(&mut av, 1, ip, true);
+        let (mut ab, mut vb) = video_client_on(&mut av, 2, ip, true);
+        let (mut ac, mut vc) = video_client_on(&mut av, 3, ip, true);
+        let unit = |mark: u8| -> Vec<u8> {
+            [
+                &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
+                &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
+                &[0, 0, 0, 1, 0x65, 0x88, mark, 0x21, 0xa0][..],
+            ]
+            .concat()
+        };
+        let msi_b = commscraft_srv_conf::media_source_ids(2).1;
+        let (mut main, mut slot) = (false, false);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        let mut asked_at = None;
+        let mut ts = 0u32;
+        while now_ms() < deadline && !(main && slot) {
+            let now = now_ms();
+            for m in [&mut aa, &mut ab, &mut ac, &mut va, &mut vb] {
+                m.poll(now);
+            }
+            if asked_at.is_none_or(|t| now.saturating_sub(t) > 1000) {
+                asked_at = Some(now);
+                vc.request_video_slot(1, msi_b, commscraft_rtp::feedback::VsrEntry::default(), now);
+            }
+            for e in vc.poll(now) {
+                match e {
+                    Event::Video(VideoEvent::AccessUnit { idr: true, .. }) => main = true,
+                    Event::Video(VideoEvent::SlotAccessUnit { slot: 1, data, .. }) => {
+                        assert!(
+                            data.windows(3).any(|w| w == [0x65, 0x88, 0xbb]),
+                            "B's picture"
+                        );
+                        slot = true;
+                    }
+                    _ => {}
+                }
+            }
+            if Instant::now() >= next {
+                next += Duration::from_millis(33);
+                ts = ts.wrapping_add(3000);
+                va.send_access_unit(&unit(0xaa), ts, now);
+                vb.send_access_unit(&unit(0xbb), ts, now);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(main, "the main video");
+        assert!(slot, "B in slot 1");
+        for l in 1..=3 {
+            av.leave(l);
+        }
+        for m in [&mut aa, &mut ab, &mut ac, &mut va, &mut vb, &mut vc] {
             m.stop(now_ms());
         }
     }
