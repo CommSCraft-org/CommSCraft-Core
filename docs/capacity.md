@@ -37,6 +37,6 @@ are **inference** and are replaced by measured values per node from P2 on.
 
 ## Measurements
 
-Load tests run with `commscraft-loadgen` (every endpoint runs the CommSCraft client's own session
+Load tests run with `commscraft-loadgen` (every endpoint runs the CommSCraft Connect client's own session
 engine on its own TLS connection). Measured values are kept with the test reports; extrapolations
 beyond the simulated endpoints are marked as such.

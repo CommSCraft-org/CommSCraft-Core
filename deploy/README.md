@@ -45,7 +45,7 @@ Files in this folder:
    pg_rewind give it a rewind role with its own client certificate.
 6. Install the binary to `/usr/local/bin`, the unit to `/etc/systemd/system`, then
    `systemctl enable --now commscraft-core`.
-7. Check: `check-tls.sh <fqdn> <ca.pem>`; sign in with the CommSCraft client using Kerberos.
+7. Check: `check-tls.sh <fqdn> <ca.pem>`; sign in with the CommSCraft Connect client using Kerberos.
 
 ## TLS-DSK (optional)
 
@@ -70,7 +70,7 @@ With `[oidc]` the WebSocket accepts access tokens of an external identity provid
 the server is a resource server only and never sees passwords. Needs `[websocket]` or
 `[edge_link]`.
 
-1. At the provider: a public client (`client_id`) for the CommSCraft client with the
+1. At the provider: a public client (`client_id`) for the CommSCraft Connect client with the
    authorization code flow and PKCE (and the device grant for the command line), DPoP-bound
    access tokens as JWT with `typ` `at+jwt`, the audience `audience`, and a claim with the user's
    SIP address (`identity_claim`). Signing keys ES256/ES384 or PS256/384/512 with RSA ≥ 3000 bits.
@@ -129,7 +129,7 @@ With `[ldap]` and `[autodiscover]` set, the HTTPS listener serves MS-DLX at
 rebuilt with each import and named by the import day; delta files are not written, clients
 take the full file. Clients authenticate with HTTP Negotiate and Kerberos only
 (SRV-SR-20), so the keytab also needs the key of `HTTP/<web host>` (the host name of the
-HTTPS listener) and the KDC must map that SPN to the server's account. CommSCraft uses Kerberos
+HTTPS listener) and the KDC must map that SPN to the server's account. CommSCraft Connect uses Kerberos
 there when it signs in with `--kerberos` (version 1.7.9 or later); a client that offers only
 NTLM is refused.
 
@@ -162,7 +162,7 @@ commscraft-core-admin room-delete <guid>                 # with its chats
 
 `--auditorium` lets only managers and presenters write; `--disabled` closes a room without
 deleting it. Changes reach the running server within two seconds; members who lose access
-leave the room. In the client: the chat rooms view (CommSCraft: `/rooms`, `/room …`).
+leave the room. In the client: the chat rooms view (CommSCraft Connect: `/rooms`, `/room …`).
 
 ## Media relay (optional)
 
@@ -451,7 +451,7 @@ networkPolicy:
 
 ## Load generator (`commscraft-loadgen`, test labs only)
 
-Runs many endpoints – each the CommSCraft client's session engine on its own TLS connection –
+Runs many endpoints – each the CommSCraft Connect client's session engine on its own TLS connection –
 against one server: sign-in wave, presence watching and one change per endpoint, one IM per
 endpoint, sign-out; prints p50/p95/p99 latencies, lost notifications and error answers. Load
 users `<prefix><00001…>` sign in with NTLM test mode and one shared password file (generate a

@@ -52,7 +52,7 @@ it issued while the new secret issues. The relay needs no state: it recomputes t
 from the user name, so any relay with the secret serves any user, and the expiry cannot be
 changed without changing the password. The identity hash lets the relay limit allocations
 per user without knowing the address. The client decodes both Base64 values and uses the
-bytes as TURN user name and long-term password (the CommSCraft client's evidence AV-10,
+bytes as TURN user name and long-term password (the CommSCraft Connect client's evidence AV-10,
 inference from the documented encoding).
 
 ## TURN relay
@@ -71,7 +71,7 @@ ports of `address`, chosen at random from `ports` (default 49152–65535).
   Realm (the relay's name, quoted), Nonce and MS-Version 3; then Username (the token's user
   name), Realm, Nonce and integrity are checked in that order (432, 434, 435, 436, 438, 431).
   HMAC-SHA-256 when the client announces version ≥ 3 (§2.2.2.3, pp. 23–24); the key takes the
-  realm without its quotes (inference, as observed by the CommSCraft client on the wire).
+  realm without its quotes (inference, as observed by the CommSCraft Connect client on the wire).
   The answer: MS-Version, Mapped Address (the relay address), XOR Mapped Address (0x8020, the
   client's source), Lifetime, Bandwidth, MS-Sequence Number (20 random bytes, 0) and the
   integrity. Lifetime: the client's wish, at most 3600 s, default 600 s; 0 tears down.
@@ -118,9 +118,9 @@ ports of `address`, chosen at random from `ports` (default 49152–65535).
   the secret) makes two allocations with tokens of the configured secret, sends data both
   ways as Send/Data Indication and, after Set Active Destination, 50 raw packets there and
   back, tears down and prints the round trip; exit code 1 on any failure. It uses the
-  CommSCraft client's own TURN state machine; the allocations appear in the audit log like
+  CommSCraft Connect client's own TURN state machine; the allocations appear in the audit log like
   any other.
-- **RFC 8656 over TLS** (§3.1) on `tcp_port` for CommSCraft clients without UDP (SRV-SR-33):
+- **RFC 8656 over TLS** (§3.1) on `tcp_port` for CommSCraft Connect clients without UDP (SRV-SR-33):
   one task per connection cuts the stream into STUN and ChannelData messages for the same state
   machine; the allocation ends with the connection.
 - **Not implemented:** MS-TURN over TCP and pseudo-TLS (§2.1.1, §2.1.4; edge role), multiplexed TURN (5/6, not used by SfB clients), bandwidth management ([MS-TURNBWM]: its

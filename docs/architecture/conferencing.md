@@ -39,7 +39,7 @@ comes back (responses with the requester's SA, requests with the SA of the recei
   reaches the conference's node without dialog state in the proxy. In a cluster that is the home
   node of the organizer (next step).
 - **MCU types:** only `chat`. An addConference asking for others gets `mcuTypeNotAvailable` in a
-  200 OK with a C3P failure: the CommSCraft client reads the reason only there and asks again with
+  200 OK with a C3P failure: the CommSCraft Connect client reads the reason only there and asks again with
   fewer MCU types ([MS-CONFPRO] §3.1.5.1, p. 34, allows a body with other codes; the client's
   behaviour PV-12 decides the code).
 - **Roles:** the organizer is presenter; others get at most what they asked for, presenter only as
@@ -69,7 +69,7 @@ comes back (responses with the requester's SA, requests with the SA of the recei
   joined again until it ends for being idle (§3.9, p. 107: the provisioning state stays).
 - **Settings in the roster:** admission policy, lobby-capable true, anonymous-type-allowed false,
   autopromote (allowed: company and everyone), no PSTN lobby bypass, server-mode 14.
-- **Dial-out** (addUser for the MCU to call someone) is not offered: CommSCraft invites with an
+- **Dial-out** (addUser for the MCU to call someone) is not offered: CommSCraft Connect invites with an
   `application/ms-conf-invite+xml` INVITE that the proxy carries like any request (the Windows
   client rejects a dial-out once it has the invitation, observed by the client project).
 - **Delivery timeout:** a forwarded MESSAGE without an answer counts as 408 after 8 s, below the
@@ -105,7 +105,7 @@ comes back (responses with the requester's SA, requests with the SA of the recei
   presenter) the meeting stays and the next run starts from its provisioning. It is deleted
   `expiry_grace` (1 day) after its expiry time ([MS-CONFPRO] §3.2.6.1, p. 40, "plus a buffer";
   the buffer is our choice). Static meetings never expire.
-- **MCU types of meetings:** the CommSCraft client schedules every meeting with chat, A/V,
+- **MCU types of meetings:** the CommSCraft Connect client schedules every meeting with chat, A/V,
   application sharing and web conferencing and does not retry on `mcuTypeNotAvailable`; a
   scheduled meeting therefore keeps every well-formed view it asks for (the provisioning outlives
   this server version) while only the chat MCU runs; ad-hoc conferences still get
@@ -135,7 +135,7 @@ comes back (responses with the requester's SA, requests with the SA of the recei
 ## A/V MCU (P5: conference audio and video)
 
 Signalling in `crates/core-conf` (`av.rs`), the mixer in `crates/core-avmcu` (sans-I/O), the
-media in the program (`avmcu.rs`: per leg the CommSCraft client's call media, one thread).
+media in the program (`avmcu.rs`: per leg the CommSCraft Connect client's call media, one thread).
 
 | What | Source |
 |---|---|
@@ -185,7 +185,7 @@ Design (inference unless cited):
   (the client's form) for everyone else.
 - **Ending.** BYE from the client, failed media (BYE from us), the endpoint's sign-out, the
   user leaving the focus, ejection and the conference's end release the leg.
-- **Selective forwarding unit (SRV-SR-49).** A CommSCraft client at this server offers
+- **Selective forwarding unit (SRV-SR-49).** A CommSCraft Connect client at this server offers
   `a=x-commscraft-sfu`, `a=cryptex` and the audio level extension (only where `media.sfu` is
   announced). With `[media] sfu` the MCU answers them, and the leg's audio is then forwarded
   rather than mixed ([RFC 7667] §3.7): the MCU still decodes every leg (for the mix of the
@@ -227,7 +227,7 @@ Design (inference unless cited):
 3. Done: a scheduled meeting survives the failure of its node (the new home node loads it when
    the partition map changes); a run in progress and ad-hoc conferences are started again by
    the clients.
-4. Lab test of scheduling with the CommSCraft GUI.
+4. Lab test of scheduling with the CommSCraft Connect GUI.
 5. Done: `join-url` and the Join Manager (see *Join links*).
 
 [RFC 7667]: https://www.rfc-editor.org/rfc/rfc7667

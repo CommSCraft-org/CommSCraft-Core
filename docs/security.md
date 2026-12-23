@@ -327,7 +327,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   (not in the lobby: 403), from an endpoint the focus knows (404), with an audio offer (488);
   every refusal is audited. Media are encrypted only: an offer without an SRTP key, or a
   re-INVITE that drops it, gets 488 – never plain RTP. The MCU is the controlled ICE agent
-  of the CommSCraft client's call media: media go only to a candidate pair that passed
+  of the CommSCraft Connect client's call media: media go only to a candidate pair that passed
   connectivity checks and keeps consent; SRTP authentication drops everything else. A leg
   whose media fail (no pair, consent lost, RTCP BYE) ends with a BYE; legs also end with
   the endpoint, the user's leaving, ejection, the conference's end and an unrefreshed
@@ -616,7 +616,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     wiped on drop (the client's `commscraft-sdp` and `commscraft-call-media`, its SR-96).
   - The SDES key travels in SIP over TLS with SecP384r1MLKEM1024 first (SRV-SR-01), a hybrid
     key exchange. Since the client's version 1.9.7 DTLS-SRTP is hybrid post-quantum too
-    (SRV-SR-51); where both are announced, a CommSCraft client offers both and a peer with
+    (SRV-SR-51); where both are announced, a CommSCraft Connect client offers both and a peer with
     DTLS answers with DTLS, so the keys of a call between two clients no longer pass the
     server's signalling. GCM over SDES stays the fallback for a peer without DTLS.
   - Meetings stay hop by hop (SRV-SR-49); the client shows it.
@@ -637,7 +637,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 - **SRV-SR-52** Simulcast streams chosen per receiver on the forwarding unit.
   - A sending leg whose video line took the unit's terms is asked in one video source request
     for two sizes ([MS-RTP] §2.2.12.2: an MCU's request may have several entries): 640x480 and
-    320x240. A CommSCraft client then sends two H.264 UC streams (MS-H264PF §3.1.5.3), the
+    320x240. A CommSCraft Connect client then sends two H.264 UC streams (MS-H264PF §3.1.5.3), the
     small one under its SSRC `range start + 1`.
   - The leg takes at most two further streams (priority IDs 1 and 2), each with its own replay
     window and depacketizer, no FEC, never in place of the main stream (the client's SR-95);
@@ -677,7 +677,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - The start fails with `require` when the certificate's algorithm has no defined hash
       (Ed25519, RSASSA-PSS). With `verify` the server warns and runs without binding.
   - Interoperability:
-    - The CommSCraft client does not send channel bindings yet, so `require` turns off its
+    - The CommSCraft Connect client does not send channel bindings yet, so `require` turns off its
       online address book search and the certificate service for it. Its offline address
       book still works.
     - Whether Microsoft's clients send them to this server is open.
@@ -933,7 +933,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   (availability trade-off: a longer value keeps users through a database failover, a shorter
   one bounds how long a revocation the node did not see can be outrun). (BSI IT-Grundschutz
   ORP.4.A2/A3, NIST SP 800-53 AC-2(3)/AC-12/IA-4, IEC 62443-3-3 SR 1.3, ISO/IEC 27001 A.5.18.)
-- **SRV-SR-33** Standard TURN for CommSCraft clients: the relay also serves TURN after RFC 8656
+- **SRV-SR-33** Standard TURN for CommSCraft Connect clients: the relay also serves TURN after RFC 8656
   (UDP, relayed UDP) on the MS-TURN listener, told apart per 5-tuple (a 5-tuple with an MS-TURN
   allocation keeps its raw data raw; otherwise a message in the RFC 5389 form is an RFC 8656
   request). `/.well-known/commscraft` announces `media.turn_rfc8656` (`[media] turn_rfc8656`,
@@ -955,9 +955,9 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   only a Refresh extends (RFC 8656 §7.5, §9, §12). Send indications and ChannelData without a
   permission or binding, and peer packets without a permission, are dropped. The node's A/V MCU allocates its legs' relayed candidates with RFC 8656 too while it is on. (BSI
   IT-Grundschutz NET.1.1/APP.3.x, NIST SP 800-53 SC-7/SC-8/IA-5, IEC 62443-3-3 SR 1.5/5.2.)
-- **SRV-SR-32** End-to-end media keys between CommSCraft clients: `/.well-known/commscraft`
+- **SRV-SR-32** End-to-end media keys between CommSCraft Connect clients: `/.well-known/commscraft`
   announces `media.dtls_srtp` (`[media] dtls_srtp`, default on). Clients then offer DTLS-SRTP
-  (RFC 5764; SRTP with AEAD_AES_128/256_GCM, RFC 7714) beside the SDES key, and two CommSCraft
+  (RFC 5764; SRTP with AEAD_AES_128/256_GCM, RFC 7714) beside the SDES key, and two CommSCraft Connect
   clients key their SRTP with a DTLS handshake on the media path, checked against the SHA-256
   certificate fingerprint in the SDP (RFC 8122). The SRTP keys then never appear in SIP, so
   neither the server, its logs, its store nor anyone who reads signalling sees them (BSI
@@ -973,11 +973,11 @@ down. Where a mechanism is still classical, the gap and its deadline are named.
 
 | Where | What the server uses | Post-quantum status |
 |---|---|---|
-| SIP over TLS, HTTPS, WebSocket, edge tunnels (`tls.rs`, SRV-SR-01) | TLS 1.3 groups SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768, then classical ones; the server picks the client's first shared group | Hybrid ML-KEM-1024 with the CommSCraft client. Skype for Business and Windows clients negotiate a classical group (interop) |
-| A/V MCU legs of CommSCraft clients (SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first, SRTP AEAD_AES_256_GCM | Hybrid ML-KEM-1024 per leg, keys agreed on the media path and not in the signalling; AES-256 (**inference**: 128-bit margin against Grover's search) |
+| SIP over TLS, HTTPS, WebSocket, edge tunnels (`tls.rs`, SRV-SR-01) | TLS 1.3 groups SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768, then classical ones; the server picks the client's first shared group | Hybrid ML-KEM-1024 with the CommSCraft Connect client. Skype for Business and Windows clients negotiate a classical group (interop) |
+| A/V MCU legs of CommSCraft Connect clients (SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first, SRTP AEAD_AES_256_GCM | Hybrid ML-KEM-1024 per leg, keys agreed on the media path and not in the signalling; AES-256 (**inference**: 128-bit margin against Grover's search) |
 | A/V MCU legs of clients without DTLS (SRV-SR-50) | SDES `AEAD_AES_256_GCM` where the client offers it, keyed over the TLS above | Post-quantum key transport per TLS hop |
 | A/V MCU legs of Skype for Business clients | SDES `AES_CM_128_HMAC_SHA1_80` | Classical; the only suite those clients take |
-| Calls between CommSCraft clients with DTLS-SRTP (SRV-SR-32, SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first (client 1.9.7 and later) | Hybrid ML-KEM-1024 between the two clients; the server relays only the fingerprints. Older clients negotiate a classical group |
+| Calls between CommSCraft Connect clients with DTLS-SRTP (SRV-SR-32, SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first (client 1.9.7 and later) | Hybrid ML-KEM-1024 between the two clients; the server relays only the fingerprints. Older clients negotiate a classical group |
 | Media relay (SRV-SR-33) | TURN with SHA-256 integrity | Integrity only, no secrecy needed; the media inside are SRTP |
 
 **Deadline (documented):** CCN-STIC 807 (November 2026, §6) allows classical asymmetric
@@ -1002,7 +1002,7 @@ BSI TR-02102-1 2026-01, CCN-STIC 807 (November 2026), RD 311/2022 Annex II (ENS)
 | NIST SC-12, SC-13 (High, documented). IEC 62443-3-3 SR 4.3 (inference). ENS op.exp.10 (inference). CIS 16.11 (documented title) | MCU keys from the OS random source, never logged, wiped on drop; AES-GCM from aws-lc-rs | Client crates' key tests (`sdp::tests::gcm_keys_over_sdes`) |
 | NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1, SR 7.2 (documented titles). ENS mp.s.4 (documented) | Forwarding bounded: 3 speakers, 3 video slots per receiver, 16 packets per leg between passes, bounded report queue (SRV-SR-49) | The SRV-SR-49 tests |
 | NIST SI-10 (High, documented). IEC 62443-3-3 SR 3.5 (inference) | Offers parsed by the bounded SDP parser; only our two suites with exact key lengths | Client `sdp` tests; server fuzz target |
-| CCN-STIC 807 §2, §6 (documented): classical asymmetric mechanisms in ALTA only until 31 December 2027; SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768 are Recommended. TR-02102-2 §3.4.2 (documented): (EC)DHE alone recommended only until the end of 2031. NIST SC-12, SC-13 (High, documented) | MCU legs of CommSCraft clients keyed by hybrid DTLS (SRV-SR-51) | `avmcu::tests::legs_take_post_quantum_dtls_when_offered` (DTLS answer without a key, SecP384r1MLKEM1024 on the leg, voice forwarded and mixed, a client without DTLS on GCM, a re-INVITE keeps DTLS); the client's `dimpl` and `call-media` tests |
+| CCN-STIC 807 §2, §6 (documented): classical asymmetric mechanisms in ALTA only until 31 December 2027; SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768 are Recommended. TR-02102-2 §3.4.2 (documented): (EC)DHE alone recommended only until the end of 2031. NIST SC-12, SC-13 (High, documented) | MCU legs of CommSCraft Connect clients keyed by hybrid DTLS (SRV-SR-51) | `avmcu::tests::legs_take_post_quantum_dtls_when_offered` (DTLS answer without a key, SecP384r1MLKEM1024 on the leg, voice forwarded and mixed, a client without DTLS on GCM, a re-INVITE keeps DTLS); the client's `dimpl` and `call-media` tests |
 | CCN-STIC 807 §4 (documented): classical authentication keeps a protocol Recommended with EC keys of at least 384 bits. TR-02102-2 Table 11 (documented): `ecdsa_secp384r1_sha384` | DTLS certificates P-384 with ECDSA-SHA-384 (the client's library) | The client's `dimpl` signature tests |
 | MST VK.2.2.01 footnote 23 (documented): keys known to the provider | With DTLS a leg's keys are not in the signalling; the unit still decrypts and the client calls the meeting hop by hop | As above; the client's `ui::the_call_window_shows_the_connection_quality` |
 | NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1, SR 7.2 (documented titles). ENS mp.s.4 (documented). NIST SI-10 (High, documented) | Simulcast on the forwarding unit (SRV-SR-52): at most 2 further streams per sender, each with a replay window and bounded depacketizer; slots get the small stream; a stream change only at a key frame, asked for once | `video::tests::slots_take_the_small_simulcast_stream`, `avmcu::tests::a_slot_takes_the_small_simulcast_stream`; the client's `media::video_tests::the_unit_takes_simulcast_streams_apart` |
