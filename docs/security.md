@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -686,7 +686,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Whoever leaves the focus (BYE, expiry, connection gone, ejection) or is moved to the
     lobby is removed from the group with the next roster change, so it gets no key of a later
     epoch; the group ends with the conference.
-- **SRV-SR-55** SFrame audio at the A/V MCU.
+- **SRV-SR-55** SFrame audio and video at the A/V MCU.
   - `a=sframe` (draft-ietf-avtcore-rtp-sframe-03 §6) is answered only with the forwarding
     unit's terms (`[media] sfu`): a mixing MCU cannot mix what it cannot decrypt, so without
     the unit the client's stream does not start (no plaintext fallback).
@@ -694,8 +694,17 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     legs; the MCU never decodes, mixes or plays them and sends such a leg no mix; a plain
     leg's packets never reach an SFrame leg. A re-offer without `a=sframe` is refused (488).
   - So an end-to-end meeting is end to end among its members only: participants without it
-    hear none of them, and they hear none of those. Video and shared screens are not SFrame
-    yet; the client offers audio alone in such meetings.
+    hear none of them, and they hear none of those.
+  - Video: an SFrame leg's video line is SFrame too, with Video Frame Marking (RFC 9626 §3.2)
+    under Cryptex. A leg with SFrame audio and plain video, or the other way round, is refused
+    (488). The unit reassembles each SFrame frame without keys and sends it on, under its own
+    SSRC and sequence numbers, with the sender's I bit for the switch's key frames. SFrame video
+    goes only to SFrame legs, in the main video and in slots. Such a sender is asked for one
+    stream, with no further simulcast stream.
+  - The video switch hears an SFrame leg by the RFC 6464 audio level of its packets, on the
+    scale of the mixed legs' energy; such legs are switched only among themselves.
+  - Shared screens are not SFrame yet; the client neither shares nor views them in such
+    meetings.
   - SRTP with Cryptex stays on every leg (SRV-SR-49): SFrame protects the payload only
     (rtp-sframe §9.1); the unit sees headers, sizes and audio levels (§9.4).
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
@@ -1038,7 +1047,7 @@ Recommended now; HMAC-SHA-1 is only "Legacy" (§3.7).
 ## End-to-end meetings against the security frameworks
 
 Checked before the build (SRV-SR-53 … SRV-SR-55); the client's side is its SR-98 … SR-104
-with its evidence E2-01 … E2-35.
+with its evidence E2-01 … E2-39.
 
 | Requirement | Measure | How it is secured |
 |---|---|---|
@@ -1051,7 +1060,11 @@ with its evidence E2-01 … E2-35.
 | draft-ietf-avtcore-rtp-sframe-03 §6 (documented): no plaintext fallback. NIST SC-8(1) (High, documented) | SFrame answered only with the unit; re-offers keep it; SFrame and plain legs never cross | `avmcu::tests::end_to_end_audio_is_forwarded_only_between_members`, `avmcu::tests::sframe_legs_forward_only_among_themselves` |
 | draft-ietf-avtcore-rtp-sframe-03 §9.1, §9.4 (documented): headers hop by hop. ENS mp.com.2, mp.com.3 (documented) | SRTP with Cryptex on every leg (SRV-SR-49, SRV-SR-51) | The SRV-SR-49 tests |
 | NIST CM-7 (High, documented). MST VK.2.2.08 (documented) | `[e2ee] enabled = false` switches it off | `config::tests::e2ee_keys_are_private_roots` |
-| **Gap:** video and shared screens | Not SFrame yet; such meetings are audio only | Named here |
+| draft-ietf-avtcore-rtp-sframe-03 §6 (documented). NIST SC-8(1) (High, documented) | SFrame video only with SFrame audio and the other way round (else 488); SFrame video forwarded as ciphertext to SFrame legs only | `avmcu::tests::end_to_end_video_reaches_only_members` |
+| RFC 9626 §4 (documented): switches are SRTP peers, read the frame marking but not the payload. ENS mp.com.3 (documented) | The unit forwards by the sender's Frame Marking (start, end, I bit), never decrypts; Cryptex hides it on the network | `avmcu::tests::end_to_end_video_reaches_only_members`; the client's SR-104 tests |
+| draft-ietf-avtcore-rtp-sframe-03 §9.3, §9.4 (documented): exposed metadata, no trust in it | A forged I bit can only make a member ask for a key frame again: the member judges key frames by the decrypted picture (client SR-104) | The client's `media::e2ee_video_passes_a_unit_without_keys` |
+| RFC 6464 §3 (documented) | The switch hears an SFrame leg by its audio level, mapped to mean square energy | `core-avmcu::tests::audio_levels_on_the_energy_scale` |
+| **Gap:** shared screens | Not SFrame yet; the client neither shares nor views them in such meetings | Named here |
 
 ## Media rules against the security frameworks
 

@@ -102,3 +102,18 @@ fn forwarded_legs_get_only_the_unforwarded_mix() {
     assert_eq!(of(&out, 2)[0], 3);
     assert_eq!(of(&out, 3)[0], 120, "everyone but himself");
 }
+
+/// SRV-SR-55: an RFC 6464 audio level on the scale of `energy`: 0 dBov is a full-scale square
+/// wave, 127 is nearly nothing, and speech at about −30 dBov counts as speaking.
+#[test]
+fn audio_levels_on_the_energy_scale() {
+    let full = vec![i16::MAX; FRAME];
+    assert_eq!(energy_of_level(0), energy(&full));
+    assert!(energy_of_level(127) < 1);
+    assert!(energy_of_level(30) >= crate::video::SPEECH);
+    assert!(energy_of_level(50) < crate::video::SPEECH);
+    // Louder is more; the quietest levels round to nothing.
+    assert!((1..=60).all(|l| energy_of_level(l) < energy_of_level(l - 1)));
+    assert!((61..=127).all(|l| energy_of_level(l) <= energy_of_level(l - 1)));
+    assert_eq!(energy_of_level(200), energy_of_level(127));
+}
