@@ -14,9 +14,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-commscraft-sip-msg = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.5" }
-commscraft-sipae = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.5" }
-commscraft-conf = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.5" }
+commscraft-sip-msg = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.7" }
+commscraft-sipae = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.7" }
+commscraft-conf = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.7" }
 commscraft-srv-auth = { path = "../crates/srv-auth" }
 commscraft-srv-core = { path = "../crates/srv-core" }
 commscraft-srv-presence = { path = "../crates/srv-presence" }
