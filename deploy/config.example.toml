@@ -173,6 +173,16 @@ sqlite = "/var/lib/commscraft-core/store.db"
 # retention_days = 365                                     # none: chats are kept
 # display_name = "Example Persistent Chat"
 
+# End-to-end meetings (SRV-SR-53 … SRV-SR-55; recommended): CommSCraft Connect clients get
+# member credentials and meet end to end (MLS, SFrame audio; needs [media] sfu, the default).
+# key_file: a 256-bit root from `commscraft-core-admin e2ee-key /etc/commscraft-core/e2ee.key`,
+# 0600 (0440 as Kubernetes secret), the same on every front end. A new key: the old file to
+# previous_key_files (at most 3) until every client renewed (seven days).
+# [e2ee]
+# key_file = "/etc/commscraft-core/e2ee.key"
+# previous_key_files = ["/etc/commscraft-core/e2ee-old.key"]
+# enabled = true
+
 # Media relay (docs/architecture/media-relay.md, SRV-SR-24): clients get relay tokens from
 # the front end. secret_file: 256 bits (32 bytes or 64 hex digits, e.g.
 # `openssl rand -hex 32`), 0600 (0440 as Kubernetes secret), the same on every node and relay.

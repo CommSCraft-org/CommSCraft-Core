@@ -403,6 +403,12 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
 
 pub async fn run(cfg: Config) -> Result<(), String> {
     let cfg = Arc::new(cfg);
+    // SRV-SR-53: the Core keys of end-to-end meetings must open before anything is served.
+    let mut e2ee = match &cfg.e2ee {
+        Some(e) => e.issuer()?,
+        None => None,
+    };
+    let core_keys: Vec<[u8; 48]> = e2ee.as_ref().map(|i| i.fingerprints()).unwrap_or_default();
     let shared = Shared {
         cfg: cfg.clone(),
         directory: Arc::new(RwLock::new(cfg.directory(&[]))),
@@ -424,6 +430,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         oidc: Arc::default(),
         directory_events: Arc::default(),
         relay_revocations: Arc::default(),
+        core_keys: Arc::new(core_keys.clone()),
     };
     let n = shared.reload().await.map_err(|e| format!("store: {e}"))?;
     audit::info(&format!(
@@ -668,6 +675,30 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         }
         None => core,
     };
+    // End-to-end meetings (SRV-SR-53, SRV-SR-54): credentials and the delivery at the focus.
+    let core = match e2ee.take() {
+        Some(issuer) => {
+            audit::info(&format!(
+                "end-to-end meetings on: {} Core key(s), current {}",
+                core_keys.len(),
+                core_keys
+                    .first()
+                    .map(|k| k
+                        .iter()
+                        .take(8)
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>())
+                    .unwrap_or_default()
+            ));
+            core.with_e2ee(issuer)
+        }
+        None => {
+            audit::warn(
+                "end-to-end meetings off: no [e2ee] key_file (commscraft-core-admin e2ee-key)",
+            );
+            core
+        }
+    };
     // The A/V MCU (SRV-SR-26): conference audio mixed on this node.
     let core = match &cfg.av {
         Some(a) => {
@@ -838,6 +869,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     client_id: o.client_id.clone(),
                     scope: o.scope.clone(),
                 }),
+                core_keys: core_keys.clone(),
             },
         )?;
     }
@@ -1191,6 +1223,8 @@ fn count(status: &Mutex<Status>, a: &AuditEvent) {
         AuditEvent::Redirected { .. } => &mut c.redirects,
         AuditEvent::RelayIssued { .. } => &mut c.relay_tokens,
         AuditEvent::RelayRefused { .. } => &mut c.relay_refusals,
+        AuditEvent::E2eeCredential { issued: true, .. } => &mut c.e2ee_credentials,
+        AuditEvent::E2eeCredential { issued: false, .. } => &mut c.e2ee_refusals,
         AuditEvent::SessionRevoked { .. } => &mut c.sessions_revoked,
         AuditEvent::PeerRefused { .. } => &mut c.peer_refusals,
         AuditEvent::Conference(commscraft_core_conf::Audit::Created { .. }) => {

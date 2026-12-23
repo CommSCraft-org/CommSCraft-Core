@@ -13,6 +13,7 @@ commscraft-core-edge = { path = "../../crates/core-edge" }
 # Heap profile for capacity work only (`--features heap-profile`): writes dhat-heap.json at the
 # end of a run (Ctrl-C). Never in release packages.
 dhat = { version = "0.3", optional = true }
+commscraft-e2ee = { workspace = true }
 commscraft-sip-msg = { workspace = true }
 commscraft-core-audit = { path = "../../crates/core-audit" }
 commscraft-core-cluster = { path = "../../crates/core-cluster" }
@@ -59,6 +60,8 @@ workspace = true
 aws-lc-rs = "1.20.0"
 base64 = "0.23.1"
 commscraft-register = { workspace = true }
+# End-to-end client legs in the MCU's SFrame tests (SRV-SR-55).
+commscraft-sframe = { workspace = true }
 commscraft-sipae = { workspace = true }
 # A store whose replay table is gone (SRV-SR-43 tests).
 rusqlite = "0.44"

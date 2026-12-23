@@ -30,6 +30,12 @@ fn all() -> Vec<Frame> {
         Frame::Site {
             url: "wss://edge.example.test/sip".into(),
         },
+        Frame::CoreKeys {
+            fingerprints: vec![],
+        },
+        Frame::CoreKeys {
+            fingerprints: vec![[1; 48], [2; 48]],
+        },
         Frame::Auth {
             conn: 7,
             authorization: vec![],
@@ -170,7 +176,8 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     assert_eq!(bad(10, 0, &[0; 8]), Err(Error::Conn));
     assert_eq!(bad(11, 1, &[4]), Err(Error::Body));
     assert_eq!(bad(11, 1, &[]), Err(Error::Body));
-    assert_eq!(bad(12, 1, b""), Err(Error::Kind(12)));
+    assert_eq!(bad(12, 1, b""), Err(Error::Conn));
+    assert_eq!(bad(13, 1, b""), Err(Error::Kind(13)));
 }
 
 #[test]
@@ -212,4 +219,27 @@ fn control_frames_have_their_own_limit() {
     assert!(!idp("http://idp.example.test", "openid").fits());
     assert!(!idp("https://idp.example.test", "openid\n").fits());
     assert!(!idp(&format!("https://{}", "a".repeat(MAX_TEXT)), "openid").fits());
+}
+
+/// SRV-SR-53: CoreKeys holds whole fingerprints, at most four.
+#[test]
+fn core_keys_are_whole_and_bounded() {
+    let frame = |body: Vec<u8>| {
+        let mut f = Vec::new();
+        f.extend_from_slice(&u32::try_from(9 + body.len()).unwrap().to_be_bytes());
+        f.push(12);
+        f.extend_from_slice(&0u64.to_be_bytes());
+        f.extend_from_slice(&body);
+        let mut d = Decoder::new(1024);
+        d.push(&f);
+        d.next_frame()
+    };
+    assert!(frame(vec![0; 47]).is_err());
+    assert!(frame(vec![0; 5 * 48]).is_err());
+    assert_eq!(
+        frame(vec![3; 96]).unwrap(),
+        Some(Frame::CoreKeys {
+            fingerprints: vec![[3; 48], [3; 48]]
+        })
+    );
 }

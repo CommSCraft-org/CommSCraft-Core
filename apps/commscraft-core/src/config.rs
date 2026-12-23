@@ -48,6 +48,9 @@ pub struct Config {
     pub relay: Option<Relay>,
     #[serde(default)]
     pub av: Option<Av>,
+    /// End-to-end meetings (`[e2ee]`, SRV-SR-53 … SRV-SR-55).
+    #[serde(default)]
+    pub e2ee: Option<E2ee>,
     /// The edge in the DMZ (role `edge`): client connections from outside, carried to the front
     /// ends over tunnels they open.
     #[serde(default)]
@@ -132,6 +135,54 @@ impl PersistentChat {
         let what = format!("persistent_chat.key_file {}", self.key_file.display());
         let bytes = read_key(&self.key_file, &what)?;
         commscraft_core_store::ChatKey::from_bytes(&bytes).map_err(|e| format!("{what}: {e}"))
+    }
+}
+
+/// `[e2ee]`: end-to-end encrypted meetings (SRV-SR-53 … SRV-SR-55). The Core signs member
+/// credentials with the composite ML-DSA-87/ECDSA P-384 key derived from the 256-bit root in
+/// `key_file` (`commscraft-core-admin e2ee-key` writes one; the same file rules as other keys,
+/// the same file on every front end); `previous_key_files` (at most 3) are older roots whose
+/// credentials members still take during a key change. On when the section is there, unless
+/// `enabled = false`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct E2ee {
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    pub key_file: PathBuf,
+    #[serde(default)]
+    pub previous_key_files: Vec<PathBuf>,
+}
+
+/// Older Core keys kept announced, at most (the client takes four in all).
+pub const MAX_PREVIOUS_E2EE_KEYS: usize = 3;
+
+impl E2ee {
+    /// The issuer, or `None` when switched off; refused if a key file is unsafe or not a key.
+    pub fn issuer(&self) -> Result<Option<commscraft_e2ee::service::Issuer>, String> {
+        use commscraft_e2ee::service::{CoreKey, Issuer};
+        if !self.enabled {
+            return Ok(None);
+        }
+        if self.previous_key_files.len() > MAX_PREVIOUS_E2EE_KEYS {
+            return Err(format!(
+                "e2ee.previous_key_files: at most {MAX_PREVIOUS_E2EE_KEYS}"
+            ));
+        }
+        let key = |p: &PathBuf| {
+            let what = format!("e2ee key {}", p.display());
+            let root = read_key(p, &what)?;
+            CoreKey::from_root(&root).map_err(|e| format!("{what}: {e:?}"))
+        };
+        let current = key(&self.key_file)?;
+        let previous = self
+            .previous_key_files
+            .iter()
+            .map(key)
+            .collect::<Result<Vec<_>, _>>()?;
+        Issuer::new(current, previous)
+            .map(Some)
+            .map_err(|e| format!("e2ee: {e:?}"))
     }
 }
 
@@ -2886,6 +2937,44 @@ sdes = false
         assert!(relay.mras_config().is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(relay.mras_config().is_err());
+    }
+
+    /// SRV-SR-53: the Core keys of end-to-end meetings open only from private 256-bit roots,
+    /// at most three older ones; `enabled = false` turns them off.
+    #[test]
+    fn e2ee_keys_are_private_roots() {
+        use std::os::unix::fs::PermissionsExt;
+        let c =
+            Config::parse(&format!("{GOOD}\n[e2ee]\nkey_file = \"/etc/c/e2ee.key\"\n")).unwrap();
+        assert!(c.e2ee.as_ref().unwrap().enabled);
+        assert!(Config::parse(&format!("{GOOD}\n[e2ee]\nkey = \"x\"\n")).is_err());
+        let dir = std::env::temp_dir().join(format!("cc-e2ee-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.key"), dir.join("b.key"));
+        std::fs::write(&a, "ab".repeat(32)).unwrap();
+        std::fs::write(&b, "cd".repeat(32)).unwrap();
+        for f in [&a, &b] {
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut e = E2ee {
+            enabled: true,
+            key_file: a.clone(),
+            previous_key_files: vec![b.clone()],
+        };
+        let issuer = e.issuer().unwrap().unwrap();
+        let fp = issuer.fingerprints();
+        assert_eq!(fp.len(), 2);
+        assert_ne!(fp[0], fp[1]);
+        // The same root gives the same key on every front end.
+        assert_eq!(e.issuer().unwrap().unwrap().fingerprints(), fp);
+        e.previous_key_files = vec![b.clone(); 4];
+        assert!(e.issuer().is_err());
+        e.previous_key_files.clear();
+        std::fs::set_permissions(&a, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(e.issuer().is_err());
+        e.enabled = false;
+        assert!(e.issuer().unwrap().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -33,6 +33,7 @@ impl Harness {
             status: Arc::new(Mutex::new(Status::default())),
             oidc,
             idp,
+            core_keys: vec![[7; 48]],
         };
         let link = tokio::spawn(async move { link(front, &ctx).await });
         Self {
@@ -64,13 +65,21 @@ impl Harness {
         }
     }
 
-    /// The front end's first frames: Hello, then the identity provider.
+    /// The front end's first frames: Hello, the identity provider, the Core keys.
     async fn hello(&mut self) -> Option<Idp> {
         assert_eq!(self.recv().await, Frame::Hello { version: VERSION });
-        match self.recv().await {
+        let idp = match self.recv().await {
             Frame::Announce { idp } => idp,
             f => panic!("no Announce: {f:?}"),
-        }
+        };
+        // SRV-SR-53: then the Core keys of end-to-end meetings.
+        assert_eq!(
+            self.recv().await,
+            Frame::CoreKeys {
+                fingerprints: vec![[7; 48]]
+            }
+        );
+        idp
     }
 
     /// Open and credentials of a connection.

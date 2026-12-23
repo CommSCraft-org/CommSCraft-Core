@@ -24,6 +24,7 @@
 
 mod av;
 pub mod c3p;
+mod e2ee;
 pub mod meetings;
 pub mod mime;
 pub mod pchat;
@@ -571,6 +572,10 @@ pub struct Conferencing {
     pchat: pchat::State,
     av_media: Box<dyn AvMedia>,
     next_leg: u64,
+    /// End-to-end meetings on (`e2ee`).
+    e2ee: bool,
+    /// The MLS groups of end-to-end meetings (`e2ee`).
+    groups: HashMap<Key, e2ee::Group>,
 }
 
 fn key(organizer: &str, id: &str) -> Key {
@@ -652,6 +657,8 @@ impl Conferencing {
             pchat: pchat::State::default(),
             av_media: Box::new(NoAv),
             next_leg: 1,
+            e2ee: false,
+            groups: HashMap::new(),
         }
     }
 
@@ -1140,6 +1147,9 @@ impl Conferencing {
         };
         if in_lobby {
             return vec![Out::Reply(reply(msg, 403, "Forbidden", None))];
+        }
+        if e2ee::is_ds(msg) {
+            return self.ds_info(k, msg, who, rng);
         }
         if msg.body.len() > c3p::MAX_BODY {
             return vec![Out::Reply(reply(
@@ -2175,6 +2185,9 @@ impl Conferencing {
     /// Expired sessions and subscriptions, unanswered deliveries, conferences that end.
     pub fn tick(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Out> {
         let mut out = Vec::new();
+        // Groups of conferences that ended.
+        let conferences = &self.conferences;
+        self.groups.retain(|k, _| conferences.contains_key(k));
         // Deliveries past their deadline: the rest counts as 408.
         let late: Vec<u64> = self
             .deliveries
@@ -2344,6 +2357,12 @@ impl Conferencing {
     /// A partial roster with user `aor` (full, or deleted when gone) to every subscriber
     /// (RFC 4575 §3.7; [MS-CONFIM] §4.1.1 steps 5–6, pp. 31–33).
     fn user_changed(&mut self, k: &Key, aor: &str, rng: &mut dyn Random) -> Vec<Out> {
+        let mut out = self.ds_sync(k, rng);
+        out.extend(self.roster_changed(k, aor, rng));
+        out
+    }
+
+    fn roster_changed(&mut self, k: &Key, aor: &str, rng: &mut dyn Random) -> Vec<Out> {
         let Some(c) = self.conferences.get_mut(k) else {
             return Vec::new();
         };

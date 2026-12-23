@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -649,6 +649,55 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Why: three small slots cost a receiver about a quarter of the bandwidth and decoding of
     three large ones (inference from the pixel count), which bounds what one receiver takes in
     (NIST SC-5, ENS mp.s.4).
+- **SRV-SR-53** Member credentials of end-to-end meetings.
+  - `[e2ee] key_file` holds a 256-bit root (`commscraft-core-admin e2ee-key`: from the OS
+    random source, mode 0600, never written over a file; the same root on every front end).
+    The Core key is the composite ML-DSA-87/ECDSA P-384 key derived from it with HKDF-SHA384
+    (the client's `hybrid_sig::from_seed`); at most three `previous_key_files` stay announced
+    during a key change. A key file the group may write or others may use, or that is not a
+    key, stops the node at start.
+  - A signed-in endpoint sends SERVICE to its own address with content type
+    `application/vnd.commscraft.e2ee-credential-request`. The credential names the
+    **authenticated** address in lower case, never one from the request; the proof of
+    possession (the member's composite signature over address and key) must hold for it.
+    Valid seven days, five minutes of clock skew. The answer is signed: 200 with the
+    credential and the Core keys, or 403. Audited (who, issued or refused; never key or
+    credential) and counted (`commscraft_e2ee_credentials`, `commscraft_e2ee_refusals`).
+  - `/.well-known/commscraft` names the keys' SHA-384 fingerprints (`e2ee.core_keys`), on the
+    front ends and on the edges (tunnel version 3, frame CoreKeys); clients take credentials
+    only under these.
+  - Off without `[e2ee]` or with `enabled = false`: nothing announced, SERVICE gets 501, the
+    focus refuses delivery-service messages (488). A node without a key logs that end-to-end
+    meetings are off.
+  - Trust (**inference**): the Core can issue a credential for anybody it authenticates.
+    Members therefore pin each other's keys and show safety numbers (the client's SR-100), so a
+    credential the operator made for someone else shows as a changed key.
+- **SRV-SR-54** The delivery service of end-to-end meetings at the focus (`core-conf::e2ee`;
+  the service itself is the client's `commscraft-e2ee::ds`, sans I/O).
+  - Members send MLS messages by INFO in their focus dialog (`application/vnd.commscraft.mls`,
+    at most 960 KiB) once admitted (the lobby gets 403); the focus feeds them to the
+    conference's service under the authenticated address and sends what comes out by INFO in
+    the receivers' focus dialogs. It never reads keys: KeyPackages, commits and welcomes pass
+    through unread.
+  - One commit per epoch, the first wins; only members commit; welcomes only to participants
+    that asked to join and were offered; at most 32 members (the client's SR-101).
+  - One endpoint per user is the member; a join of another endpoint of the same user replaces
+    the first (removed from the group); the other endpoint's further messages get 403.
+  - Whoever leaves the focus (BYE, expiry, connection gone, ejection) or is moved to the
+    lobby is removed from the group with the next roster change, so it gets no key of a later
+    epoch; the group ends with the conference.
+- **SRV-SR-55** SFrame audio at the A/V MCU.
+  - `a=sframe` (draft-ietf-avtcore-rtp-sframe-03 §6) is answered only with the forwarding
+    unit's terms (`[media] sfu`): a mixing MCU cannot mix what it cannot decrypt, so without
+    the unit the client's stream does not start (no plaintext fallback).
+  - An SFrame leg's packets are forwarded unchanged only to the conference's other SFrame
+    legs; the MCU never decodes, mixes or plays them and sends such a leg no mix; a plain
+    leg's packets never reach an SFrame leg. A re-offer without `a=sframe` is refused (488).
+  - So an end-to-end meeting is end to end among its members only: participants without it
+    hear none of them, and they hear none of those. Video and shared screens are not SFrame
+    yet; the client offers audio alone in such meetings.
+  - SRTP with Cryptex stays on every leg (SRV-SR-49): SFrame protects the payload only
+    (rtp-sframe §9.1); the unit sees headers, sizes and audio levels (§9.4).
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -978,12 +1027,31 @@ down. Where a mechanism is still classical, the gap and its deadline are named.
 | A/V MCU legs of clients without DTLS (SRV-SR-50) | SDES `AEAD_AES_256_GCM` where the client offers it, keyed over the TLS above | Post-quantum key transport per TLS hop |
 | A/V MCU legs of Skype for Business clients | SDES `AES_CM_128_HMAC_SHA1_80` | Classical; the only suite those clients take |
 | Calls between CommSCraft Connect clients with DTLS-SRTP (SRV-SR-32, SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first (client 1.9.7 and later) | Hybrid ML-KEM-1024 between the two clients; the server relays only the fingerprints. Older clients negotiate a classical group |
+| End-to-end meetings (SRV-SR-53 … SRV-SR-55) | MLS with the client's suite: hybrid ML-KEM-1024 + P-384 key exchange, composite ML-DSA-87/ECDSA P-384 signatures, AES-256-GCM; the Core key is composite ML-DSA-87/ECDSA P-384 | Post-quantum end to end among the members; the Core never holds a meeting key |
 | Media relay (SRV-SR-33) | TURN with SHA-256 integrity | Integrity only, no secrecy needed; the media inside are SRTP |
 
 **Deadline (documented):** CCN-STIC 807 (November 2026, §6) allows classical asymmetric
 mechanisms in ENS category ALTA only until 31 December 2027; from then on only "Recommended"
 mechanisms, all of them quantum resistant (§2). Symmetric ciphers and MACs must be
 Recommended now; HMAC-SHA-1 is only "Legacy" (§3.7).
+
+## End-to-end meetings against the security frameworks
+
+Checked before the build (SRV-SR-53 … SRV-SR-55); the client's side is its SR-98 … SR-104
+with its evidence E2-01 … E2-35.
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| MST VK.2.2.01 footnote 23, VK.2.5.01 b (documented): "end to end" is questionable where the provider can know the keys; users must know which connections are end to end | The Core issues credentials but never holds a meeting key; members pin each other's keys and compare safety numbers; the meeting is end to end only among its members and says so | `core-frontend::the_signed_in_user_gets_a_member_credential_for_itself`, `core-conf::tests::e2ee::*`; the client's SR-100, SR-103 |
+| NIST IA-2, IA-5 (control titles). IEC 62443-3-3 SR 1.2 (inference). ENS op.acc.5 (inference) | Credentials only for the authenticated address, with proof of possession, seven days | `core-frontend::the_signed_in_user_gets_a_member_credential_for_itself` |
+| NIST SC-12, SC-13 (High, documented). BSI TR-02102-1 §B.1.1 Table B.1 (documented): HKDF. CCN-STIC 807 §2, §6 (documented): Recommended, quantum-resistant mechanisms | Root from the OS random source, composite ML-DSA-87/ECDSA P-384 key by HKDF-SHA384, file mode checked, at most three older keys | `admin::tests::an_e2ee_root_is_new_private_and_random`, `config::tests::e2ee_keys_are_private_roots` |
+| NIST AU-2, AU-9 (control titles). ENS op.exp.8 (inference) | Issued and refused credentials audited and counted; never key or credential | `core-frontend::the_signed_in_user_gets_a_member_credential_for_itself` |
+| NIST AC-3 (control title). RFC 9420 §16.3 (documented): the delivery service orders and routes | Only admitted focus endpoints, one member endpoint per user, one commit per epoch, removal on leaving | `core-conf::tests::e2ee::the_focus_delivers_the_group_and_removes_who_leaves`, `core-conf::tests::e2ee::a_users_newer_endpoint_replaces_the_older_one` |
+| NIST SI-10, SC-5 (High, documented). IEC 62443-3-3 SR 3.5, SR 7.1 (inference) | Messages at most 960 KiB, decoded by the bounded wire format, 32 members | `core-conf::tests::e2ee::the_focus_delivers_the_group_and_removes_who_leaves`; fuzz target `conf` |
+| draft-ietf-avtcore-rtp-sframe-03 §6 (documented): no plaintext fallback. NIST SC-8(1) (High, documented) | SFrame answered only with the unit; re-offers keep it; SFrame and plain legs never cross | `avmcu::tests::end_to_end_audio_is_forwarded_only_between_members`, `avmcu::tests::sframe_legs_forward_only_among_themselves` |
+| draft-ietf-avtcore-rtp-sframe-03 §9.1, §9.4 (documented): headers hop by hop. ENS mp.com.2, mp.com.3 (documented) | SRTP with Cryptex on every leg (SRV-SR-49, SRV-SR-51) | The SRV-SR-49 tests |
+| NIST CM-7 (High, documented). MST VK.2.2.08 (documented) | `[e2ee] enabled = false` switches it off | `config::tests::e2ee_keys_are_private_roots` |
+| **Gap:** video and shared screens | Not SFrame yet; such meetings are audio only | Named here |
 
 ## Media rules against the security frameworks
 

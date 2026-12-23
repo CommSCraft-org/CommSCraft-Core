@@ -34,6 +34,10 @@
 //! (SRV-SR-31): the "preconfigured" authorization server of [RFC 8898] §1.4.2; the client finds
 //! the provider's endpoints in its metadata ([RFC 8414]). Only when `[oidc]` is configured.
 //!
+//! `e2ee.core_keys` (**inference**, our own member) names the SHA-384 fingerprints of the keys
+//! that sign member credentials of end-to-end meetings (SRV-SR-53), 96 hex digits each, the
+//! current key first: the client takes credentials only under these. Only when `[e2ee]` is on.
+//!
 //! It is public by nature (it is fetched before sign-in): it holds nothing but the endpoint the
 //! operator configured, no version, no user data (SRV-SR-28). The client only accepts endpoints
 //! inside the user's SIP domain.
@@ -126,6 +130,7 @@ pub fn handle(
     websocket: Option<&str>,
     oidc: Option<&Oidc>,
     media: Media,
+    core_keys: &[[u8; 48]],
 ) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return Response::error(405, "method not allowed");
@@ -158,6 +163,14 @@ pub fn handle(
             } }),
         );
     }
+    if let (false, Some(m)) = (core_keys.is_empty(), doc.as_object_mut()) {
+        let hex: Vec<String> = core_keys
+            .iter()
+            .take(4)
+            .map(|k| k.iter().map(|b| format!("{b:02x}")).collect())
+            .collect();
+        m.insert("e2ee".into(), serde_json::json!({ "core_keys": hex }));
+    }
     let mut r = Response::new(200, "application/json", doc.to_string());
     // Cached for an hour, like other discovery answers; changes are rare.
     r.headers.push(("Cache-Control", "max-age=3600".into()));
@@ -186,6 +199,7 @@ mod tests {
             Some("wss://pool.contoso.test:8445/sip"),
             None,
             Media::default(),
+            &[],
         );
         assert_eq!((r.status, r.content_type), (200, "application/json"));
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
@@ -194,7 +208,7 @@ mod tests {
             serde_json::json!({"version": 1, "sip": {"websocket": "wss://pool.contoso.test:8445/sip"}})
         );
         assert_eq!(
-            handle(&req("GET", PATH), None, None, Media::default()).status,
+            handle(&req("GET", PATH), None, None, Media::default(), &[]).status,
             404
         );
         assert_eq!(
@@ -202,7 +216,8 @@ mod tests {
                 &req("POST", PATH),
                 Some("wss://a.contoso.test/sip"),
                 None,
-                Media::default()
+                Media::default(),
+                &[],
             )
             .status,
             405
@@ -224,6 +239,7 @@ mod tests {
             Some("wss://pool.contoso.test/sip"),
             Some(&o),
             Media::default(),
+            &[],
         );
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
@@ -247,6 +263,7 @@ mod tests {
                     turn_rfc8656,
                     ..Media::default()
                 },
+                &[],
             );
             serde_json::from_slice(&r.body).unwrap()
         };
@@ -277,6 +294,7 @@ mod tests {
                     srtp_gcm,
                     ..Media::default()
                 },
+                &[],
             );
             serde_json::from_slice(&r.body).unwrap()
         };
@@ -296,6 +314,7 @@ mod tests {
                     sfu,
                     ..Media::default()
                 },
+                &[],
             );
             serde_json::from_slice(&r.body).unwrap()
         };
@@ -321,5 +340,27 @@ mod tests {
         ] {
             assert!(check_url(bad).is_err(), "{bad}");
         }
+    }
+
+    /// SRV-SR-53: the fingerprints of the Core keys, in hex, only when end-to-end meetings
+    /// are on; the client's parser takes them.
+    #[test]
+    fn names_the_core_keys_of_end_to_end_meetings() {
+        let get = |keys: &[[u8; 48]]| {
+            let r = handle(
+                &req("GET", PATH),
+                Some("wss://pool.contoso.test/sip"),
+                None,
+                Media::default(),
+                keys,
+            );
+            serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()
+        };
+        assert!(get(&[]).get("e2ee").is_none());
+        let v = get(&[[0xab; 48], [0x01; 48]]);
+        assert_eq!(
+            v["e2ee"]["core_keys"],
+            serde_json::json!(["ab".repeat(48), "01".repeat(48)])
+        );
     }
 }

@@ -1868,3 +1868,176 @@ fn the_sender_identity_comes_from_the_authenticated_user_only() {
         "{roster}"
     );
 }
+
+// ----- end-to-end meetings (SRV-SR-54) ------------------------------------------------------
+
+mod e2ee {
+    use super::*;
+    use commscraft_e2ee::wire::{DsMessage, DS_TYPE};
+
+    fn ds(
+        e: &mut Conferencing,
+        aor: &str,
+        epid: &str,
+        call: &str,
+        tag: &str,
+        m: &DsMessage,
+    ) -> Vec<Out> {
+        ds_raw(e, aor, epid, call, tag, m.encode())
+    }
+
+    fn ds_raw(
+        e: &mut Conferencing,
+        aor: &str,
+        epid: &str,
+        call: &str,
+        tag: &str,
+        body: Vec<u8>,
+    ) -> Vec<Out> {
+        let mut m = request("INFO", &focus(e), aor, call, Some(tag));
+        m.push_header("Content-Type", DS_TYPE);
+        m.body = body;
+        let t = e.target(&focus(e)).unwrap();
+        e.on_request(&t, &m, &who(aor, epid), NOW, &mut Lcg(9))
+    }
+
+    /// The delivery-service messages for `aor`, each an INFO in its focus dialog.
+    fn got(out: &[Out], aor: &str, call: &str) -> Vec<DsMessage> {
+        sends_to(out, aor)
+            .into_iter()
+            .filter(|m| m.method() == Some("INFO") && m.call_id().unwrap() == Some(call))
+            .map(|m| {
+                assert!(m.header_values("Content-Type").any(|v| v == DS_TYPE));
+                DsMessage::decode(&m.body).unwrap()
+            })
+            .collect()
+    }
+
+    /// Off without credentials at the node; on, the first member creates the group, a second
+    /// is added by the committer and welcomed, a hostile message and another endpoint's
+    /// commit are refused, and whoever leaves the focus is removed from the group.
+    #[test]
+    fn the_focus_delivers_the_group_and_removes_who_leaves() {
+        let mut e = engine();
+        create_plain(&mut e);
+        let ta = joined(&mut e, ALICE, "ea", "ca");
+        let join = |n: u8| DsMessage::Join {
+            key_package: vec![n; 8],
+        };
+        assert_eq!(status(&ds(&mut e, ALICE, "ea", "ca", &ta, &join(1))), 488);
+        e.enable_e2ee();
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
+        assert_eq!(status(&out), 200);
+        assert_eq!(got(&out, ALICE, "ca"), vec![DsMessage::Create]);
+        let out = ds(
+            &mut e,
+            ALICE,
+            "ea",
+            "ca",
+            &ta,
+            &DsMessage::Created { epoch: 0 },
+        );
+        assert_eq!(status(&out), 200);
+        assert!(got(&out, ALICE, "ca").is_empty());
+        // Bob joins: the committer gets his KeyPackage, he waits.
+        let tb = joined(&mut e, BOB, "eb", "cb");
+        let out = ds(&mut e, BOB, "eb", "cb", &tb, &join(2));
+        assert_eq!(got(&out, BOB, "cb"), vec![DsMessage::Wait]);
+        assert_eq!(
+            got(&out, ALICE, "ca"),
+            vec![DsMessage::Add {
+                members: vec![BOB.into()],
+                key_packages: vec![vec![2; 8]],
+            }]
+        );
+        let commit = DsMessage::Commit {
+            epoch: 0,
+            commit: vec![3; 4],
+            added: vec![BOB.into()],
+            removed: vec![],
+            welcome: vec![4; 4],
+        };
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &commit);
+        assert_eq!(
+            got(&out, ALICE, "ca"),
+            vec![DsMessage::Accepted { epoch: 1 }]
+        );
+        assert_eq!(
+            got(&out, BOB, "cb"),
+            vec![DsMessage::Welcome {
+                welcome: vec![4; 4]
+            }]
+        );
+        // Not a message for the service, and not a message at all.
+        assert_eq!(
+            status(&ds(&mut e, BOB, "eb", "cb", &tb, &DsMessage::Committer)),
+            400
+        );
+        assert_eq!(
+            status(&ds_raw(&mut e, BOB, "eb", "cb", &tb, vec![0xff; 9])),
+            400
+        );
+        // Bob's second endpoint is not the member: it may only join (and then replace).
+        let tb2 = joined(&mut e, BOB, "eb2", "cb2");
+        let stale = DsMessage::Commit {
+            epoch: 1,
+            commit: vec![5],
+            added: vec![],
+            removed: vec![],
+            welcome: vec![],
+        };
+        assert_eq!(status(&ds(&mut e, BOB, "eb2", "cb2", &tb2, &stale)), 403);
+        // Bob's first endpoint goes: the committer removes him.
+        let out = e.endpoint_gone(BOB, "eb", NOW, &mut Lcg(3));
+        assert_eq!(
+            got(&out, ALICE, "ca"),
+            vec![DsMessage::Remove {
+                members: vec![BOB.into()]
+            }]
+        );
+        assert!(got(&out, BOB, "cb2").is_empty());
+    }
+
+    /// Another endpoint of the same user joining replaces the first in the group.
+    #[test]
+    fn a_users_newer_endpoint_replaces_the_older_one() {
+        let mut e = engine();
+        e.enable_e2ee();
+        create_plain(&mut e);
+        let ta = joined(&mut e, ALICE, "ea", "ca");
+        let join = |n: u8| DsMessage::Join {
+            key_package: vec![n; 8],
+        };
+        ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
+        ds(
+            &mut e,
+            ALICE,
+            "ea",
+            "ca",
+            &ta,
+            &DsMessage::Created { epoch: 0 },
+        );
+        let tb = joined(&mut e, BOB, "eb", "cb");
+        ds(&mut e, BOB, "eb", "cb", &tb, &join(2));
+        let commit = DsMessage::Commit {
+            epoch: 0,
+            commit: vec![3],
+            added: vec![BOB.into()],
+            removed: vec![],
+            welcome: vec![4],
+        };
+        ds(&mut e, ALICE, "ea", "ca", &ta, &commit);
+        let tb2 = joined(&mut e, BOB, "eb2", "cb2");
+        let out = ds(&mut e, BOB, "eb2", "cb2", &tb2, &join(5));
+        let alice = got(&out, ALICE, "ca");
+        assert!(alice.contains(&DsMessage::Remove {
+            members: vec![BOB.into()]
+        }));
+        assert!(alice.contains(&DsMessage::Add {
+            members: vec![BOB.into()],
+            key_packages: vec![vec![5; 8]],
+        }));
+        assert!(got(&out, BOB, "cb").is_empty());
+        assert_eq!(got(&out, BOB, "cb2"), vec![DsMessage::Wait]);
+    }
+}

@@ -165,6 +165,8 @@ struct Site {
     meet: commscraft_core_web::meet::Config,
     /// The identity provider the front ends name (SRV-SR-31), for `/.well-known/commscraft`.
     idp: RwLock<Option<commscraft_core_web::wellknown::Oidc>>,
+    /// The Core keys the front ends announced (SRV-SR-53).
+    core_keys: RwLock<Vec<[u8; 48]>>,
     /// `[media] dtls_srtp`, for `/.well-known/commscraft` (SRV-SR-32).
     dtls_srtp: bool,
     /// `[media] srtp_gcm` (SRV-SR-50).
@@ -204,6 +206,7 @@ pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
             domains: cfg.domains(),
         },
         idp: RwLock::new(None),
+        core_keys: RwLock::new(Vec::new()),
         dtls_srtp: cfg.media.dtls_srtp,
         srtp_gcm: cfg.media.srtp_gcm,
         turn_rfc8656: cfg.media.turn_rfc8656,
@@ -315,6 +318,7 @@ async fn external_connection(
                                 turn_rfc8656: site.turn_rfc8656,
                                 sfu: site.sfu,
                             },
+                            &site.core_keys.read().map(|k| k.clone()).unwrap_or_default(),
                         )
                     }
                     Some(r) if commscraft_core_web::meet::is_service(&r) => {
@@ -712,6 +716,11 @@ async fn tunnel(
                     *s = idp;
                 }
             }
+            Frame::CoreKeys { fingerprints } => {
+                if let Ok(mut s) = site.core_keys.write() {
+                    *s = fingerprints;
+                }
+            }
             Frame::Ping => {
                 let _ = out.try_send(Frame::Pong);
             }
@@ -873,6 +882,8 @@ pub struct LinkContext {
     pub oidc: Option<Arc<crate::oidc::Verifier>>,
     /// The identity provider named to the edges' clients.
     pub idp: Option<Idp>,
+    /// The Core keys of end-to-end meetings named to the edges' clients (SRV-SR-53).
+    pub core_keys: Vec<[u8; 48]>,
 }
 
 /// Starts one link per configured edge; each reconnects on its own.
@@ -1050,6 +1061,10 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
     if out.send(Frame::Announce { idp }).await.is_err() {
         return "closed".into();
     }
+    let fingerprints = ctx.core_keys.clone();
+    if out.send(Frame::CoreKeys { fingerprints }).await.is_err() {
+        return "closed".into();
+    }
     let (ended_tx, mut ended) = mpsc::channel::<u64>(QUEUE);
     // SRV-SR-43: connections whose proof the store is asked about, and the answers.
     let mut claiming: HashSet<u64> = HashSet::new();
@@ -1155,6 +1170,7 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                     Frame::Pong => {}
                     Frame::Hello { .. }
                     | Frame::Announce { .. }
+                    | Frame::CoreKeys { .. }
                     | Frame::Accept { .. }
                     | Frame::Refuse { .. } => break "the edge sent a frame only a front end sends".to_string(),
                 }
