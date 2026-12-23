@@ -6,8 +6,8 @@
 //! join, then answers to our INFOs, timers and the endpoint going away.
 #![no_main]
 use commscraft_sip_msg::Message;
-use commscraft_srv_auth::Random;
-use commscraft_srv_conf::{
+use commscraft_core_auth::Random;
+use commscraft_core_conf::{
     AvMedia, Behavior, ChatRecord, Config, Conferencing, MeetingRecord, Out, Persist, Requester,
     RoomRecord,
 };

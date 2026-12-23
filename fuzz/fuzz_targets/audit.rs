@@ -2,7 +2,7 @@
 #![no_main]
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     if let Ok(text) = std::str::from_utf8(data) {
-        let _ = commscraft_srv_audit::verify(text.lines());
-        let _ = commscraft_srv_audit::parse_state(text);
+        let _ = commscraft_core_audit::verify(text.lines());
+        let _ = commscraft_core_audit::parse_state(text);
     }
 });

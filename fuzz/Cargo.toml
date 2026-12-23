@@ -1,7 +1,7 @@
 # Coverage-guided fuzzing of the server's parsers and state machines (SRV-SR-05). Not a
 # workspace member; run with cargo-fuzz on a nightly toolchain: tools/fuzz.sh.
 [package]
-name = "commscraft-server-fuzz"
+name = "commscraft-core-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -17,21 +17,21 @@ libfuzzer-sys = "0.4.13"
 commscraft-sip-msg = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.8" }
 commscraft-sipae = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.8" }
 commscraft-conf = { git = "https://github.com/NelvinBHV/CommSCraft", tag = "v1.9.8" }
-commscraft-srv-auth = { path = "../crates/srv-auth" }
-commscraft-srv-core = { path = "../crates/srv-core" }
-commscraft-srv-presence = { path = "../crates/srv-presence" }
-commscraft-srv-ldap = { path = "../crates/srv-ldap" }
-commscraft-srv-store = { path = "../crates/srv-store" }
-commscraft-srv-certprov = { path = "../crates/srv-certprov" }
-commscraft-srv-ntlm = { path = "../crates/srv-ntlm" }
-commscraft-srv-tlsdsk = { path = "../crates/srv-tlsdsk" }
-commscraft-srv-web = { path = "../crates/srv-web" }
-commscraft-srv-audit = { path = "../crates/srv-audit" }
-commscraft-srv-cluster = { path = "../crates/srv-cluster" }
-commscraft-srv-conf = { path = "../crates/srv-conf" }
-commscraft-srv-relay = { path = "../crates/srv-relay" }
-commscraft-srv-edge = { path = "../crates/srv-edge" }
-commscraft-srv-token = { path = "../crates/srv-token" }
+commscraft-core-auth = { path = "../crates/core-auth" }
+commscraft-core-frontend = { path = "../crates/core-frontend" }
+commscraft-core-presence = { path = "../crates/core-presence" }
+commscraft-core-ldap = { path = "../crates/core-ldap" }
+commscraft-core-store = { path = "../crates/core-store" }
+commscraft-core-certprov = { path = "../crates/core-certprov" }
+commscraft-core-ntlm = { path = "../crates/core-ntlm" }
+commscraft-core-tlsdsk = { path = "../crates/core-tlsdsk" }
+commscraft-core-web = { path = "../crates/core-web" }
+commscraft-core-audit = { path = "../crates/core-audit" }
+commscraft-core-cluster = { path = "../crates/core-cluster" }
+commscraft-core-conf = { path = "../crates/core-conf" }
+commscraft-core-relay = { path = "../crates/core-relay" }
+commscraft-core-edge = { path = "../crates/core-edge" }
+commscraft-core-token = { path = "../crates/core-token" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 zeroize = "1"

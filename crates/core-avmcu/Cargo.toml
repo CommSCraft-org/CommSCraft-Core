@@ -1,0 +1,13 @@
+[package]
+name = "commscraft-core-avmcu"
+description = "A/V MCU media: the audio mixer of a conference (sans-I/O)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

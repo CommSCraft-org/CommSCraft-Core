@@ -1,6 +1,6 @@
 [package]
 name = "commscraft-loadgen"
-description = "Load generator: many CommSCraft client sessions (the client's own engine) against a CommsCraft Server"
+description = "Load generator: many CommSCraft client sessions (the client's own engine) against a CommSCraft Core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

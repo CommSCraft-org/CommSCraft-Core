@@ -1,9 +1,9 @@
 //! MS-DLX requests from the network: SOAP body and headers through `begin` and `handle`, against
 //! a small fixed address book (the first byte selects the action).
 #![no_main]
-use commscraft_srv_store::{AddressBook, Group, Person};
-use commscraft_srv_web::dlx::{self, Index};
-use commscraft_srv_web::Request;
+use commscraft_core_store::{AddressBook, Group, Person};
+use commscraft_core_web::dlx::{self, Index};
+use commscraft_core_web::Request;
 use std::sync::OnceLock;
 
 static INDEX: OnceLock<Index> = OnceLock::new();

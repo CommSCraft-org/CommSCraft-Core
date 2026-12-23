@@ -1,4 +1,4 @@
-# CommsCraft Server
+# CommSCraft Core
 
 A server for the [CommSCraft](https://github.com/NelvinBHV/CommSCraft) client, in Rust. It is not
 a rebuild of Skype for Business Server: where current best practice or web technology is more

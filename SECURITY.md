@@ -7,13 +7,13 @@ the newest release; please update before reporting.
 
 | Version | Supported |
 |---|---|
-| `main` and the newest release ([releases](https://github.com/NelvinBHV/CommSCraft-Server/releases)) | yes |
+| `main` and the newest release ([releases](https://github.com/CommSCraft-org/CommSCraft-Core/releases)) | yes |
 | every older release | no |
 
 ## Reporting a vulnerability
 
 Please report vulnerabilities **privately** through GitHub's private vulnerability reporting:
-[Report a vulnerability](https://github.com/NelvinBHV/CommSCraft-Server/security/advisories/new)
+[Report a vulnerability](https://github.com/CommSCraft-org/CommSCraft-Core/security/advisories/new)
 (also under *Security › Advisories* of the repository). Do not open a public issue, pull request
 or discussion for a vulnerability.
 
@@ -50,9 +50,9 @@ Sigstore keyless signing, and covered by a GitHub build provenance attestation:
 
 ```
 cosign verify-blob --bundle FILE.sigstore.json \
-  --certificate-identity https://github.com/NelvinBHV/CommSCraft-Server/.github/workflows/supply-chain.yml@refs/tags/vX.Y.Z \
+  --certificate-identity https://github.com/CommSCraft-org/CommSCraft-Core/.github/workflows/supply-chain.yml@refs/tags/vX.Y.Z \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com FILE
-gh attestation verify FILE --repo NelvinBHV/CommSCraft-Server
+gh attestation verify FILE --repo CommSCraft-org/CommSCraft-Core
 ```
 
 How the server is built to be secure is described in [`docs/security.md`](docs/security.md).

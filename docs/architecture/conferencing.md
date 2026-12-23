@@ -1,6 +1,6 @@
 # Conferencing (P4: group chat, across nodes, lobby and presenter commands, scheduled meetings)
 
-Crate `crates/srv-conf` (sans-I/O): focus factory, focus with roster, IM MCU. The core hands it
+Crate `crates/core-conf` (sans-I/O): focus factory, focus with roster, IM MCU. The core hands it
 every authenticated request whose Request-URI is a conference URI of our domains and signs what
 comes back (responses with the requester's SA, requests with the SA of the receiving endpoint).
 
@@ -134,7 +134,7 @@ comes back (responses with the requester's SA, requests with the SA of the recei
 
 ## A/V MCU (P5: conference audio and video)
 
-Signalling in `crates/srv-conf` (`av.rs`), the mixer in `crates/srv-avmcu` (sans-I/O), the
+Signalling in `crates/core-conf` (`av.rs`), the mixer in `crates/core-avmcu` (sans-I/O), the
 media in the program (`avmcu.rs`: per leg the CommSCraft client's call media, one thread).
 
 | What | Source |
@@ -194,7 +194,7 @@ Design (inference unless cited):
   leg's keys and Cryptex; its own stream carries the mix of the legs without the terms. The
   client decodes each source on its own and mixes locally – the base for volume per
   participant and speaker attribution. Choice of speakers: running loudness from the RFC 6464
-  levels, a margin against flapping, muted legs never (inference, `srv-avmcu::sfu`). The
+  levels, a margin against flapping, muted legs never (inference, `core-avmcu::sfu`). The
   roster's `main-audio` carries the leg's SSRC as `src-id` ([RFC 4575] §5.8.4) once the MCU
   has authenticated a packet under it, so the client can name each source and give it a volume
   of its own. Video: with the terms on the main video line too, a receiver names up to three

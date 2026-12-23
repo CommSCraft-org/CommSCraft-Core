@@ -1,9 +1,9 @@
 # Persistent chat (P4)
 
 Chat rooms that keep their messages, for the CommSCraft client's function 20 and every client
-that speaks [MS-XCCOSIP]. Code: `crates/srv-conf/src/pchat.rs` (sans-I/O),
-`crates/srv-store/src/chat.rs` (rooms, sealed chats), `apps/commscraft-server/src/meetings.rs`
-(writer, loader, retention), admin API `crates/srv-web/src/admin.rs`.
+that speaks [MS-XCCOSIP]. Code: `crates/core-conf/src/pchat.rs` (sans-I/O),
+`crates/core-store/src/chat.rs` (rooms, sealed chats), `apps/commscraft-core/src/meetings.rs`
+(writer, loader, retention), admin API `crates/core-web/src/admin.rs`.
 
 ## Sources
 

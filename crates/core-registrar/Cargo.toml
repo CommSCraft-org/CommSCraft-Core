@@ -1,0 +1,15 @@
+[package]
+name = "commscraft-core-registrar"
+description = "SIP registrar for CommSCraft clients: REGISTER, bindings, GRUU, expiry (MS-SIPREGE, MS-SIPRE)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-sip-msg = { workspace = true }
+commscraft-core-auth = { path = "../core-auth" }
+
+[lints]
+workspace = true

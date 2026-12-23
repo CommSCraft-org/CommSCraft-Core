@@ -1,6 +1,0 @@
-apiVersion: v2
-name: commscraft-server
-description: CommsCraft server – SIP front-end nodes (StatefulSet) with cluster membership
-type: application
-version: 0.1.0
-appVersion: "0.1.0"

@@ -1,4 +1,4 @@
-# CommsCraft Server configuration (example). Check with: commscraft-server --check-config <file>
+# CommSCraft Core configuration (example). Check with: commscraft-core --check-config <file>
 
 # What this node does; a node opens only the listeners of its roles (see deploy/README.md,
 # "Roles and network zones"). Without roles: a front end with what the sections configure.
@@ -7,8 +7,8 @@
 [server]
 fqdn = "pool01.example.org"          # TLS certificate name; Kerberos service principal sip/<fqdn>
 listen = "0.0.0.0:5061"              # SIP over TLS only
-certificate = "/etc/commscraft-server/tls/server.pem"   # certificate + intermediates
-private_key = "/etc/commscraft-server/tls/server.key"   # mode 0600, owner commscraft
+certificate = "/etc/commscraft-core/tls/server.pem"   # certificate + intermediates
+private_key = "/etc/commscraft-core/tls/server.key"   # mode 0600, owner commscraft
 domains = ["example.org"]            # SIP domains served
 # realm = "SIP Communications Service"
 
@@ -34,14 +34,14 @@ max_unauthenticated_per_source = 64   # … per IPv4 address or IPv6 /64
 # max_video = "hd720p"               # hd720p, vga or cif
 
 [store]                              # persistent data; exactly one of sqlite / postgres
-sqlite = "/var/lib/commscraft-server/store.db"
+sqlite = "/var/lib/commscraft-core/store.db"
 # postgres = "host=/run/postgresql dbname=commscraft user=commscraft"   # Unix socket
 # postgres = "host=db.example.org dbname=commscraft user=commscraft"    # TCP: always TLS
 # postgres = "host=db1.example.org,db2.example.org,db3.example.org dbname=commscraft user=commscraft"
 #                                                     # HA: every host; the primary is found
-# ca = "/etc/commscraft-server/tls/db-ca.pem"                             # needed for TCP
-# certificate = "/etc/commscraft-server/tls/db-client.pem"   # TCP: sign in with this certificate
-# private_key = "/etc/commscraft-server/tls/db-client.key"   #   (pg_hba "cert", CN = user); no
+# ca = "/etc/commscraft-core/tls/db-ca.pem"                             # needed for TCP
+# certificate = "/etc/commscraft-core/tls/db-client.pem"   # TCP: sign in with this certificate
+# private_key = "/etc/commscraft-core/tls/db-client.key"   #   (pg_hba "cert", CN = user); no
 #                                                     # password in the string (refused)
 # directory_poll_seconds = 10     # SRV-SR-34: a disabled user's sessions end on every node
 #                                 #   within this (plus one load), also without the cluster
@@ -50,7 +50,7 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # Admin API: HTTPS with mutual TLS, own port, management network only (SRV-SR-11).
 # [admin]
 # listen = "127.0.0.1:8443"
-# client_ca = "/etc/commscraft-server/tls/admin-ca.pem"   # issues the admin certificates
+# client_ca = "/etc/commscraft-core/tls/admin-ca.pem"   # issues the admin certificates
 # [[admin.admins]]
 # name = "ops"
 # fingerprint = "<sha256 of the admin certificate, hex>"  # openssl x509 -in a.pem -outform der | sha256sum
@@ -72,8 +72,8 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # [websocket]
 # listen = "0.0.0.0:8445"
 # path = "/sip"
-# certificate = "/etc/commscraft-server/ws.pem"
-# private_key = "/etc/commscraft-server/ws-key.pem"
+# certificate = "/etc/commscraft-core/ws.pem"
+# private_key = "/etc/commscraft-core/ws-key.pem"
 # public_url = "wss://sip.contoso.test/sip"   # named in /.well-known/commscraft; default from
 #                                              # server.fqdn, the listen port and the path. The
 #                                              # client fetches https://<SIP domain>/.well-known/
@@ -100,8 +100,8 @@ sqlite = "/var/lib/commscraft-server/store.db"
 
 # [autodiscover]
 # listen = "0.0.0.0:443"
-# certificate = "/etc/commscraft-server/tls/web.pem"     # default: the SIP certificate
-# private_key = "/etc/commscraft-server/tls/web.key"
+# certificate = "/etc/commscraft-core/tls/web.pem"     # default: the SIP certificate
+# private_key = "/etc/commscraft-core/tls/web.key"
 # web_host = "pool01.example.org"                         # default: server.fqdn
 # web_port = 443               # port clients reach (behind a load balancer); default: listen
 # access_location = "internal"                            # internal or external
@@ -113,8 +113,8 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # [autodiscover] listener; the keytab also needs HTTP/<web_host>). Users get a certificate of
 # this CA (RSA >= 3000 bits) after Kerberos; the TLS-DSK handshake trusts only this CA.
 # [tls_dsk]
-# user_ca_certificate = "/etc/commscraft-server/tls/user-ca.pem"
-# user_ca_key = "/etc/commscraft-server/tls/user-ca.key"    # 0600, commscraft
+# user_ca_certificate = "/etc/commscraft-core/tls/user-ca.pem"
+# user_ca_key = "/etc/commscraft-core/tls/user-ca.key"    # 0600, commscraft
 # validity_days = 180
 
 # Address book import from Microsoft AD or Samba AD (DLX/ABS read it; needs [store]).
@@ -122,7 +122,7 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # keytab (the unit sets KRB5_CLIENT_KTNAME); no password. Check with --check-ldap <file>.
 # [ldap]
 # url = "ldaps://dc01.example.org"                         # or ldap://… (StartTLS)
-# ca = "/etc/commscraft-server/directory-ca.pem"
+# ca = "/etc/commscraft-core/directory-ca.pem"
 # principal = "sip/pool01.example.org@EXAMPLE.ORG"         # the account's UPN in the keytab
 # base = "DC=example,DC=org"
 # sip_attribute = "msRTCSIP-PrimaryUserAddress"            # or mail, or sAMAccountName + sip_domain
@@ -138,7 +138,7 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # netbios_domain = "EXAMPLE"
 # [[ntlm_test_mode.users]]
 # user = "ntlmtest"
-# password_file = "/etc/commscraft-server/ntlmtest.pw"    # 0600 (0440 as Kubernetes secret)
+# password_file = "/etc/commscraft-core/ntlmtest.pw"    # 0600 (0440 as Kubernetes secret)
 # principal = "ntlmtest@EXAMPLE.ORG"
 
 # Several front-end nodes (SRV-SR-21). Node certificates come from a CA used only for the
@@ -147,9 +147,9 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # [cluster]
 # node = "fe01"
 # listen = "0.0.0.0:5070"
-# ca = "/etc/commscraft-server/tls/cluster-ca.pem"
-# certificate = "/etc/commscraft-server/tls/cluster-node.pem"
-# private_key = "/etc/commscraft-server/tls/cluster-node.key"
+# ca = "/etc/commscraft-core/tls/cluster-ca.pem"
+# certificate = "/etc/commscraft-core/tls/cluster-node.pem"
+# private_key = "/etc/commscraft-core/tls/cluster-node.key"
 # heartbeat = 1                                            # seconds
 # down_after = 5                                           # seconds without a frame
 # hand_over_per_second = 20                                # users moved to their home node
@@ -169,7 +169,7 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # and keep it out of the database backups (without it the stored chats cannot be read).
 # Rooms are made with the admin API (role "chat").
 # [persistent_chat]
-# key_file = "/etc/commscraft-server/chat.key"            # 0600 (0440 as Kubernetes secret)
+# key_file = "/etc/commscraft-core/chat.key"            # 0600 (0440 as Kubernetes secret)
 # retention_days = 365                                     # none: chats are kept
 # display_name = "Example Persistent Chat"
 
@@ -177,8 +177,8 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # the front end. secret_file: 256 bits (32 bytes or 64 hex digits, e.g.
 # `openssl rand -hex 32`), 0600 (0440 as Kubernetes secret), the same on every node and relay.
 # [relay]
-# secret_file = "/etc/commscraft-server/relay.key"
-# previous_secret_file = "/etc/commscraft-server/relay-old.key"   # during a rotation only
+# secret_file = "/etc/commscraft-core/relay.key"
+# previous_secret_file = "/etc/commscraft-core/relay-old.key"   # during a rotation only
 # address = "192.0.2.10"           # the relay's address
 # address6 = "2001:db8::10"        # IPv6 relay addresses too (MS-Version 4 clients), on this host
 # host = "relay.example.org"       # its DNS name (default: the address)
@@ -218,13 +218,13 @@ sip = "sip:alice@example.org"
 # listen = "0.0.0.0:443"                       # SIP over secure WebSocket from outside
 # path = "/sip"
 # tunnel_listen = "0.0.0.0:5072"               # open only towards the front ends
-# tunnel_ca = "/etc/commscraft-server/tls/frontend-ca.pem"   # CA of the front ends' client certificates
+# tunnel_ca = "/etc/commscraft-core/tls/frontend-ca.pem"   # CA of the front ends' client certificates
 # max_per_source = 32
 # public_url = "wss://sip.example.org/sip"    # what /.well-known/commscraft names; default from fqdn
 
 # On each front end: the tunnels to the edges (opened from inside only).
 # [edge_link]
 # edges = ["edge1.example.org:5072"]
-# ca = "/etc/commscraft-server/tls/edge-ca.pem"
-# certificate = "/etc/commscraft-server/tls/frontend-client.pem"
-# private_key = "/etc/commscraft-server/tls/frontend-client.key"
+# ca = "/etc/commscraft-core/tls/edge-ca.pem"
+# certificate = "/etc/commscraft-core/tls/frontend-client.pem"
+# private_key = "/etc/commscraft-core/tls/frontend-client.key"

@@ -1,0 +1,25 @@
+[package]
+name = "commscraft-core-relay"
+description = "Media relay for CommSCraft clients: the Media Relay Authentication Service (MS-AVEDGEA), its tokens and the TURN relay (MS-TURN)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-sip-msg = { workspace = true }
+commscraft-stun = { workspace = true }
+commscraft-sipae = { workspace = true }
+commscraft-xml = { workspace = true }
+hmac = "0.13.0"
+sha2 = "0.11.3"
+subtle = "2.6.1"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+commscraft-turn = { workspace = true }
+commscraft-avedgea = { workspace = true }
+
+[lints]
+workspace = true

@@ -4,13 +4,13 @@
 # pinned by tag and commit in Cargo.lock), are vendored into the build context beforehand, so
 # compiling needs no network and runs --locked (base image packages and cargo-auditable still come
 # from their registries). Usage, as root (podman or docker):
-#   tools/image.sh [tag]        default tag: commscraft-server:<version>
+#   tools/image.sh [tag]        default tag: commscraft-core:<version>
 # The build context goes to a fresh directory under /var/tmp and is removed afterwards.
 set -eu
 HERE=$(cd "$(dirname "$0")/.." && pwd -P)
 G="git -c safe.directory=*"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/Cargo.toml" | head -1)
-TAG=${1:-commscraft-server:$VERSION}
+TAG=${1:-commscraft-core:$VERSION}
 ENGINE=${ENGINE:-$(command -v podman || command -v docker)}
 # The client commit the server is built against (Cargo.lock: git+…?tag=vX#<commit>).
 CLIENT_REVISION=$(sed -n 's/^source = "git+https:\/\/github.com\/NelvinBHV\/CommSCraft?tag=[^#]*#\([0-9a-f]*\)"$/\1/p' "$HERE/Cargo.lock" | head -1)

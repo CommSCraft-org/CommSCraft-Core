@@ -1,8 +1,8 @@
 //! TLS records from `gssapi-data` into the server's TLS-DSK handshake (rustls adapter); the
 //! input is split at `\0` into round trips. Also the certificate-to-principal reader.
 #![no_main]
-use commscraft_srv_auth::TlsDskAcceptor;
-use commscraft_srv_tlsdsk::{identity, RustlsTlsDsk};
+use commscraft_core_auth::TlsDskAcceptor;
+use commscraft_core_tlsdsk::{identity, RustlsTlsDsk};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::sync::{Mutex, OnceLock};
 

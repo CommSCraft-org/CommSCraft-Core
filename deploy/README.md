@@ -4,23 +4,23 @@ Files in this folder:
 
 | File | Purpose |
 |---|---|
-| `commscraft-server.service` | systemd unit: unprivileged user `commscraft`, read-only system, only `CAP_NET_BIND_SERVICE` (Autodiscover on 443), syscall filter |
-| `config.example.toml` | configuration; check it with `commscraft-server --check-config FILE` |
+| `commscraft-core.service` | systemd unit: unprivileged user `commscraft`, read-only system, only `CAP_NET_BIND_SERVICE` (Autodiscover on 443), syscall filter |
+| `config.example.toml` | configuration; check it with `commscraft-core --check-config FILE` |
 | `krb5.conf.example` | Kerberos with AES enctypes only (`docs/bsi/krypto-abgleich.md`) |
 | `check-tls.sh` | live check of the TLS profile (SRV-SR-01) |
 
 ## Steps
 
-1. User and folders: system user and group `commscraft`; `/etc/commscraft-server` (0750 root:commscraft).
+1. User and folders: system user and group `commscraft`; `/etc/commscraft-core` (0750 root:commscraft).
 2. Certificate: ECDSA P-384 (or RSA 3072+) key, `serverAuth`, SAN = `fqdn`; key 0600 owned by
    `commscraft`, chain (server first) 0640.
 3. Kerberos: a service account in the directory with the SPN `sip/<fqdn>`, AES only
    (Active Directory: `msDS-SupportedEncryptionTypes` = 24). Export a keytab with AES keys only to
-   `/etc/commscraft-server/server.keytab` (0600, `commscraft`); never copy it anywhere else.
+   `/etc/commscraft-core/server.keytab` (0600, `commscraft`); never copy it anywhere else.
 4. DNS: `_sipinternaltls._tcp.<domain>` SRV → `<fqdn>:5061` (the client's discovery); with
    `[autodiscover]` also `lyncdiscoverinternal.<domain>` (and `lyncdiscover.<domain>`) → the
    server; the certificate then names these hosts too (SAN).
-5. Store: SQLite (the system library; use SQLite 3.54.0 or later, CVE-2026-119375) in `/var/lib/commscraft-server` (the unit's state directory) or PostgreSQL
+5. Store: SQLite (the system library; use SQLite 3.54.0 or later, CVE-2026-119375) in `/var/lib/commscraft-core` (the unit's state directory) or PostgreSQL
    (a Unix socket, or TCP with TLS and `ca`). The schema is created and migrated at start.
    Over TCP the server signs in with a client certificate (`certificate`, `private_key`;
    pg_hba `hostssl commscraft commscraft <net> cert`, certificate CN = database user); on a
@@ -34,7 +34,7 @@ Files in this folder:
    idempotent or one transaction). A single virtual address or a proxy (HAProxy, PgBouncer
    in session mode) in front of the cluster works as well. `tools/pg-ha.sh` starts a
    throwaway primary and standby for the failover test; `cargo run --example pg-writes -p
-   commscraft-srv-store -- SECONDS` measures a failover of a real cluster through the store
+   commscraft-core-store -- SECONDS` measures a failover of a real cluster through the store
    (outages, and that no acknowledged write is lost).
    Measured against a three-node Patroni 4.0 cluster (PostgreSQL 17, etcd over TLS,
    synchronous mode, certificate authentication for replication and the server; one write
@@ -44,7 +44,7 @@ Files in this folder:
    still wrote WAL cannot follow the new timeline and needs `patronictl reinit`; with
    pg_rewind give it a rewind role with its own client certificate.
 6. Install the binary to `/usr/local/bin`, the unit to `/etc/systemd/system`, then
-   `systemctl enable --now commscraft-server`.
+   `systemctl enable --now commscraft-core`.
 7. Check: `check-tls.sh <fqdn> <ca.pem>`; sign in with the CommSCraft client using Kerberos.
 
 ## TLS-DSK (optional)
@@ -106,7 +106,7 @@ account, so no password is configured:
    certificate must name the DC's DNS name in its subjectAltName).
 3. `[ldap] url, ca, principal, base`; without the SfB schema set `sip_attribute = "mail"` or
    `sAMAccountName` with `sip_domain`. Only addresses in `server.domains` are taken.
-4. `commscraft-server --check-ldap /etc/commscraft-server/config.toml` (as `commscraft`, with
+4. `commscraft-core --check-ldap /etc/commscraft-core/config.toml` (as `commscraft`, with
    `KRB5_CLIENT_KTNAME` and `KRB5CCNAME=MEMORY:x` like the unit) prints counts only.
 
 The import runs at start and every `interval` seconds; a failed run keeps the last address book
@@ -153,11 +153,11 @@ database backups, for as long as chats are kept. Rooms are made by an administra
 `chat` role:
 
 ```
-commscraft-server-admin room-put $(uuidgen) example.org "Team" \
+commscraft-core-admin room-put $(uuidgen) example.org "Team" \
     --managers sip:alice@example.org --members sip:bob@example.org,sip:carol@example.org
-commscraft-server-admin room-put $(uuidgen) example.org "Everybody" --open
-commscraft-server-admin rooms
-commscraft-server-admin room-delete <guid>                 # with its chats
+commscraft-core-admin room-put $(uuidgen) example.org "Everybody" --open
+commscraft-core-admin rooms
+commscraft-core-admin room-delete <guid>                 # with its chats
 ```
 
 `--auditorium` lets only managers and presenters write; `--disabled` closes a room without
@@ -170,16 +170,16 @@ Clients behind NAT or firewalls send audio and video through the relay
 (`docs/architecture/media-relay.md`, SRV-SR-24/25).
 
 1. Make the shared secret on the node (it never leaves the nodes; the same file on every
-   front end and relay): `umask 077; openssl rand -hex 32 > /etc/commscraft-server/relay.key;
-   chown commscraft: /etc/commscraft-server/relay.key`.
+   front end and relay): `umask 077; openssl rand -hex 32 > /etc/commscraft-core/relay.key;
+   chown commscraft: /etc/commscraft-core/relay.key`.
 2. Add `[relay]` (see `config.example.toml`): `secret_file`, the relay's `address` (the one
    clients reach) and `host`.
 3. Open UDP `udp_port` (3478) and the relay `ports` (default 49152–65535) towards the clients
    in the firewall; keep management networks in `deny`. With `tcp_port` (e.g. 5349) clients
    whose network blocks UDP reach the relay over TLS (RFC 8656): open that TCP port as well,
    and let the server certificate name the relay's `host`.
-4. After the restart: `sudo -u commscraft commscraft-server --check-relay
-   /etc/commscraft-server/config.toml` must print `relay ok: …`.
+4. After the restart: `sudo -u commscraft commscraft-core --check-relay
+   /etc/commscraft-core/config.toml` must print `relay ok: …`.
 5. Egress in the host firewall as a second layer, independent of the program (SRV-SR-25): the
    relay sends to peers only from its relay `ports`, so drop those packets towards networks
    no client media may reach – management, storage, the database, other servers' service
@@ -206,7 +206,7 @@ Kubernetes/OpenShift: `relay.enabled: true` in the Helm values and a secret with
 (`kubectl create secret generic commscraft-relay --from-file=relay.key`); each pod gets a
 NodePort service with its own UDP ports on the node's IP (`docs/architecture/media-relay.md`).
 Put the cluster's pod and service networks into `relay.deny`. Check a pod with
-`kubectl exec cc-0 -- commscraft-server --check-relay /etc/commscraft-server/config.toml --node cc-0`.
+`kubectl exec cc-0 -- commscraft-core --check-relay /etc/commscraft-core/config.toml --node cc-0`.
 
 Rotation: put the old secret into `previous_secret_file`, the new one into `secret_file`,
 restart; remove the old one after `lifetime_minutes`.
@@ -351,12 +351,12 @@ packages with their RPM database, so scanners such as Trivy, Grype or Clair see 
 shell and no package manager. The programs are built with `cargo auditable`: their Rust
 dependencies are embedded and found by the same scanners. The image runs as any UID in group
 0 (OpenShift `restricted-v2`) with a read-only root file system and no capabilities; the
-only writable place is `/var/lib/commscraft-server` (audit chain, Kerberos replay cache,
+only writable place is `/var/lib/commscraft-core` (audit chain, Kerberos replay cache,
 SQLite). Ports inside are >= 1024: SIP 5061, cluster 5070, web services 8443, admin 9443,
 health 8444. Logs and audit events are JSON lines on stdout (hash-chained), ready for the
 platform's log collection.
 
-**Scanning.** Save the image (`docker save commscraft-server:0.1.0 -o image.tar`) and scan
+**Scanning.** Save the image (`docker save commscraft-core:0.1.0 -o image.tar`) and scan
 the archive, e.g. `grype docker-archive:image.tar` and `trivy image --input image.tar`; both
 see the Red Hat packages and the Rust dependencies of the two programs. `syft
 docker-archive:image.tar -o cyclonedx-json=sbom.cdx.json -o spdx-json=sbom.spdx.json` writes
@@ -374,7 +374,7 @@ password into `deploy/container/secrets/db-password`; in `config.toml` use
 `[store] postgres = "host=/var/run/postgresql dbname=commscraft user=commscraft"`. The
 database has no network listener: only the server container shares its socket volume.
 
-**Helm.** `deploy/helm/commscraft-server` runs the front-end nodes as a StatefulSet: one pod
+**Helm.** `deploy/helm/commscraft-core` runs the front-end nodes as a StatefulSet: one pod
 per entry of `nodes`, the pod name is the node id (`--node $(POD_NAME)` picks it from the one
 configuration the chart generates). Each node gets its own SIP service (LoadBalancer or
 NodePort) for the address in its redirects; Autodiscover and the web services sit behind one
@@ -415,9 +415,9 @@ A new CA instead needs the CA change described under "Cluster" first.
 - the keytab with `krb5.conf`;
 - the
 CA of the database, and for persistent chat the key (`secrets.chatKey`, file `chat.key`,
-mounted at `/etc/commscraft-server/chat`), and for the admin API the CA of the administrators'
+mounted at `/etc/commscraft-core/chat`), and for the admin API the CA of the administrators'
 client certificates (`secrets.adminCa`, file `ca.pem`, mounted at
-`/etc/commscraft-server/admin`; listen on `127.0.0.1` and reach it with `kubectl
+`/etc/commscraft-core/admin`; listen on `127.0.0.1` and reach it with `kubectl
 port-forward`, no service exposes it). A stopping pod drains (SIGTERM) within
 `terminationGracePeriodSeconds` = `drain_seconds` + 30; a rolling update replaces one pod
 at a time. The cluster port is open only between the pods (NetworkPolicy); a
@@ -475,12 +475,12 @@ Raise the open-files limit (`ulimit -n`) above the endpoint count. Results so fa
 
 ## Tool image: fuzzing and SBOM
 
-`docker build -t commscraft-server-fuzz tools/fuzz-image` (nightly, cargo-fuzz, cargo-cyclonedx).
+`docker build -t commscraft-core-fuzz tools/fuzz-image` (nightly, cargo-fuzz, cargo-cyclonedx).
 As root: `tools/fuzz.sh <developer account> [seconds] [targets]` runs every fuzz target
-(SRV-SR-05); `tools/sbom.sh <developer account>` writes `dist/commscraft-server.cdx.json`
+(SRV-SR-05); `tools/sbom.sh <developer account>` writes `dist/commscraft-core.cdx.json`
 (SRV-SR-15).
 
-## Admin API and `commscraft-server-admin`
+## Admin API and `commscraft-core-admin`
 
 The admin API listens on its own port (`[admin] listen`, management network only) and accepts only
 client certificates from `client_ca`; each certificate's SHA-256 fingerprint is mapped to a name
@@ -489,13 +489,13 @@ and roles in the configuration. Example:
 ```
 export COMMSCRAFT_ADMIN_URL=https://pool01.example.org:8443 COMMSCRAFT_ADMIN_CA=ca.pem \
        COMMSCRAFT_ADMIN_CERT=admin.pem COMMSCRAFT_ADMIN_KEY=admin.key
-commscraft-server-admin status
-commscraft-server-admin user-put sip:bob@example.org bob@EXAMPLE.ORG
-commscraft-server-admin users
-commscraft-server-admin user-delete sip:bob@example.org
-commscraft-server-admin metrics        # OpenMetrics text
-commscraft-server-admin oidc-refresh   # role system: fetch the provider's key set now
-commscraft-server-admin oidc-invalidate k1  # role system: never use key k1 (none named: drop all)
+commscraft-core-admin status
+commscraft-core-admin user-put sip:bob@example.org bob@EXAMPLE.ORG
+commscraft-core-admin users
+commscraft-core-admin user-delete sip:bob@example.org
+commscraft-core-admin metrics        # OpenMetrics text
+commscraft-core-admin oidc-refresh   # role system: fetch the provider's key set now
+commscraft-core-admin oidc-invalidate k1  # role system: never use key k1 (none named: drop all)
 # through an SSH tunnel: ssh -L 18443:127.0.0.1:8443 … and add --connect 127.0.0.1:18443
 ```
 
@@ -505,10 +505,10 @@ the same role approves them. The first administrator's request is answered with 
 approval ID:
 
 ```
-commscraft-server-admin user-put sip:bob@example.org bob@EXAMPLE.ORG   # 202 {"approval": "…"}
-commscraft-server-admin approvals                    # what waits, with the request
-commscraft-server-admin approve <id>                 # by another administrator: in effect
-commscraft-server-admin reject <id>                  # by another one, or withdrawn by the first
+commscraft-core-admin user-put sip:bob@example.org bob@EXAMPLE.ORG   # 202 {"approval": "…"}
+commscraft-core-admin approvals                    # what waits, with the request
+commscraft-core-admin approve <id>                 # by another administrator: in effect
+commscraft-core-admin reject <id>                  # by another one, or withdrawn by the first
 ```
 
 Approval by the requester and approval without the role are refused, and so is approval after
@@ -519,13 +519,13 @@ certificate of their own (the server does not start otherwise).
 A change takes effect at the user's next authentication; existing security associations end
 when they expire. Every change and every refused request is in the audit log.
 
-The audit log is written as JSON lines to the journal (`journalctl -u commscraft-server -o cat`).
+The audit log is written as JSON lines to the journal (`journalctl -u commscraft-core -o cat`).
 Its hash chain is anchored in the store every minute (SRV-SR-45). Check a log, also against
 the anchors (this finds a removed end or a rewritten log):
 
 ```
-journalctl -u commscraft-server -o cat | commscraft-server --verify-audit - \
-    --anchors /etc/commscraft-server/config.toml
+journalctl -u commscraft-core -o cat | commscraft-core --verify-audit - \
+    --anchors /etc/commscraft-core/config.toml
 ```
 
 With SQLite the anchors are on the same host. Use PostgreSQL on other hosts, and forward the

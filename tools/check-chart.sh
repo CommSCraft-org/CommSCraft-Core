@@ -4,7 +4,7 @@
 # Fails if the egress policy is missing, lets the pods reach anything by default, or lets media
 # into the denied networks.
 set -eu
-CHART=${1:-$(dirname "$0")/../deploy/helm/commscraft-server}
+CHART=${1:-$(dirname "$0")/../deploy/helm/commscraft-core}
 fail() { echo "check-chart: $*" >&2; exit 1; }
 # The documents of one kind and name from a rendering.
 doc() { awk -v want="name: $2" 'BEGIN{RS="\n---\n"} index($0, "kind: " k) && index($0, want) {print}' k="$1"; }

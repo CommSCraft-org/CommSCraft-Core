@@ -1,0 +1,28 @@
+[package]
+name = "commscraft-core-tlsdsk"
+description = "TLS-DSK server handshake over rustls (MS-SIPAE)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-sipae = { workspace = true }
+commscraft-core-auth = { version = "0.1.0", path = "../core-auth" }
+hmac = "0.13"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+sha2 = "0.11"
+subtle = "2.6.1"
+x509-parser = "0.18.1"
+zeroize = "1.9.2"
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+commscraft-ocauthws = { workspace = true }
+commscraft-register = { workspace = true }
+commscraft-core-certprov = { path = "../core-certprov" }
+commscraft-tlsdsk = { workspace = true }
+rcgen = { version = "0.14.7", default-features = false, features = ["ring", "pem"] }

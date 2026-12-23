@@ -3,8 +3,8 @@
 //! self and category subscriptions, then aggregation and timers on whatever was accepted.
 #![no_main]
 use commscraft_sip_msg::Message;
-use commscraft_srv_auth::Random;
-use commscraft_srv_presence::{self as p, Config, Endpoint, Presence};
+use commscraft_core_auth::Random;
+use commscraft_core_presence::{self as p, Config, Endpoint, Presence};
 
 struct Lcg(u32);
 

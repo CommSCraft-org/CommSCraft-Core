@@ -1,7 +1,7 @@
 //! Node-to-node frames from the network (SRV-SR-21): the decoder in random chunk sizes (first
 //! byte), and whatever it accepts must encode back to the same message.
 #![no_main]
-use commscraft_srv_cluster::proto::{decode, encode, Decoder};
+use commscraft_core_cluster::proto::{decode, encode, Decoder};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {

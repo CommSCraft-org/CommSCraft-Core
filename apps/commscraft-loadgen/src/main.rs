@@ -1,6 +1,6 @@
 //! Load generator: many CommSCraft endpoints – each the client's own session engine
 //! (`commscraft-session`, the same code the CommSCraft client runs) on its own TLS connection –
-//! against one CommsCraft Server. Plan §6 (5): sign-in wave, presence fan-out, IM rate.
+//! against one CommSCraft Core. Plan §6 (5): sign-in wave, presence fan-out, IM rate.
 //!
 //! Scenario per endpoint i of N (times from the start, `rate` endpoints per second):
 //! 1. sign in at i/rate (NTLM test mode or Kerberos is the server's choice; the load users sign

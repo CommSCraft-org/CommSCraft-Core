@@ -1,0 +1,617 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+use super::*;
+use crate::oidc::tests::{setup, Setup};
+
+const OPTIONS: &[u8] = b"OPTIONS sip:example.test SIP/2.0\r\nVia: SIP/2.0/WSS a.invalid;branch=z9hG4bK1\r\nMax-Forwards: 70\r\nFrom: <sip:alice@example.test>;tag=1\r\nTo: <sip:example.test>\r\nCall-ID: edge-1\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
+
+/// A front end's link against a scripted edge on an in-memory stream.
+struct Harness {
+    edge: tokio::io::DuplexStream,
+    dec: Decoder,
+    core: mpsc::Receiver<ToCore>,
+    link: tokio::task::JoinHandle<String>,
+}
+
+impl Harness {
+    fn start(blocked: IpAddr) -> Self {
+        Self::start_with(blocked, None)
+    }
+
+    fn start_with(blocked: IpAddr, oidc: Option<Arc<crate::oidc::Verifier>>) -> Self {
+        let (front, edge) = tokio::io::duplex(64 * 1024);
+        let (core_tx, core) = mpsc::channel(64);
+        let idp = oidc.as_ref().map(|_| Idp {
+            issuer: "https://idp.example.test/realms/cs".into(),
+            client_id: "commscraft-client".into(),
+            scope: "openid".into(),
+        });
+        let ctx = LinkContext {
+            core: core_tx,
+            slots: Arc::new(Semaphore::new(2)),
+            ids: Arc::new(AtomicU64::new(100)),
+            blocked: Arc::new(move |ip| ip == blocked),
+            status: Arc::new(Mutex::new(Status::default())),
+            oidc,
+            idp,
+        };
+        let link = tokio::spawn(async move { link(front, &ctx).await });
+        Self {
+            edge,
+            dec: Decoder::new(Limits::default().max_message_len),
+            core,
+            link,
+        }
+    }
+
+    async fn send(&mut self, f: Frame) {
+        self.edge.write_all(&encode(&f)).await.unwrap();
+    }
+
+    /// The next frame from the front end, its pings left out (the first comes at once).
+    async fn recv(&mut self) -> Frame {
+        loop {
+            let f = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_frame(&mut self.edge, &mut self.dec),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            if f != Frame::Ping {
+                return f;
+            }
+        }
+    }
+
+    /// The front end's first frames: Hello, then the identity provider.
+    async fn hello(&mut self) -> Option<Idp> {
+        assert_eq!(self.recv().await, Frame::Hello { version: VERSION });
+        match self.recv().await {
+            Frame::Announce { idp } => idp,
+            f => panic!("no Announce: {f:?}"),
+        }
+    }
+
+    /// Open and credentials of a connection.
+    async fn open_with(
+        &mut self,
+        conn: u64,
+        peer: SocketAddr,
+        authorization: Vec<String>,
+        dpop: Vec<String>,
+    ) {
+        self.send(Frame::Open { conn, peer }).await;
+        self.send(Frame::Auth {
+            conn,
+            authorization,
+            dpop,
+        })
+        .await;
+    }
+
+    async fn open(&mut self, conn: u64, peer: SocketAddr) {
+        self.open_with(conn, peer, Vec::new(), Vec::new()).await;
+    }
+
+    /// A connection the front end takes: the core's side of it.
+    async fn open_ok(&mut self, conn: u64, peer: SocketAddr) -> (ConnId, mpsc::Sender<ToConn>) {
+        self.open(conn, peer).await;
+        let ToCore::Opened(c, p, tx, _) = self.core().await else {
+            panic!("not opened")
+        };
+        assert_eq!(p, peer);
+        assert_eq!(self.recv().await, Frame::Accept { conn, until: 0 });
+        (c, tx)
+    }
+
+    async fn core(&mut self) -> ToCore {
+        tokio::time::timeout(Duration::from_secs(5), self.core.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+}
+
+/// SRV-SR-30: a tunnelled connection enters the core like any other – opened with the client's
+/// address, its SIP messages in, the core's answers out, closed from either side.
+#[tokio::test]
+async fn a_tunnelled_connection_reaches_the_core_and_back() {
+    let mut h = Harness::start("198.51.100.66".parse().unwrap());
+    assert_eq!(h.hello().await, None);
+    let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let (conn, tx) = h.open_ok(1, peer).await;
+    assert_eq!(conn, 100);
+    h.send(Frame::Data {
+        conn: 1,
+        data: OPTIONS.to_vec(),
+    })
+    .await;
+    match h.core().await {
+        ToCore::Message(c, m) => {
+            assert_eq!(c, conn);
+            assert_eq!(m.call_id().unwrap(), Some("edge-1"));
+        }
+        _ => panic!("no message"),
+    }
+    tx.send(ToConn::Bytes {
+        data: b"SIP/2.0 200 OK\r\n\r\n".to_vec(),
+        success: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        h.recv().await,
+        Frame::Data {
+            conn: 1,
+            data: b"SIP/2.0 200 OK\r\n\r\n".to_vec()
+        }
+    );
+    // The edge closes: the core hears it.
+    h.send(Frame::Close { conn: 1 }).await;
+    assert!(matches!(h.core().await, ToCore::Closed(c) if c == conn));
+    // The core closes another one: the edge hears it.
+    let (_, tx) = h.open_ok(2, peer).await;
+    drop(tx);
+    assert_eq!(h.recv().await, Frame::Close { conn: 2 });
+    // Pings are answered.
+    h.send(Frame::Ping).await;
+    assert_eq!(h.recv().await, Frame::Pong);
+}
+
+/// Blocked sources, a full connection limit and malformed SIP are refused at the front end; a
+/// connection number used twice or an edge sending a Hello ends the tunnel.
+#[tokio::test]
+async fn the_front_end_refuses_what_it_would_refuse_directly() {
+    let blocked: SocketAddr = "198.51.100.66:4000".parse().unwrap();
+    let mut h = Harness::start(blocked.ip());
+    h.hello().await;
+    h.open(1, blocked).await;
+    assert_eq!(h.recv().await, Frame::Close { conn: 1 });
+    // Two slots: the third connection is refused.
+    let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let (c2, _tx2) = h.open_ok(2, peer).await;
+    let (_, _tx3) = h.open_ok(3, peer).await;
+    h.open(4, peer).await;
+    assert_eq!(h.recv().await, Frame::Close { conn: 4 });
+    // Malformed SIP closes that connection only.
+    h.send(Frame::Data {
+        conn: 2,
+        data: b"\x00garbage".to_vec(),
+    })
+    .await;
+    assert!(matches!(h.core().await, ToCore::Closed(c) if c == c2));
+    assert_eq!(h.recv().await, Frame::Close { conn: 2 });
+    // A number used twice ends the tunnel.
+    h.open(3, peer).await;
+    let why = tokio::time::timeout(Duration::from_secs(5), &mut h.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(why.contains("opened twice"), "{why}");
+}
+
+#[tokio::test]
+async fn an_edge_hello_ends_the_tunnel() {
+    let mut h = Harness::start("198.51.100.66".parse().unwrap());
+    h.hello().await;
+    h.send(Frame::Hello { version: VERSION }).await;
+    let why = tokio::time::timeout(Duration::from_secs(5), &mut h.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(why.contains("only a front end sends"), "{why}");
+}
+
+/// The tunnel's order: credentials only after Open, the edge's URL only once.
+#[tokio::test]
+async fn credentials_without_open_or_a_second_url_end_the_tunnel() {
+    let mut h = Harness::start("198.51.100.66".parse().unwrap());
+    h.hello().await;
+    h.send(Frame::Auth {
+        conn: 9,
+        authorization: Vec::new(),
+        dpop: Vec::new(),
+    })
+    .await;
+    let why = tokio::time::timeout(Duration::from_secs(5), &mut h.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(why.contains("without Open"), "{why}");
+    let mut h = Harness::start("198.51.100.66".parse().unwrap());
+    h.hello().await;
+    let site = Frame::Site {
+        url: "wss://edge.example.test/sip".into(),
+    };
+    h.send(site.clone()).await;
+    h.send(site).await;
+    let why = tokio::time::timeout(Duration::from_secs(5), &mut h.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(why.contains("twice"), "{why}");
+}
+
+const EDGE_WSS: &str = "wss://edge.example.test/sip";
+const EDGE_HTU: &str = "https://edge.example.test/sip";
+
+/// SRV-SR-31 at the edge: the front end checks the handshake's token for the edge's URL, binds
+/// the connection to the user and lets the edge complete the handshake with the token's end;
+/// a bad token or proof is refused with its error and never reaches the core.
+#[tokio::test]
+async fn the_front_end_checks_tokens_that_come_through_the_edge() {
+    let s: Setup = setup(false);
+    let now = crate::server::now();
+    let mut h = Harness::start_with("198.51.100.66".parse().unwrap(), Some(s.v.clone()));
+    let idp = h.hello().await.unwrap();
+    assert_eq!(idp.issuer, "https://idp.example.test/realms/cs");
+    h.send(Frame::Site {
+        url: EDGE_WSS.into(),
+    })
+    .await;
+    let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let at = s.token_at(&s.device, now);
+    let auth = vec![format!("DPoP {at}")];
+    // A good token and proof for the edge's URL.
+    h.open_with(
+        1,
+        peer,
+        auth.clone(),
+        vec![s.proof_at(&at, "e1", EDGE_HTU, now)],
+    )
+    .await;
+    let ToCore::Opened(conn, _, _tx, _) = h.core().await else {
+        panic!("not opened")
+    };
+    match h.core().await {
+        ToCore::Bound(c, aor, until) => {
+            assert_eq!(
+                (c, aor.as_str(), until),
+                (conn, "sip:alice@example.test", now + 600)
+            );
+        }
+        _ => panic!("not bound"),
+    }
+    assert_eq!(
+        h.recv().await,
+        Frame::Accept {
+            conn: 1,
+            until: now + 600
+        }
+    );
+    // A proof for the front end's own URL is no proof for the edge's.
+    h.open_with(
+        2,
+        peer,
+        auth.clone(),
+        vec![s.proof_at(&at, "e2", "https://localhost/sip", now)],
+    )
+    .await;
+    assert_eq!(
+        h.recv().await,
+        Frame::Refuse {
+            conn: 2,
+            error: Some(AuthError::InvalidDpopProof)
+        }
+    );
+    // The same proof again: a replay.
+    h.open_with(
+        3,
+        peer,
+        auth.clone(),
+        vec![s.proof_at(&at, "e1", EDGE_HTU, now)],
+    )
+    .await;
+    assert_eq!(
+        h.recv().await,
+        Frame::Refuse {
+            conn: 3,
+            error: Some(AuthError::InvalidDpopProof)
+        }
+    );
+    // A token of another signer.
+    let other = setup(false);
+    let forged = other.token_at(&s.device, now);
+    h.open_with(
+        4,
+        peer,
+        vec![format!("DPoP {forged}")],
+        vec![s.proof_at(&forged, "e4", EDGE_HTU, now)],
+    )
+    .await;
+    assert_eq!(
+        h.recv().await,
+        Frame::Refuse {
+            conn: 4,
+            error: Some(AuthError::InvalidToken)
+        }
+    );
+    // Without credentials: MS-SIPAE as before (the second slot).
+    let (_, _tx5) = h.open_ok(5, peer).await;
+    // Nothing of the refused ones reached the core.
+    assert!(h.core.try_recv().is_err());
+}
+
+/// With `require`, a handshake without a token is refused (no error code, RFC 6750 §3.1); a
+/// front end without `[oidc]` ignores credentials; without the edge's URL no token passes.
+#[tokio::test]
+async fn required_tokens_and_unknown_urls_at_the_edge() {
+    let s = setup(true);
+    let now = crate::server::now();
+    let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let mut h = Harness::start_with("198.51.100.66".parse().unwrap(), Some(s.v.clone()));
+    h.hello().await;
+    // No Site yet: a token cannot be checked.
+    let at = s.token_at(&s.device, now);
+    h.open_with(
+        1,
+        peer,
+        vec![format!("DPoP {at}")],
+        vec![s.proof_at(&at, "r1", EDGE_HTU, now)],
+    )
+    .await;
+    assert_eq!(
+        h.recv().await,
+        Frame::Refuse {
+            conn: 1,
+            error: Some(AuthError::InvalidToken)
+        }
+    );
+    h.send(Frame::Site {
+        url: EDGE_WSS.into(),
+    })
+    .await;
+    h.open(2, peer).await;
+    assert_eq!(
+        h.recv().await,
+        Frame::Refuse {
+            conn: 2,
+            error: None
+        }
+    );
+    // Without [oidc] the headers are not looked at.
+    let mut h = Harness::start("198.51.100.66".parse().unwrap());
+    h.hello().await;
+    h.open_with(1, peer, vec!["DPoP x".into()], vec!["y".into()])
+        .await;
+    assert!(matches!(h.core().await, ToCore::Opened(..)));
+    assert_eq!(h.recv().await, Frame::Accept { conn: 1, until: 0 });
+}
+
+/// The edge passes the credentials on bounded: at most four values per header, each a token's
+/// size, of visible characters; beyond, it names the error the front end would name.
+#[test]
+fn the_edge_bounds_the_credentials_it_passes_on() {
+    let req = |auth: &[&str], dpop: &[&str]| {
+        let mut b = hyper::Request::builder().uri("/sip");
+        for a in auth {
+            b = b.header("authorization", *a);
+        }
+        for d in dpop {
+            b = b.header("dpop", *d);
+        }
+        Credentials::from_request(&b.body(()).unwrap())
+    };
+    assert_eq!(req(&[], &[]), Ok(Credentials::default()));
+    assert_eq!(
+        req(&[" DPoP abc "], &["p"]),
+        Ok(Credentials {
+            authorization: vec!["DPoP abc".into()],
+            dpop: vec!["p".into()]
+        })
+    );
+    // A token of 8 KiB passes on; the front end decides.
+    let at = format!("DPoP {}", "a".repeat(commscraft_core_token::MAX_TOKEN));
+    assert!(req(&[&at], &[]).is_ok());
+    // Beyond: the errors the front end gives for the same faults.
+    assert_eq!(req(&["a"; 5], &[]), Err(AuthError::InvalidRequest));
+    assert_eq!(
+        req(&[&"a".repeat(MAX_VALUE + 1)], &[]),
+        Err(AuthError::InvalidToken)
+    );
+    assert_eq!(req(&["DPoP a\tb"], &[]), Err(AuthError::InvalidToken));
+    assert_eq!(req(&[], &[""]), Err(AuthError::InvalidDpopProof));
+    assert_eq!(req(&[], &["p"; 5]), Err(AuthError::InvalidDpopProof));
+    assert_eq!(
+        req(&[], &[&"p".repeat(MAX_VALUE + 1)]),
+        Err(AuthError::InvalidDpopProof)
+    );
+}
+
+/// The edge's side of an answer: Accept and Refuse reach the waiting handshake; a Close or a
+/// tunnel that goes away refuses it.
+#[tokio::test]
+async fn the_edge_waits_for_the_front_ends_answer() {
+    let (out, mut wire) = mpsc::channel(16);
+    let t = Arc::new(Tunnel {
+        out,
+        clients: Mutex::new(HashMap::new()),
+        pending: Mutex::new(HashMap::new()),
+    });
+    let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let c = Credentials {
+        authorization: vec!["DPoP a".into()],
+        dpop: vec!["p".into()],
+    };
+    for (id, v) in [
+        (1, Verdict::Accept(1_800_000_600)),
+        (2, Verdict::Refuse(Some(AuthError::InvalidToken))),
+    ] {
+        let (tx, _rx) = mpsc::channel(1);
+        let w = tokio::spawn({
+            let (t, c) = (
+                t.clone(),
+                Credentials {
+                    authorization: c.authorization.clone(),
+                    dpop: c.dpop.clone(),
+                },
+            );
+            async move { open(&t, id, peer, c, tx).await }
+        });
+        assert_eq!(wire.recv().await, Some(Frame::Open { conn: id, peer }));
+        assert!(matches!(wire.recv().await, Some(Frame::Auth { conn, .. }) if conn == id));
+        answer(&t, id, v);
+        assert_eq!(w.await.unwrap(), v);
+    }
+    // The refused one was forgotten, and the front end told.
+    assert_eq!(wire.recv().await, Some(Frame::Close { conn: 2 }));
+    assert!(t.clients.lock().unwrap().contains_key(&1));
+    // A Close from the front end (the pending sender dropped): refused.
+    let (tx, _rx) = mpsc::channel(1);
+    let w = tokio::spawn({
+        let t = t.clone();
+        async move { open(&t, 3, peer, Credentials::default(), tx).await }
+    });
+    wire.recv().await;
+    wire.recv().await;
+    t.pending.lock().unwrap().remove(&3);
+    t.clients.lock().unwrap().remove(&3);
+    assert_eq!(w.await.unwrap(), Verdict::Gone);
+}
+
+/// The edge's own bounds: connections per source, round-robin over the tunnels.
+#[test]
+fn per_source_limit_and_round_robin() {
+    let s = Arc::new(Sources::default());
+    let ip: IpAddr = "192.0.2.10".parse().unwrap();
+    let a = s.take(ip, 2).unwrap();
+    let b = s.take(ip, 2).unwrap();
+    assert!(s.take(ip, 2).is_none());
+    assert!(s.take("192.0.2.11".parse().unwrap(), 2).is_some());
+    drop(a);
+    assert!(s.take(ip, 2).is_some());
+    drop(b);
+    let t = Tunnels::default();
+    assert!(t.pick().is_none());
+    let mk = || {
+        let (out, _rx) = mpsc::channel(1);
+        Arc::new(Tunnel {
+            out,
+            clients: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+        })
+    };
+    let (x, y) = (mk(), mk());
+    t.add(x.clone());
+    t.add(y.clone());
+    let picks: Vec<bool> = (0..4)
+        .map(|_| Arc::ptr_eq(&t.pick().unwrap(), &x))
+        .collect();
+    assert_eq!(picks, [true, false, true, false]);
+    t.remove(&x);
+    assert!(Arc::ptr_eq(&t.pick().unwrap(), &y));
+}
+
+fn upgrade(f: impl FnOnce(&mut Upgrade)) -> Upgrade {
+    let mut u = Upgrade {
+        method: "GET".into(),
+        path: "/sip".into(),
+        connection: vec!["keep-alive, Upgrade".into()],
+        version: Some("13".into()),
+        key: Some("dGhlIHNhbXBsZSBub25jZQ==".into()),
+        protocols: vec!["sip".into()],
+    };
+    f(&mut u);
+    u
+}
+
+/// RFC 6455 §4.2.1/§4.2.2 and RFC 7118 §4.1 on the edge's external listener; the accept value
+/// is the example of RFC 6455 §1.3.
+#[test]
+fn the_edge_checks_the_websocket_opening_handshake() {
+    assert_eq!(
+        check_upgrade(&upgrade(|_| {}), "/sip").as_deref(),
+        Ok("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.method = "POST".into()), "/sip"),
+        Err(405)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.connection = vec!["close".into()]), "/sip"),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.version = Some("8".into())), "/sip"),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.version = None), "/sip"),
+        Err(400)
+    );
+    assert_eq!(check_upgrade(&upgrade(|u| u.key = None), "/sip"), Err(400));
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.key = Some("short==".into())), "/sip"),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(
+            &upgrade(|u| u.key = Some("dGhlIHNhbXBsZSBub25j!Q==".into())),
+            "/sip"
+        ),
+        Err(400)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.path = "/other".into()), "/sip"),
+        Err(404)
+    );
+    assert_eq!(
+        check_upgrade(&upgrade(|u| u.protocols.clear()), "/sip"),
+        Err(400)
+    );
+}
+
+/// SRV-SR-43 through edges: two front ends with their own caches and one store. A proof that
+/// came through one front end is refused at the other; a fresh proof passes there.
+#[tokio::test]
+async fn a_proof_through_one_front_end_is_refused_at_the_other() {
+    let s: Setup = setup(false);
+    let now = crate::server::now();
+    let dir = std::env::temp_dir().join(format!("cc-edge-pool-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("store.db");
+    let _ = std::fs::remove_file(&path);
+    let other = s.other_node();
+    for v in [&s.v, &other] {
+        v.set_store(commscraft_core_store::Store::open_sqlite(&path).unwrap());
+    }
+    let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
+    let at = s.token_at(&s.device, now);
+    let auth = vec![format!("DPoP {at}")];
+    let proof = s.proof_at(&at, "pool-e1", EDGE_HTU, now);
+    let mut a = Harness::start_with("198.51.100.66".parse().unwrap(), Some(s.v.clone()));
+    let mut b = Harness::start_with("198.51.100.67".parse().unwrap(), Some(other));
+    for h in [&mut a, &mut b] {
+        h.hello().await;
+        h.send(Frame::Site {
+            url: EDGE_WSS.into(),
+        })
+        .await;
+    }
+    a.open_with(1, peer, auth.clone(), vec![proof.clone()])
+        .await;
+    assert!(matches!(a.core().await, ToCore::Opened(..)));
+    assert!(matches!(a.core().await, ToCore::Bound(..)));
+    assert!(matches!(a.recv().await, Frame::Accept { conn: 1, .. }));
+    b.open_with(1, peer, auth.clone(), vec![proof]).await;
+    assert_eq!(
+        b.recv().await,
+        Frame::Refuse {
+            conn: 1,
+            error: Some(AuthError::InvalidDpopProof)
+        }
+    );
+    b.open_with(
+        2,
+        peer,
+        auth,
+        vec![s.proof_at(&at, "pool-e2", EDGE_HTU, now)],
+    )
+    .await;
+    assert!(matches!(b.core().await, ToCore::Opened(..)));
+    assert!(matches!(b.core().await, ToCore::Bound(..)));
+    assert!(matches!(b.recv().await, Frame::Accept { conn: 2, .. }));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(&dir);
+}

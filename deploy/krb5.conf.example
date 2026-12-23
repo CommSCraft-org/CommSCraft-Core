@@ -1,4 +1,4 @@
-# Kerberos for the CommsCraft Server: AES only (BSI TR-02102, docs/bsi/krypto-abgleich.md K6).
+# Kerberos for the CommSCraft Core: AES only (BSI TR-02102, docs/bsi/krypto-abgleich.md K6).
 # The acceptor needs no KDC connection; the KDC entries serve diagnostics (kinit, kvno).
 [libdefaults]
     default_realm = EXAMPLE.ORG

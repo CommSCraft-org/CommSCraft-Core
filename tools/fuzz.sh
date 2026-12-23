@@ -2,7 +2,7 @@
 # Short fuzz run of every target (SRV-SR-05) in the image built from tools/fuzz-image
 # (nightly + cargo-fuzz). Usage, as root (docker): tools/fuzz.sh OWNER [seconds] [target ...]
 # OWNER is the developer account: the sources (the server and, next to it, the client) are
-# mounted read-only; corpus, crashes and build output go to ~OWNER/.cache/commscraft-server/fuzz.
+# mounted read-only; corpus, crashes and build output go to ~OWNER/.cache/commscraft-core/fuzz.
 set -eu
 OWNER=$1
 SECS=${2:-60}
@@ -13,14 +13,14 @@ ROOT=$(dirname "$HERE")
 NAME=$(basename "$HERE")
 U=$(id -u "$OWNER")
 G=$(id -g "$OWNER")
-W=$(getent passwd "$OWNER" | cut -d: -f6)/.cache/commscraft-server/fuzz
+W=$(getent passwd "$OWNER" | cut -d: -f6)/.cache/commscraft-core/fuzz
 for t in $TARGETS; do
   mkdir -p "$W/corpus/$t" "$W/artifacts/$t" "$W/cargo"
   chown -R "$U:$G" "$W"
   echo "== $t"
   docker run --rm -u "$U:$G" -e CARGO_HOME=/work/cargo -e HOME=/tmp -e RUSTUP_HOME=/usr/local/rustup \
     -v "$ROOT:/src:ro" -v "$W:/work" -v "$W/artifacts:/src/$NAME/fuzz/artifacts" \
-    -w "/src/$NAME" commscraft-server-fuzz \
+    -w "/src/$NAME" commscraft-core-fuzz \
     sh -c "export PATH=/usr/local/cargo/bin:\$PATH; cargo +nightly fuzz run --fuzz-dir fuzz \
       --target-dir /work/target $t /work/corpus/$t -- -max_total_time=$SECS \
       -artifact_prefix=/work/artifacts/$t/ -rss_limit_mb=2048 2>&1 \

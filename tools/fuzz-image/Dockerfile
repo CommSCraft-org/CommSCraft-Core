@@ -1,5 +1,5 @@
 # Tool image of the server: short fuzz runs (SRV-SR-05: nightly + cargo-fuzz) and the SBOM
-# (SRV-SR-15: cargo-cyclonedx, the version the client's release uses). Build: docker build -t commscraft-server-fuzz tools/fuzz-image
+# (SRV-SR-15: cargo-cyclonedx, the version the client's release uses). Build: docker build -t commscraft-core-fuzz tools/fuzz-image
 FROM rust:1-trixie
 RUN apt-get update && apt-get install -y --no-install-recommends libkrb5-dev libclang-dev clang \
     && rm -rf /var/lib/apt/lists/*

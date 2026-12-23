@@ -1,4 +1,4 @@
-# Security model – CommsCraft Server
+# Security model – CommSCraft Core
 
 Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
@@ -57,7 +57,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 - **SRV-SR-01** TLS everywhere, no plaintext listener; BSI profile per
   [bsi/krypto-abgleich.md](bsi/krypto-abgleich.md) K1–K4; certificates always validated. Key
   exchange with the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768 ahead of
-  the classical groups (rustls on aws-lc-rs, `srv-store::tls_provider`, used by every listener
+  the classical groups (rustls on aws-lc-rs, `core-store::tls_provider`, used by every listener
   and by the connections to PostgreSQL and LDAP), against recorded traffic being decrypted later
   by a quantum computer; TLS-DSK (TLS 1.2 inside MS-SIPAE) keeps the classical groups.
 - **SRV-SR-02** Authentication: Kerberos (AES) and TLS-DSK; NTLM and Digest are not offered in
@@ -362,7 +362,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   per-connection queue bound (SRV-SR-07) as SIP over TLS. No `received` parameter is added
   to the top Via (§5.3), so addresses of proxies in front of the server are not disclosed.
 - **SRV-SR-28** The discovery document `GET /.well-known/commscraft` ([RFC 8615] §3; on the
-  Autodiscover listener, `srv-web::wellknown`) is public by nature (read before sign-in): it
+  Autodiscover listener, `core-web::wellknown`) is public by nature (read before sign-in): it
   names only the configured `wss://` endpoint (and, with `[oidc]`, the provider's issuer,
   public client id and scope: public data of the provider; with `[media] dtls_srtp` the flag of
   SRV-SR-32), no version, no user or deployment data, and is
@@ -393,7 +393,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   SP 800-53 SC-7 and SC-32, IEC 62443-3-3 SR 5.1/5.2, ISO/IEC 27001:2022 A.8.22, CIS Controls
   v8.1 12.2 and 13.4, ENS mp.com.1 and mp.com.4). Tunnels use mutual TLS from the server profile
   (SRV-SR-01): the edge accepts only client certificates from `tunnel_ca`, the front end checks
-  the edge's certificate against its name. The tunnel format (`commscraft-srv-edge`) bounds
+  the edge's certificate against its name. The tunnel format (`commscraft-core-edge`) bounds
   every frame by the SIP message limit before it is buffered; a malformed frame, an unknown
   kind, a connection number used twice or a frame only the other side may send closes the
   tunnel. The edge refuses a client when no front end is connected, beyond `max_per_source`
@@ -418,7 +418,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   of another version is closed. The front end pings every
   15 s; a tunnel silent for 45 s is dropped together with its client connections.
 - **SRV-SR-31** Access tokens of an external identity provider (OAuth 2.0 / OpenID Connect; the
-  server is a resource server only, `commscraft-srv-token`): a JWT access token passes only with
+  server is a resource server only, `commscraft-core-token`): a JWT access token passes only with
   `typ` `at+jwt` (RFC 9068 §4; other values only if the operator lists them), `iss` equal to the
   configured issuer, the configured audience in `aud`, `exp` not passed and `nbf` reached (60 s
   leeway), the identity claim and the required scopes present, and a signature from a key of the
@@ -590,7 +590,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     included, so levels and CSRCs are never in the clear on the path (RFC 6464 §5). Payload,
     SSRC, sequence and timestamp stay; the payload type must be the receiving leg's, and a
     packet is never sent under the receiving leg's own SSRC.
-  - At most three speakers per conference at once (`srv-avmcu::sfu`); a muted leg
+  - At most three speakers per conference at once (`core-avmcu::sfu`); a muted leg
     (media-ingress-filter) is never forwarded; a chosen speaker keeps its place until another
     is clearly louder. A leg keeps at most 16 packets between two passes of the media thread.
   - A leg on the terms takes one source from its client; its mix holds only the legs without
@@ -748,7 +748,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - the last sequence number and chain value.
     - Anchors are kept 400 days. With PostgreSQL the anchors live on other hosts. With SQLite
       they are on the same host and only help against changes of the log alone.
-  - Verification: `commscraft-server --verify-audit <log|-> --anchors <config> [--node ID]`
+  - Verification: `commscraft-core --verify-audit <log|-> --anchors <config> [--node ID]`
     checks the chain and every anchor from the log's first line on. It finds:
     - a line that is not what its anchor says (`AnchorMismatch`; also a log rewritten with a
       consistent chain);
