@@ -1,0 +1,15 @@
+[package]
+name = "commscraft-core-proxy"
+description = "Transaction-stateful SIP proxy between registered endpoints (RFC 3261 §16, MS-SIPRE)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-sip-msg = { workspace = true }
+commscraft-core-auth = { path = "../core-auth" }
+
+[lints]
+workspace = true

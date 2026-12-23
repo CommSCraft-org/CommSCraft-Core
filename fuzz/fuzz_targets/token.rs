@@ -1,7 +1,7 @@
 //! Access tokens, DPoP proofs and JWK sets on arbitrary input: an error or a result, never a
 //! panic (SRV-SR-31).
 #![no_main]
-use commscraft_srv_token as t;
+use commscraft_core_token as t;
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let jwks = t::Jwks::parse(data).unwrap_or_default();
     if let Ok(s) = std::str::from_utf8(data) {

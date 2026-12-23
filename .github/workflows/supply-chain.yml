@@ -48,25 +48,25 @@ jobs:
           echo "${TRIVY_SHA256}  /tmp/trivy.tgz" | sha256sum -c -
           tar -xzf /tmp/trivy.tgz -C /tmp trivy && sudo install -m 0755 /tmp/trivy /usr/local/bin/trivy
       - name: Container image from the committed sources
-        run: sudo env PATH="$PATH" HOME="$HOME" ENGINE=docker tools/image.sh commscraft-server:ci
+        run: sudo env PATH="$PATH" HOME="$HOME" ENGINE=docker tools/image.sh commscraft-core:ci
       - name: Release files
         run: |
           set -eu
           VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           mkdir -p dist
-          sudo docker save commscraft-server:ci | gzip -n > "dist/commscraft-server-${VERSION}-image.tar.gz"
-          c=$(sudo docker create commscraft-server:ci)
-          mkdir -p "pkg/commscraft-server-${VERSION}"
-          sudo docker cp "$c:/usr/bin/commscraft-server" "pkg/commscraft-server-${VERSION}/"
-          sudo docker cp "$c:/usr/bin/commscraft-server-admin" "pkg/commscraft-server-${VERSION}/"
+          sudo docker save commscraft-core:ci | gzip -n > "dist/commscraft-core-${VERSION}-image.tar.gz"
+          c=$(sudo docker create commscraft-core:ci)
+          mkdir -p "pkg/commscraft-core-${VERSION}"
+          sudo docker cp "$c:/usr/bin/commscraft-core" "pkg/commscraft-core-${VERSION}/"
+          sudo docker cp "$c:/usr/bin/commscraft-core-admin" "pkg/commscraft-core-${VERSION}/"
           sudo docker rm "$c" >/dev/null
           sudo chown -R "$(id -u):$(id -g)" pkg
-          cp LICENSE-MIT LICENSE-APACHE SECURITY.md "pkg/commscraft-server-${VERSION}/"
-          tar -C pkg -czf "dist/commscraft-server-${VERSION}-linux-x86_64-ubi10.tar.gz" "commscraft-server-${VERSION}"
+          cp LICENSE-MIT LICENSE-APACHE SECURITY.md "pkg/commscraft-core-${VERSION}/"
+          tar -C pkg -czf "dist/commscraft-core-${VERSION}-linux-x86_64-ubi10.tar.gz" "commscraft-core-${VERSION}"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
       - name: Scan the image (operating system packages and the Rust programs)
         run: |
-          gunzip -c "dist/commscraft-server-${VERSION}-image.tar.gz" > /tmp/image.tar
+          gunzip -c "dist/commscraft-core-${VERSION}-image.tar.gz" > /tmp/image.tar
           trivy image --input /tmp/image.tar --scanners vuln --severity HIGH,CRITICAL \
             --ignore-unfixed --exit-code 1 --no-progress
       - name: Scan the lock files and the deployment files
@@ -77,11 +77,11 @@ jobs:
         run: |
           set -eu
           trivy image --input /tmp/image.tar --format cyclonedx \
-            --output "dist/commscraft-server-${VERSION}-image.cdx.json"
+            --output "dist/commscraft-core-${VERSION}-image.cdx.json"
           cargo install --locked cargo-cyclonedx --version 0.5.10
-          cargo cyclonedx --manifest-path apps/commscraft-server/Cargo.toml --format json \
+          cargo cyclonedx --manifest-path apps/commscraft-core/Cargo.toml --format json \
             --spec-version 1.6 --target x86_64-unknown-linux-gnu --override-filename sbom
-          mv apps/commscraft-server/sbom.json "dist/commscraft-server-${VERSION}.cdx.json"
+          mv apps/commscraft-core/sbom.json "dist/commscraft-core-${VERSION}.cdx.json"
           find apps crates -name sbom.json -delete
           (cd dist && sha256sum -- * > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

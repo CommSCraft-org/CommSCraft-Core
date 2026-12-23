@@ -1,4 +1,4 @@
-# One CommsCraft server node with PostgreSQL, for Docker Compose and Podman Compose.
+# One CommSCraft Core node with PostgreSQL, for Docker Compose and Podman Compose.
 #   docker compose -f deploy/container/compose.yaml up -d      (or: podman compose …)
 # ./config (next to this file) holds config.toml, the TLS certificate and key, krb5.conf and
 # server.keytab (see deploy/README.md, "Containers"); ./secrets/db-password the database
@@ -26,19 +26,19 @@ services:
     restart: unless-stopped
 
   server:
-    image: commscraft-server:0.1.0           # built by tools/image.sh
+    image: commscraft-core:0.1.0           # built by tools/image.sh
     pull_policy: never
     depends_on:
       db:
         condition: service_healthy
     # In config.toml: [store] postgres = "host=/var/run/postgresql dbname=commscraft user=commscraft"
     volumes:
-      - ./config:/etc/commscraft-server:ro
-      - server-state:/var/lib/commscraft-server
+      - ./config:/etc/commscraft-core:ro
+      - server-state:/var/lib/commscraft-core
       - db-socket:/var/run/postgresql
     environment:
-      KRB5_CONFIG: /etc/commscraft-server/krb5.conf
-      KRB5_KTNAME: FILE:/etc/commscraft-server/server.keytab
+      KRB5_CONFIG: /etc/commscraft-core/krb5.conf
+      KRB5_KTNAME: FILE:/etc/commscraft-core/server.keytab
     ports:
       - "5061:5061"      # SIP over TLS ([server] listen = "0.0.0.0:5061")
       - "443:8443"       # Autodiscover and web services ([autodiscover] listen = "0.0.0.0:8443")

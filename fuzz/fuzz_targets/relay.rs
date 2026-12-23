@@ -3,7 +3,7 @@
 //! any user name either fails or yields the password the keys would give it.
 #![no_main]
 use commscraft_sip_msg::Message;
-use commscraft_srv_relay::{mras, token::Keys, turn};
+use commscraft_core_relay::{mras, token::Keys, turn};
 use libfuzzer_sys::fuzz_target;
 
 const A: &str = "sip:alice@example.test";

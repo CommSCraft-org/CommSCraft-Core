@@ -1,7 +1,7 @@
 # Cluster protocol (draft)
 
 Status: P0 draft, 2026-12-15 (**inference**: own protocol, not in any public specification).
-The sections after "As built" are the original draft; the code (`crates/srv-cluster/src/proto.rs`)
+The sections after "As built" are the original draft; the code (`crates/core-cluster/src/proto.rs`)
 is the reference.
 
 ## As built (version 4, 2026-12-22)

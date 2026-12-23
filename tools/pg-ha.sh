@@ -1,6 +1,6 @@
 #!/bin/sh
 # Throwaway PostgreSQL pair with streaming replication for the store's failover test
-# (`srv-store` test `postgres_failover_when_available`). Usage, as root (docker):
+# (`core-store` test `postgres_failover_when_available`). Usage, as root (docker):
 #   tools/pg-ha.sh up DIR     primary cc-pg-a and hot standby cc-pg-b (postgres:17), reachable
 #                             only through Unix sockets in DIR/a and DIR/b; prints the
 #                             variables for the test

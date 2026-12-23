@@ -4,8 +4,8 @@
 //! The input is split at `\0` into several messages on two connections.
 #![no_main]
 use commscraft_sipae::{Error, Mic};
-use commscraft_srv_auth::{Accepted, Acceptor, Directory, Random};
-use commscraft_srv_core::{AuthConfig, Core, Env, RegistrarConfig};
+use commscraft_core_auth::{Accepted, Acceptor, Directory, Random};
+use commscraft_core_frontend::{AuthConfig, Core, Env, RegistrarConfig};
 
 struct Open;
 impl Mic for Open {
@@ -58,13 +58,13 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             ..RegistrarConfig::default()
         },
     )
-    .with_ntlm_test_mode(Box::new(commscraft_srv_ntlm::NtlmTestMode::new(
-        vec![commscraft_srv_ntlm::TestUser {
+    .with_ntlm_test_mode(Box::new(commscraft_core_ntlm::NtlmTestMode::new(
+        vec![commscraft_core_ntlm::TestUser {
             user: "u".into(),
             password: zeroize::Zeroizing::new("p".into()),
             principal: "alice@EXAMPLE.TEST".into(),
         }],
-        commscraft_srv_ntlm::Names {
+        commscraft_core_ntlm::Names {
             netbios_domain: "EXAMPLE".into(),
             dns_domain: "example.test".into(),
             netbios_computer: "CS01".into(),
@@ -75,7 +75,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             true
         }),
     )));
-    let mut core = core.with_provisioning(commscraft_srv_core::ProvisioningConfig::default(), 5061);
+    let mut core = core.with_provisioning(commscraft_core_frontend::ProvisioningConfig::default(), 5061);
     for c in [1u64, 2] {
         let _ = core.on_opened(c, std::net::IpAddr::from([192, 0, 2, c as u8]), 1_800_000_000);
     }

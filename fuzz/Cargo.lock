@@ -196,6 +196,218 @@ dependencies = [
 ]
 
 [[package]]
+name = "commscraft-core-audit"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "commscraft-core-auth"
+version = "0.1.0"
+dependencies = [
+ "commscraft-sip-identity",
+ "commscraft-sip-msg",
+ "commscraft-sipae",
+]
+
+[[package]]
+name = "commscraft-core-certprov"
+version = "0.1.0"
+dependencies = [
+ "commscraft-sipae",
+ "commscraft-xml",
+ "rcgen",
+ "rustls-pki-types",
+ "time",
+ "x509-parser",
+]
+
+[[package]]
+name = "commscraft-core-cluster"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
+name = "commscraft-core-conf"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-sip-msg",
+ "commscraft-xml",
+]
+
+[[package]]
+name = "commscraft-core-edge"
+version = "0.1.0"
+
+[[package]]
+name = "commscraft-core-frontend"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-core-cluster",
+ "commscraft-core-conf",
+ "commscraft-core-presence",
+ "commscraft-core-provisioning",
+ "commscraft-core-proxy",
+ "commscraft-core-registrar",
+ "commscraft-core-relay",
+ "commscraft-sip-msg",
+]
+
+[[package]]
+name = "commscraft-core-fuzz"
+version = "0.0.0"
+dependencies = [
+ "commscraft-conf",
+ "commscraft-core-audit",
+ "commscraft-core-auth",
+ "commscraft-core-certprov",
+ "commscraft-core-cluster",
+ "commscraft-core-conf",
+ "commscraft-core-edge",
+ "commscraft-core-frontend",
+ "commscraft-core-ldap",
+ "commscraft-core-ntlm",
+ "commscraft-core-presence",
+ "commscraft-core-relay",
+ "commscraft-core-store",
+ "commscraft-core-tlsdsk",
+ "commscraft-core-token",
+ "commscraft-core-web",
+ "commscraft-sip-msg",
+ "commscraft-sipae",
+ "libfuzzer-sys",
+ "rcgen",
+ "rustls",
+ "zeroize",
+]
+
+[[package]]
+name = "commscraft-core-ldap"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-store",
+ "rustls",
+ "sha2",
+ "tokio",
+ "tokio-rustls",
+]
+
+[[package]]
+name = "commscraft-core-ntlm"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-ntlm",
+ "commscraft-sipae",
+ "hmac",
+ "md-5",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "commscraft-core-presence"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-sip-msg",
+ "commscraft-xml",
+]
+
+[[package]]
+name = "commscraft-core-provisioning"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-sip-msg",
+ "commscraft-xml",
+]
+
+[[package]]
+name = "commscraft-core-proxy"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-sip-msg",
+]
+
+[[package]]
+name = "commscraft-core-registrar"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-sip-msg",
+]
+
+[[package]]
+name = "commscraft-core-relay"
+version = "0.1.0"
+dependencies = [
+ "commscraft-sip-msg",
+ "commscraft-sipae",
+ "commscraft-stun",
+ "commscraft-xml",
+ "hmac",
+ "sha2",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "commscraft-core-store"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "rusqlite",
+ "rustls",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+]
+
+[[package]]
+name = "commscraft-core-tlsdsk"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-sipae",
+ "hmac",
+ "rustls",
+ "sha2",
+ "subtle",
+ "x509-parser",
+ "zeroize",
+]
+
+[[package]]
+name = "commscraft-core-token"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64",
+ "serde_json",
+]
+
+[[package]]
+name = "commscraft-core-web"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-core-certprov",
+ "commscraft-core-store",
+ "commscraft-sipae",
+ "commscraft-xml",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "commscraft-ice"
 version = "1.9.8"
 source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.8#6149622ecb128ae49d1f659e27dab0a80b05a388"
@@ -222,34 +434,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "commscraft-server-fuzz"
-version = "0.0.0"
-dependencies = [
- "commscraft-conf",
- "commscraft-sip-msg",
- "commscraft-sipae",
- "commscraft-srv-audit",
- "commscraft-srv-auth",
- "commscraft-srv-certprov",
- "commscraft-srv-cluster",
- "commscraft-srv-conf",
- "commscraft-srv-core",
- "commscraft-srv-edge",
- "commscraft-srv-ldap",
- "commscraft-srv-ntlm",
- "commscraft-srv-presence",
- "commscraft-srv-relay",
- "commscraft-srv-store",
- "commscraft-srv-tlsdsk",
- "commscraft-srv-token",
- "commscraft-srv-web",
- "libfuzzer-sys",
- "rcgen",
- "rustls",
- "zeroize",
-]
-
-[[package]]
 name = "commscraft-sip-identity"
 version = "1.9.8"
 source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.8#6149622ecb128ae49d1f659e27dab0a80b05a388"
@@ -271,190 +455,6 @@ dependencies = [
  "commscraft-sip-msg",
  "subtle",
  "zeroize",
-]
-
-[[package]]
-name = "commscraft-srv-audit"
-version = "0.1.0"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "commscraft-srv-auth"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-identity",
- "commscraft-sip-msg",
- "commscraft-sipae",
-]
-
-[[package]]
-name = "commscraft-srv-certprov"
-version = "0.1.0"
-dependencies = [
- "commscraft-sipae",
- "commscraft-xml",
- "rcgen",
- "rustls-pki-types",
- "time",
- "x509-parser",
-]
-
-[[package]]
-name = "commscraft-srv-cluster"
-version = "0.1.0"
-dependencies = [
- "sha2",
-]
-
-[[package]]
-name = "commscraft-srv-conf"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-msg",
- "commscraft-srv-auth",
- "commscraft-xml",
-]
-
-[[package]]
-name = "commscraft-srv-core"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-msg",
- "commscraft-srv-auth",
- "commscraft-srv-cluster",
- "commscraft-srv-conf",
- "commscraft-srv-presence",
- "commscraft-srv-provisioning",
- "commscraft-srv-proxy",
- "commscraft-srv-registrar",
- "commscraft-srv-relay",
-]
-
-[[package]]
-name = "commscraft-srv-edge"
-version = "0.1.0"
-
-[[package]]
-name = "commscraft-srv-ldap"
-version = "0.1.0"
-dependencies = [
- "commscraft-srv-store",
- "rustls",
- "sha2",
- "tokio",
- "tokio-rustls",
-]
-
-[[package]]
-name = "commscraft-srv-ntlm"
-version = "0.1.0"
-dependencies = [
- "commscraft-ntlm",
- "commscraft-sipae",
- "commscraft-srv-auth",
- "hmac",
- "md-5",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "commscraft-srv-presence"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-msg",
- "commscraft-srv-auth",
- "commscraft-xml",
-]
-
-[[package]]
-name = "commscraft-srv-provisioning"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-msg",
- "commscraft-srv-auth",
- "commscraft-xml",
-]
-
-[[package]]
-name = "commscraft-srv-proxy"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-msg",
- "commscraft-srv-auth",
-]
-
-[[package]]
-name = "commscraft-srv-registrar"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-msg",
- "commscraft-srv-auth",
-]
-
-[[package]]
-name = "commscraft-srv-relay"
-version = "0.1.0"
-dependencies = [
- "commscraft-sip-msg",
- "commscraft-sipae",
- "commscraft-stun",
- "commscraft-xml",
- "hmac",
- "sha2",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "commscraft-srv-store"
-version = "0.1.0"
-dependencies = [
- "ring",
- "rusqlite",
- "rustls",
- "tokio",
- "tokio-postgres",
- "tokio-postgres-rustls",
-]
-
-[[package]]
-name = "commscraft-srv-tlsdsk"
-version = "0.1.0"
-dependencies = [
- "commscraft-sipae",
- "commscraft-srv-auth",
- "hmac",
- "rustls",
- "sha2",
- "subtle",
- "x509-parser",
- "zeroize",
-]
-
-[[package]]
-name = "commscraft-srv-token"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "base64",
- "serde_json",
-]
-
-[[package]]
-name = "commscraft-srv-web"
-version = "0.1.0"
-dependencies = [
- "commscraft-sipae",
- "commscraft-srv-auth",
- "commscraft-srv-certprov",
- "commscraft-srv-store",
- "commscraft-xml",
- "serde",
- "serde_json",
- "sha2",
 ]
 
 [[package]]

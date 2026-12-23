@@ -44,7 +44,7 @@ jobs:
           set -eu
           SECS=30
           [ "${{ github.event_name }}" = pull_request ] || SECS=300
-          for t in $(sed -n 's/^name = "\(.*\)"/\1/p' fuzz/Cargo.toml | grep -v '^commscraft-server-fuzz$'); do
+          for t in $(sed -n 's/^name = "\(.*\)"/\1/p' fuzz/Cargo.toml | grep -v '^commscraft-core-fuzz$'); do
             echo "== $t"
             mkdir -p "fuzz/corpus/$t" "fuzz/artifacts/$t"
             rc=0

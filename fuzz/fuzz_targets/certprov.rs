@@ -1,7 +1,7 @@
 //! GetAndPublishCert from the network: the SOAP request parser, and the CSR checks with a
 //! fixed CA (the first byte selects which).
 #![no_main]
-use commscraft_srv_certprov::{parse_request, CertIssuer, Request};
+use commscraft_core_certprov::{parse_request, CertIssuer, Request};
 use std::sync::OnceLock;
 
 static ISSUER: OnceLock<Option<CertIssuer>> = OnceLock::new();

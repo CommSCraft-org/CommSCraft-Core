@@ -1,4 +1,4 @@
-# CommsCraft Server – instructions for coding agents (same rules as CLAUDE.md)
+# CommSCraft Core – instructions for coding agents (same rules as CLAUDE.md)
 
 A server for the CommSCraft client (https://github.com/NelvinBHV/CommSCraft) on Linux, Windows
 and macOS. It is **not a rebuild of Skype for Business Server**: wherever current best practice or

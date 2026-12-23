@@ -1,0 +1,184 @@
+{{- $name := include "cs.name" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $name }}-cluster
+  replicas: {{ len .Values.nodes }}
+  # Nodes start and stop independently; a rolling update replaces one pod at a time and
+  # waits for it to be ready (each stop drains first).
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels: {{- include "cs.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "cs.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Front ends evenly across Kubernetes nodes (and zones, where labelled): a node failure
+      # takes down as few front ends as possible.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ .Values.spread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels: {{- include "cs.selector" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "cs.selector" . | nindent 14 }}
+      terminationGracePeriodSeconds: {{ add .Values.cluster.drainSeconds 30 }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+        {{- with .Values.podSecurityContext }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      containers:
+        - name: server
+          image: {{ include "cs.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["/etc/commscraft-core/config.toml", "--node", "$(POD_NAME)"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            {{- if .Values.relay.enabled }}
+            # The relay announces the Kubernetes node's IP (its NodePorts answer there).
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            {{- end }}
+            {{- if .Values.av.enabled }}
+            # The A/V MCU's host candidates (reachable inside the cluster only).
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- end }}
+            - name: KRB5_CONFIG
+              value: /etc/commscraft-core/kerberos/krb5.conf
+            - name: KRB5_KTNAME
+              value: FILE:/etc/commscraft-core/kerberos/server.keytab
+          ports:
+            - {name: sip, containerPort: 5061}
+            - {name: cluster, containerPort: {{ .Values.cluster.port }}}
+            - {name: web, containerPort: {{ .Values.webService.targetPort }}}
+            - {name: health, containerPort: {{ .Values.health.port }}}
+          # HTTPS probes (the kubelet does not check the certificate); the answers say only
+          # live or ready. Not ready while starting or draining.
+          startupProbe:
+            httpGet: {path: /livez, port: health, scheme: HTTPS}
+            periodSeconds: 2
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: {path: /livez, port: health, scheme: HTTPS}
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: {path: /readyz, port: health, scheme: HTTPS}
+            periodSeconds: 5
+            failureThreshold: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/commscraft-core/config.toml, subPath: config.toml, readOnly: true}
+            - {name: sip-tls, mountPath: /etc/commscraft-core/tls, readOnly: true}
+            - {name: cluster-tls, mountPath: /etc/commscraft-core/cluster, readOnly: true}
+            - {name: kerberos, mountPath: /etc/commscraft-core/kerberos, readOnly: true}
+            {{- if .Values.secrets.dbCa }}
+            - {name: db-ca, mountPath: /etc/commscraft-core/db, readOnly: true}
+            {{- end }}
+            {{- if .Values.secrets.chatKey }}
+            - {name: chat-key, mountPath: /etc/commscraft-core/chat, readOnly: true}
+            {{- end }}
+            {{- if .Values.secrets.adminCa }}
+            - {name: admin-ca, mountPath: /etc/commscraft-core/admin, readOnly: true}
+            {{- end }}
+            {{- if .Values.relay.enabled }}
+            - {name: relay-key, mountPath: /etc/commscraft-core/relay, readOnly: true}
+            {{- end }}
+            - {name: state, mountPath: /var/lib/commscraft-core}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap: {name: {{ $name }}-config}
+        - name: sip-tls
+          secret: {secretName: {{ .Values.secrets.sipTls }}, defaultMode: 0440}
+        - name: cluster-tls
+          {{- if eq .Values.cluster.identity "csi" }}
+          # SRV-SR-37: a key of this pod only, made on its Kubernetes node and kept in memory;
+          # the certificate names the pod (the node id) for server and client use.
+          csi:
+            driver: csi.cert-manager.io
+            readOnly: true
+            volumeAttributes:
+              csi.cert-manager.io/issuer-name: {{ .Values.cluster.csi.issuerName | quote }}
+              csi.cert-manager.io/issuer-kind: {{ .Values.cluster.csi.issuerKind | quote }}
+              csi.cert-manager.io/issuer-group: {{ .Values.cluster.csi.issuerGroup | quote }}
+              csi.cert-manager.io/common-name: "${POD_NAME}"
+              csi.cert-manager.io/dns-names: "${POD_NAME}"
+              csi.cert-manager.io/key-algorithm: ECDSA
+              csi.cert-manager.io/key-size: "384"
+              csi.cert-manager.io/key-encoding: PKCS8
+              csi.cert-manager.io/key-usages: "digital signature,server auth,client auth"
+              csi.cert-manager.io/duration: {{ .Values.cluster.csi.duration | quote }}
+              csi.cert-manager.io/renew-before: {{ .Values.cluster.csi.renewBefore | quote }}
+              {{- with .Values.podSecurityContext.runAsGroup }}
+              csi.cert-manager.io/fs-group: {{ . | quote }}
+              {{- end }}
+          {{- else }}
+          secret: {secretName: {{ .Values.secrets.clusterTls }}, defaultMode: 0440}
+          {{- end }}
+        - name: kerberos
+          secret: {secretName: {{ .Values.secrets.kerberos }}, defaultMode: 0440}
+        {{- if .Values.secrets.dbCa }}
+        - name: db-ca
+          secret: {secretName: {{ .Values.secrets.dbCa }}, defaultMode: 0440}
+        {{- end }}
+        {{- if .Values.secrets.chatKey }}
+        - name: chat-key
+          secret: {secretName: {{ .Values.secrets.chatKey }}, defaultMode: 0440}
+        {{- end }}
+        {{- if .Values.secrets.adminCa }}
+        - name: admin-ca
+          secret: {secretName: {{ .Values.secrets.adminCa }}, defaultMode: 0440}
+        {{- end }}
+        {{- if .Values.relay.enabled }}
+        - name: relay-key
+          secret: {secretName: {{ .Values.relay.secret }}, defaultMode: 0440}
+        {{- end }}
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+        {{- if not .Values.state.persistence }}
+        - name: state
+          emptyDir: {}
+        {{- end }}
+  {{- if .Values.state.persistence }}
+  volumeClaimTemplates:
+    - metadata:
+        name: state
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- if .Values.state.storageClass }}
+        storageClassName: {{ .Values.state.storageClass }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.state.size }}
+  {{- end }}

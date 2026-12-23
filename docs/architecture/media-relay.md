@@ -114,7 +114,7 @@ ports of `address`, chosen at random from `ports` (default 49152–65535).
   run on own hosts. A LoadBalancer IP is not supported: packets the relay sends first leave
   with the node's address, not the balancer's.
 - **Self-check** (IEC 62443-3-3 SR 3.3, verification of security functions):
-  `commscraft-server --check-relay <config>` on the relay node (as the service user, it needs
+  `commscraft-core --check-relay <config>` on the relay node (as the service user, it needs
   the secret) makes two allocations with tokens of the configured secret, sends data both
   ways as Send/Data Indication and, after Set Active Destination, 50 raw packets there and
   back, tears down and prints the round trip; exit code 1 on any failure. It uses the

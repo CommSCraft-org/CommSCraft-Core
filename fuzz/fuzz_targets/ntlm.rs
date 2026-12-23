@@ -1,7 +1,7 @@
 //! NTLM AUTHENTICATE_MESSAGE from the network (test mode).
 #![no_main]
-use commscraft_srv_auth::NtlmAcceptor;
-use commscraft_srv_ntlm::{Names, NtlmTestMode, TestUser};
+use commscraft_core_auth::NtlmAcceptor;
+use commscraft_core_ntlm::{Names, NtlmTestMode, TestUser};
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     let mut m = NtlmTestMode::new(
