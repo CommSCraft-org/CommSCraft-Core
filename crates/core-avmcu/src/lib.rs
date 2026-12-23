@@ -31,6 +31,19 @@ pub fn energy(pcm: &[i16]) -> u64 {
     sum / pcm.len() as u64
 }
 
+/// The mean square energy of an RFC 6464 audio level, −`dbov` dBov ([RFC 6464] §3, 0 the
+/// loudest, 127 silence), on the scale of [`energy`]: full scale squared, 10^(−dbov/10). An
+/// end-to-end leg's audio is ciphertext, so its level is all the video switch can hear
+/// (SRV-SR-55).
+///
+/// [RFC 6464]: https://www.rfc-editor.org/rfc/rfc6464
+pub fn energy_of_level(dbov: u8) -> u64 {
+    let full = f64::from(i16::MAX).powi(2);
+    let e = full * 10f64.powf(-f64::from(dbov.min(127)) / 10.0);
+    // In range: at most full scale squared, never negative.
+    e as u64
+}
+
 /// The mixing rate and frame.
 pub const RATE: u32 = 16_000;
 pub const FRAME_MS: u32 = 20;

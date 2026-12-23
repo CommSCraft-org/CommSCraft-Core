@@ -204,9 +204,11 @@ Design (inference unless cited):
   credentials (SERVICE to the own address, proof of possession, the Core key's fingerprints in
   `/.well-known/commscraft`); the focus is the delivery service of the meeting's MLS group (INFO
   `application/vnd.commscraft.mls` in the focus dialogs, one member endpoint per user, removal
-  on leaving); the forwarding unit answers `a=sframe` and forwards SFrame audio only among the
-  members, never decoding or mixing it. The Core never holds a meeting key. Video and shared
-  screens in such meetings follow.
+  on leaving); the forwarding unit answers `a=sframe` and forwards SFrame audio and video only
+  among the members, never decoding or mixing it. Video frames are reassembled by the SFrame
+  payload format and sent on with the sender's Video Frame Marking (start, end, key frame)
+  under Cryptex; the video switch hears such legs by their audio level. The Core never holds a
+  meeting key. Shared screens in such meetings follow.
 
 | What | Bound |
 |---|---|

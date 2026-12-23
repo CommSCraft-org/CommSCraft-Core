@@ -309,6 +309,10 @@ impl AvMedia for Av {
             },
             ssrc_range: range,
         });
+        // SRV-SR-55: SFrame video too, with the forwarding unit only.
+        if let Some(v) = vlocal.as_mut() {
+            v.media.sframe = self.sfu;
+        }
         let vkey = vlocal.as_ref().and_then(|v| v.media.key.clone());
         // SRV-SR-26: encrypted media only (SRTP; [MS-SDPEXT] §3.1.5.8).
         let (body, n, nv) = sdp::video::answer_with_video(
@@ -331,7 +335,15 @@ impl AvMedia for Av {
         if n.sframe && n.sfu.is_none() {
             return Err(488);
         }
+        // An end-to-end leg sends SFrame video or none; a plain leg no SFrame video (the two
+        // never cross, SRV-SR-55).
+        if nv.as_ref().is_some_and(|v| v.sframe != n.sframe) {
+            return Err(488);
+        }
         local.sframe = n.sframe;
+        if let (Some(vl), Some(v)) = (vlocal.as_mut(), nv.as_ref()) {
+            vl.media.sframe = v.sframe;
+        }
         media.start(&n, false, CNAME, now).map_err(|_| 488u16)?;
         if let (Some(k), Some(tag)) = (local.key.as_mut(), n.remote_key.as_ref().map(|r| r.tag)) {
             k.tag = tag;
@@ -421,8 +433,11 @@ struct Leg {
     heard: bool,
     /// The SSRC of its client's audio as last reported (forwarding unit legs).
     ssrc: Option<u32>,
-    /// SFrame audio of an end-to-end meeting (SRV-SR-55).
+    /// SFrame audio and video of an end-to-end meeting (SRV-SR-55).
     sframe: bool,
+    /// An SFrame leg: its loudest audio level since the last frame (RFC 6464, from its
+    /// packets' header extension), for the video switch.
+    level: u64,
 }
 
 /// The forwarding group of a leg: SFrame legs only among themselves (SRV-SR-55), so no
@@ -483,7 +498,8 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                     let video = video.map(|(mut v, sends, layered)| {
                         // Ask a sender for its video (as a CommSCraft client asks its peer); on
                         // the forwarding unit's terms in two sizes, the small one for the slots.
-                        if sends && layered {
+                        // SFrame: one stream, no further simulcast stream.
+                        if sends && layered && !sframe {
                             v.request_video_entries(
                                 feedback::SOURCE_ANY,
                                 vec![wanted(), wanted_small()],
@@ -492,7 +508,8 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                         } else if sends {
                             v.request_video(feedback::SOURCE_ANY, wanted(), now);
                         }
-                        let a = switch.add(leg, &conference, sends);
+                        // SRV-SR-55: SFrame video only among SFrame legs.
+                        let a = switch.add(leg, &forwarding_group(&conference, sframe), sends);
                         (v, a)
                     });
                     let (video, actions) = match video {
@@ -507,6 +524,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                             heard: true,
                             ssrc: None,
                             sframe,
+                            level: 0,
                         },
                     );
                     key_frames(&mut legs, actions, now);
@@ -565,7 +583,12 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                     l.ssrc = Some(s);
                     sources.push((id, s));
                 }
-                let to = forwarder.on_packet(id, l.media.level_of(&p));
+                let level = l.media.level_of(&p);
+                // The video switch hears an SFrame leg by its audio level alone.
+                if let Some((true, dbov)) = level.filter(|_| l.sframe) {
+                    l.level = l.level.max(commscraft_core_avmcu::energy_of_level(dbov));
+                }
+                let to = forwarder.on_packet(id, level);
                 if !to.is_empty() {
                     forwards.push((to, p));
                 }
@@ -575,11 +598,12 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
             };
             for e in v.poll(now) {
                 match e {
+                    // An SFrame leg's frame is ciphertext with the sender's I bit (SRV-SR-55).
                     Event::Video(VideoEvent::AccessUnit { data, idr }) => {
-                        units.push((id, data, idr, 0))
+                        units.push((id, data, idr, 0, l.sframe))
                     }
                     Event::Video(VideoEvent::LayerAccessUnit { prid, data, idr }) => {
-                        units.push((id, data, idr, prid))
+                        units.push((id, data, idr, prid, l.sframe))
                     }
                     Event::Video(VideoEvent::KeyFrameRequested) => lost.push(id),
                     Event::Video(VideoEvent::SourceRequested { msi, .. }) => asks.push((id, msi)),
@@ -632,16 +656,24 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
         // The dominant speaker's pictures to those who see it, and every slot's source to its
         // receivers.
         let ts = video_clock(now);
-        for (from, data, idr, prid) in units {
+        for (from, data, idr, prid, sframe) in units {
             let (targets, asked) = switch.forward_layer(from, prid, idr, now);
             key_frames(&mut legs, asked, now);
             for (to, slot) in targets {
-                if let Some(v) = legs.get_mut(&to).and_then(|l| l.video.as_mut()) {
-                    if slot == 0 {
-                        v.send_access_unit(&data, ts, now);
-                    } else {
-                        v.send_slot_access_unit(slot, &data, ts, now);
-                    }
+                let Some(l) = legs.get_mut(&to) else {
+                    continue;
+                };
+                // SFrame and plain video never cross (the switch's groups keep them apart).
+                if l.sframe != sframe {
+                    continue;
+                }
+                let Some(v) = l.video.as_mut() else {
+                    continue;
+                };
+                match (sframe, slot) {
+                    (true, _) => v.send_sframe_unit(slot, &data, idr, ts, now),
+                    (false, 0) => v.send_access_unit(&data, ts, now),
+                    (false, _) => v.send_slot_access_unit(slot, &data, ts, now),
                 }
             }
         }
@@ -684,7 +716,8 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
             for (&id, l) in legs.iter_mut() {
                 // An SFrame leg's audio is ciphertext to the MCU: never played out or mixed.
                 if l.sframe {
-                    switch.audio(id, 0);
+                    switch.audio(id, if l.heard { l.level } else { 0 });
+                    l.level = 0;
                     continue;
                 }
                 let pcm = l.media.playout();
@@ -1361,6 +1394,129 @@ mod tests {
             av.leave(l);
         }
         for m in [&mut aa, &mut ab, &mut av_a, &mut av_b, &mut c] {
+            m.stop(now_ms());
+        }
+    }
+
+    /// A member of an end-to-end meeting with audio and video, on the unit's terms; `e2ee_video`
+    /// false: its video line offers no SFrame (a client that would send video in clear).
+    fn e2ee_video_client(
+        av: &mut Av,
+        leg: u64,
+        ip: IpAddr,
+        own: u32,
+        e2ee_video: bool,
+    ) -> Result<(CallMedia, CallMedia), u16> {
+        let now = now_ms();
+        let key = commscraft_sframe::media::EpochKey {
+            epoch: 1,
+            base_key: zeroize::Zeroizing::new(vec![9; commscraft_sframe::mls::EXPORTER_LEN]),
+            group_size: 3,
+            own_index: own,
+        };
+        let (mut a, _) = CallMedia::prepare(ip, None, now).unwrap();
+        let (mut v, _) = CallMedia::prepare_video(ip, None, now).unwrap();
+        for m in [&mut a, &mut v] {
+            m.allow_sources();
+        }
+        a.enable_e2ee();
+        a.add_e2ee_key(&key);
+        if e2ee_video {
+            v.enable_e2ee();
+            v.add_e2ee_key(&key);
+        }
+        let local = a.local_description();
+        let range = ssrc_range();
+        let vlocal = sdp::video::VideoLocal {
+            codecs: Vec::new(),
+            media: sdp::Local {
+                key: Some(v.key().clone()),
+                ..v.local_description()
+            },
+            ssrc_range: range,
+        };
+        let offer =
+            sdp::video::offer_with_video(&local, &vlocal, sdp::Encryption::Required).unwrap();
+        let answer = av.join(leg, "conf", offer.as_bytes())?;
+        let n = sdp::answer_to_offer(
+            answer.as_bytes(),
+            local.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap();
+        let nv = sdp::video::video_answer_to_offer(
+            answer.as_bytes(),
+            vlocal.media.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap()
+        .expect("the MCU takes video");
+        assert!(
+            nv.sframe && nv.frame_marking.is_some(),
+            "SFrame video answered"
+        );
+        a.start(&n, true, "client@test", now).unwrap();
+        v.start_video(&nv, range, layout().unwrap(), true, "client@test", now)
+            .unwrap();
+        Ok((a, v))
+    }
+
+    /// SRV-SR-55: end-to-end video at the unit.
+    /// - A member's key frame reaches the other member, who decrypts it. It is forwarded as
+    ///   SFrame and passes the unit as ciphertext.
+    /// - A client on the unit's terms without SFrame gets none of it.
+    /// - A member that offers its video in clear is refused.
+    #[test]
+    fn end_to_end_video_reaches_only_members() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let (mut aa, mut va) = e2ee_video_client(&mut av, 1, ip, 0, true).unwrap();
+        let (mut ab, mut vb) = e2ee_video_client(&mut av, 2, ip, 1, true).unwrap();
+        let (mut ac, mut vc) = video_client_on(&mut av, 3, ip, true);
+        let idr: Vec<u8> = [
+            &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
+            &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
+            &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0][..],
+            &vec![0x5a; 2500][..],
+        ]
+        .concat();
+        let (mut at_b, mut at_c) = (0, 0);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        let mut ts = 0u32;
+        while now_ms() < deadline && at_b < 3 {
+            let now = now_ms();
+            for m in [&mut aa, &mut ab, &mut ac, &mut va] {
+                m.poll(now);
+            }
+            for e in vb.poll(now) {
+                if let Event::Video(VideoEvent::AccessUnit { idr: true, data }) = e {
+                    assert_eq!(data, idr, "decrypted by B");
+                    at_b += 1;
+                }
+            }
+            for e in vc.poll(now) {
+                if let Event::Video(VideoEvent::AccessUnit { .. }) = e {
+                    at_c += 1;
+                }
+            }
+            if Instant::now() >= next {
+                next += Duration::from_millis(33);
+                ts = ts.wrapping_add(3000);
+                va.send_access_unit(&idr, ts, now);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(at_b >= 3, "A's key frames reached B: {at_b}");
+        assert_eq!(at_c, 0, "nothing of A's video at C");
+        assert_eq!(vb.video_e2ee_dropped(), 0);
+        // End-to-end audio with video in clear: refused.
+        assert_eq!(e2ee_video_client(&mut av, 4, ip, 2, false).err(), Some(488));
+        for (leg, m) in [(1, &mut aa), (2, &mut ab), (3, &mut ac)] {
+            av.leave(leg);
+            m.stop(now_ms());
+        }
+        for m in [&mut va, &mut vb, &mut vc] {
             m.stop(now_ms());
         }
     }
