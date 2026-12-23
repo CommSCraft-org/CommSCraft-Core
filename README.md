@@ -7,8 +7,8 @@ Server either way.
 
 | | |
 |---|---|
-| Status | registrar and authentication (Kerberos, TLS-DSK), presence, IM, address book (LDAP import, DLX), clustering over mutual TLS with PostgreSQL HA, conferences (focus, IM MCU, persistent chat), media relay (MS-TURN and RFC 8656 TURN over UDP) and an A/V MCU (audio mixed, or forwarded through a selective forwarding unit to CommSCraft clients that offer it, each source named in the roster; the dominant speaker's video); container image and Helm chart. Not yet production-ready (operations guide, packages, media nodes and fail-over of media are still open) |
-| Clients | CommSCraft only (Linux now; Windows and macOS planned); Microsoft's SfB clients are no goal |
+| Status | registrar and authentication (Kerberos, TLS-DSK), presence, IM, address book (LDAP import, DLX), clustering over mutual TLS with PostgreSQL HA, conferences (focus, IM MCU, persistent chat), media relay (MS-TURN and RFC 8656 TURN over UDP) and an A/V MCU (audio mixed, or forwarded through a selective forwarding unit to CommSCraft Connect clients that offer it, each source named in the roster; the dominant speaker's video); container image and Helm chart. Not yet production-ready (operations guide, packages, media nodes and fail-over of media are still open) |
+| Clients | CommSCraft Connect only (Linux now; Windows and macOS planned); Microsoft's SfB clients are no goal |
 | Goal | high protection needs under BSI IT-Grundschutz and the frameworks in `docs/security.md`; highly available; 10 000–100 000 users |
 | Delivery | container images (Docker, Podman, OpenShift, Kubernetes); packages for RHEL and compatible, SLES, Debian, Ubuntu LTS (planned); open to vulnerability scanners, SIEM-ready |
 | Licence | MIT or Apache-2.0 |

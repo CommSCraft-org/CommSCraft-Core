@@ -43,7 +43,7 @@ vulnerability scanners and monitored through a SIEM.
   clustering, storage and the focus–MCU interface are our own design.
 - The lab's Skype for Business Server is observed only on the wire (what a client sees).
 - `Dokumentation/` (third-party PDFs/HTML/CHM) is never committed.
-- The CommSCraft client's code is our own (MIT/Apache-2.0) and may be reused; the server follows
+- The CommSCraft Connect client's code is our own (MIT/Apache-2.0) and may be reused; the server follows
   the specifications it implements, not the client's tolerance.
 
 ## Security by design (BSI high protection needs)

@@ -1,6 +1,6 @@
 # Persistent chat (P4)
 
-Chat rooms that keep their messages, for the CommSCraft client's function 20 and every client
+Chat rooms that keep their messages, for the CommSCraft Connect client's function 20 and every client
 that speaks [MS-XCCOSIP]. Code: `crates/core-conf/src/pchat.rs` (sans-I/O),
 `crates/core-store/src/chat.rs` (rooms, sealed chats), `apps/commscraft-core/src/meetings.rs`
 (writer, loader, retention), admin API `crates/core-web/src/admin.rs`.
@@ -21,7 +21,7 @@ that speaks [MS-XCCOSIP]. Code: `crates/core-conf/src/pchat.rs` (sans-I/O),
 | Every chat the server sends carries `originatingMessageId` (envid and seqid of the client's grpchat), to the sender and to everybody else; a client tells its own chats by matching it against the chats it has pending, not by its presence | [MS-XCCOSIP] §3.2.6.5 step 6, pp. 69–70; §4.6, p. 77; §3.1.14.5, p. 56 | documented |
 | messageSizeLimit 8000 | [MS-XCCOSIP] §4.1, p. 73 (example value) | documented (example) |
 | aib key = permission bitmap of the role (3456 = join + chat + history + view) | [MS-XCCOSIP] §4.2, p. 74 | recomputed |
-| SDP of the INVITE (IM, `text/plain`) and Content-Type of the INFO (`text/plain`) | not defined; the CommSCraft client's choice | inference |
+| SDP of the INVITE (IM, `text/plain`) and Content-Type of the INFO (`text/plain`) | not defined; the CommSCraft Connect client's choice | inference |
 
 ## Design decisions (inference / own)
 
