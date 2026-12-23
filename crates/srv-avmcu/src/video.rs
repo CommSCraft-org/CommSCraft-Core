@@ -22,6 +22,11 @@ pub const HOLD: u32 = 50;
 /// Further sources a receiver of the forwarding unit may subscribe to besides its main video
 /// (design: the gallery of the client shows four tiles at once).
 pub const MAX_EXTRA: usize = 3;
+/// A sender counts as sending its small simulcast stream (priority ID 1) while one of its
+/// access units arrived within this time (design: a dropped stream falls back within a second).
+pub const LAYER_FRESH_MS: u64 = 1000;
+/// A slot that has not yet taken a stream.
+const NO_LAYER: u8 = u8::MAX;
 
 /// What a receiver asked for (its last video source request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +55,10 @@ struct VLeg {
     /// Forwarding unit receivers: further sources besides the main video, each in its own slot
     /// (1 … [`MAX_EXTRA`]) with its own key frame state: `(source, synced)`.
     extra: [Option<(u64, bool)>; MAX_EXTRA],
+    /// The simulcast stream each further slot takes (0 or 1; [`NO_LAYER`] before the first).
+    extra_prid: [u8; MAX_EXTRA],
+    /// As a sender: when its small stream (priority ID 1) last arrived.
+    small_at: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +97,8 @@ impl VideoSwitch {
                 synced: false,
                 level: 0,
                 extra: [None; MAX_EXTRA],
+                extra_prid: [NO_LAYER; MAX_EXTRA],
+                small_at: None,
             },
         );
         let c = self.confs.entry(conference.to_string()).or_default();
@@ -310,6 +321,9 @@ impl VideoSwitch {
             Some(s) if x.is_some_and(|(o, _)| o == s) => Vec::new(),
             Some(s) => {
                 *x = Some((s, false));
+                if let Some(p) = l.extra_prid.get_mut(i) {
+                    *p = NO_LAYER;
+                }
                 vec![Action::KeyFrame(s)]
             }
             None => {
@@ -347,6 +361,77 @@ impl VideoSwitch {
             }
         }
         to
+    }
+
+    /// An access unit of `from`'s simulcast stream `prid` (0: the large one, 1: the small one)
+    /// for the forwarding unit: `(receiver, slot)` pairs and key frame requests. The main video
+    /// (slot 0) takes stream 0; the further slots take stream 1 while it is fresh
+    /// ([`LAYER_FRESH_MS`]), else stream 0, so a sender without simulcast is forwarded as
+    /// before. A slot that changes stream starts again at the new stream's key frame, asked
+    /// for at once. Further priority IDs are not forwarded.
+    pub fn forward_layer(
+        &mut self,
+        from: u64,
+        prid: u8,
+        idr: bool,
+        now: u64,
+    ) -> (Vec<(u64, u8)>, Vec<Action>) {
+        if prid > 1 {
+            return (Vec::new(), Vec::new());
+        }
+        let small_fresh = {
+            let Some(src) = self.legs.get_mut(&from) else {
+                return (Vec::new(), Vec::new());
+            };
+            if prid == 1 {
+                src.small_at = Some(now);
+            }
+            src.small_at
+                .is_some_and(|t| now.saturating_sub(t) < LAYER_FRESH_MS)
+        };
+        let mut to: Vec<(u64, u8)> = if prid == 0 {
+            self.forward(from, idr)
+                .into_iter()
+                .map(|id| (id, 0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut actions = Vec::new();
+        let take = u8::from(small_fresh);
+        for (&id, l) in self.legs.iter_mut() {
+            if id == from {
+                continue;
+            }
+            for (i, (x, p)) in l.extra.iter_mut().zip(l.extra_prid.iter_mut()).enumerate() {
+                let Some((s, synced)) = x.as_mut() else {
+                    continue;
+                };
+                if *s != from {
+                    continue;
+                }
+                if *p != take {
+                    // A stream change of a running slot needs the new stream's key frame,
+                    // unless this unit is one; a new slot asked for one already (set_slot).
+                    let at_key = prid == take && idr;
+                    if *p != NO_LAYER && !at_key && !actions.contains(&Action::KeyFrame(from)) {
+                        actions.push(Action::KeyFrame(from));
+                    }
+                    *p = take;
+                    *synced = false;
+                }
+                if *p != prid {
+                    continue;
+                }
+                if !*synced && idr {
+                    *synced = true;
+                }
+                if *synced {
+                    to.push((id, (i + 1) as u8));
+                }
+            }
+        }
+        (to, actions)
     }
 
     /// The source in a receiver's slot (0: the main video), for its key frame requests.
@@ -546,5 +631,63 @@ mod tests {
         let _ = s.request(1, Want::Leg(other));
         assert_eq!(s.source_of(1), Some(other));
         assert_eq!(s.source_in(1, 1), None);
+    }
+
+    /// Simulcast (SRV-SR-52): the main video takes a sender's large stream, a further slot its
+    /// small one while it is fresh, each from its own key frame; without the small stream the
+    /// slot takes the large one (a sender without simulcast as before), and a stream change of a
+    /// running slot asks for a key frame once and starts again there; other priority IDs and
+    /// unknown senders are not forwarded.
+    #[test]
+    fn slots_take_the_small_simulcast_stream() {
+        let mut s = VideoSwitch::default();
+        for id in 1..=3 {
+            let _ = s.add(id, "c", true);
+        }
+        // Receiver 1 sees 2 as its main video and 3 in slot 1; receiver 2 sees 3 as main.
+        let _ = s.request(1, Want::Leg(2));
+        let _ = s.request(2, Want::Leg(3));
+        assert_eq!(s.set_slot(1, 1, Some(3)), vec![Action::KeyFrame(3)]);
+        // 3 starts with its large stream: the slot takes it until the small one comes, then
+        // moves at the small stream's first key frame without asking again.
+        let (big, a) = s.forward_layer(3, 0, true, 0);
+        assert!(big.contains(&(2, 0)) && big.contains(&(1, 1)), "{big:?}");
+        assert!(a.is_empty(), "{a:?}");
+        let (small, a) = s.forward_layer(3, 1, true, 10);
+        assert_eq!(small, vec![(1, 1)]);
+        assert!(a.is_empty(), "at a key frame: {a:?}");
+        let (big, _) = s.forward_layer(3, 0, false, 40);
+        assert!(big.contains(&(2, 0)) && !big.contains(&(1, 1)), "{big:?}");
+        let (small, _) = s.forward_layer(3, 1, false, 50);
+        assert_eq!(small, vec![(1, 1)]);
+        // The small stream stops: the slot falls back to the large one at its key frame.
+        let late = 50 + LAYER_FRESH_MS;
+        let (big, a) = s.forward_layer(3, 0, false, late);
+        assert_eq!(a, vec![Action::KeyFrame(3)]);
+        assert!(!big.contains(&(1, 1)), "not before the key frame");
+        let (big, a) = s.forward_layer(3, 0, true, late + 40);
+        assert!(a.is_empty());
+        assert!(big.contains(&(1, 1)) && big.contains(&(2, 0)), "{big:?}");
+        // It comes back: the slot moves to it at its key frame, once asked for.
+        let (small, a) = s.forward_layer(3, 1, false, late + 80);
+        assert_eq!(a, vec![Action::KeyFrame(3)]);
+        assert!(small.is_empty());
+        let (big, _) = s.forward_layer(3, 0, false, late + 90);
+        assert!(!big.contains(&(1, 1)), "{big:?}");
+        let (small, a) = s.forward_layer(3, 1, true, late + 120);
+        assert!(a.is_empty());
+        assert_eq!(small, vec![(1, 1)]);
+        // A sender without simulcast: its slot takes the only stream.
+        assert_eq!(s.set_slot(3, 1, Some(2)), vec![Action::KeyFrame(2)]);
+        let (only, _) = s.forward_layer(2, 0, true, late + 200);
+        assert!(only.contains(&(3, 1)) && only.contains(&(1, 0)), "{only:?}");
+        assert_eq!(
+            s.forward_layer(2, 2, true, late + 210),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            s.forward_layer(77, 0, true, late + 210),
+            (Vec::new(), Vec::new())
+        );
     }
 }

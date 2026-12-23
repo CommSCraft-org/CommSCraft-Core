@@ -1,6 +1,6 @@
 # Security model – CommsCraft Server
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -634,6 +634,21 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     for each stream; a re-INVITE keeps the association.
   - The unit still decrypts (hop by hop, SRV-SR-49): DTLS makes the leg's keys post-quantum
     and keeps them out of SIP, it does not make the meeting end to end.
+- **SRV-SR-52** Simulcast streams chosen per receiver on the forwarding unit.
+  - A sending leg whose video line took the unit's terms is asked in one video source request
+    for two sizes ([MS-RTP] §2.2.12.2: an MCU's request may have several entries): 640x480 and
+    320x240. A CommSCraft client then sends two H.264 UC streams (MS-H264PF §3.1.5.3), the
+    small one under its SSRC `range start + 1`.
+  - The leg takes at most two further streams (priority IDs 1 and 2), each with its own replay
+    window and depacketizer, no FEC, never in place of the main stream (the client's SR-95);
+    other SSRCs of the range keep the rules of the main stream.
+  - The main video gets the large stream; a further slot gets the small one while it arrived
+    within one second, else the large one, so a sender without simulcast (VP9/AV1, Skype for
+    Business, simulcast off) is forwarded as before. A slot changes stream only at a key
+    frame of the new stream, asked for once; priority IDs above 1 are not forwarded.
+  - Why: three small slots cost a receiver about a quarter of the bandwidth and decoding of
+    three large ones (inference from the pixel count), which bounds what one receiver takes in
+    (NIST SC-5, ENS mp.s.4).
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -990,5 +1005,6 @@ BSI TR-02102-1 2026-01, CCN-STIC 807 (November 2026), RD 311/2022 Annex II (ENS)
 | CCN-STIC 807 §2, §6 (documented): classical asymmetric mechanisms in ALTA only until 31 December 2027; SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768 are Recommended. TR-02102-2 §3.4.2 (documented): (EC)DHE alone recommended only until the end of 2031. NIST SC-12, SC-13 (High, documented) | MCU legs of CommSCraft clients keyed by hybrid DTLS (SRV-SR-51) | `avmcu::tests::legs_take_post_quantum_dtls_when_offered` (DTLS answer without a key, SecP384r1MLKEM1024 on the leg, voice forwarded and mixed, a client without DTLS on GCM, a re-INVITE keeps DTLS); the client's `dimpl` and `call-media` tests |
 | CCN-STIC 807 §4 (documented): classical authentication keeps a protocol Recommended with EC keys of at least 384 bits. TR-02102-2 Table 11 (documented): `ecdsa_secp384r1_sha384` | DTLS certificates P-384 with ECDSA-SHA-384 (the client's library) | The client's `dimpl` signature tests |
 | MST VK.2.2.01 footnote 23 (documented): keys known to the provider | With DTLS a leg's keys are not in the signalling; the unit still decrypts and the client calls the meeting hop by hop | As above; the client's `ui::the_call_window_shows_the_connection_quality` |
+| NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1, SR 7.2 (documented titles). ENS mp.s.4 (documented). NIST SI-10 (High, documented) | Simulcast on the forwarding unit (SRV-SR-52): at most 2 further streams per sender, each with a replay window and bounded depacketizer; slots get the small stream; a stream change only at a key frame, asked for once | `video::tests::slots_take_the_small_simulcast_stream`, `avmcu::tests::a_slot_takes_the_small_simulcast_stream`; the client's `media::video_tests::the_unit_takes_simulcast_streams_apart` |
 | NIST CM-7 (High, documented). MST VK.2.2.08, VK.2.4.02 (documented): unneeded features can be switched off | `[media] srtp_gcm`, `dtls_srtp`, `sfu`, `turn_rfc8656` each switch off on their own | `config::tests::the_media_section_defaults_to_dtls_srtp` |
 

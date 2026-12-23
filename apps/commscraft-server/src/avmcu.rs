@@ -48,8 +48,9 @@ enum Cmd {
         leg: u64,
         conference: String,
         media: Box<CallMedia>,
-        /// The video stream and whether the client sends video.
-        video: Option<(Box<CallMedia>, bool)>,
+        /// The video stream, whether the client sends video, and whether its video line took
+        /// the forwarding unit's terms (then it is asked for simulcast, SRV-SR-52).
+        video: Option<(Box<CallMedia>, bool, bool)>,
         /// The client took the forwarding unit's terms (SRV-SR-49).
         forwarded: bool,
     },
@@ -109,6 +110,20 @@ fn layout() -> Option<commscraft_h264uc::StreamLayout> {
 
 /// What the MCU asks a sending client for ([MS-RTP] §2.2.12.2, p. 32): H.264 UC up to VGA,
 /// 15 or 30 fps, constrained baseline, 500 … 600 kbit/s – as the CommSCraft client asks.
+/// The small simulcast stream the MCU asks a sender on the forwarding unit's terms for besides
+/// [`wanted`], for the further slots (SRV-SR-52; design: a quarter of the pixels, the gallery's
+/// small tiles).
+fn wanted_small() -> feedback::VsrEntry {
+    feedback::VsrEntry {
+        max_width: 320,
+        max_height: 240,
+        max_pixels: 320 * 240,
+        min_bitrate: 50_000,
+        bitrate_per_level: 50_000,
+        ..wanted()
+    }
+}
+
 fn wanted() -> feedback::VsrEntry {
     feedback::VsrEntry {
         payload_type: sdp::video::H264UC_PT,
@@ -326,7 +341,7 @@ impl AvMedia for Av {
                     nv.direction,
                     sdp::Direction::SendRecv | sdp::Direction::SendOnly
                 );
-                Some((Box::new(v), sends))
+                Some((Box::new(v), sends, self.sfu && nv.sfu))
             }
             _ => {
                 vlocal = None;
@@ -433,9 +448,16 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                         forwarder.add(leg, &conference);
                     }
                     let now = now_ms();
-                    let video = video.map(|(mut v, sends)| {
-                        // Ask a sender for its video (as a CommSCraft client asks its peer).
-                        if sends {
+                    let video = video.map(|(mut v, sends, layered)| {
+                        // Ask a sender for its video (as a CommSCraft client asks its peer); on
+                        // the forwarding unit's terms in two sizes, the small one for the slots.
+                        if sends && layered {
+                            v.request_video_entries(
+                                feedback::SOURCE_ANY,
+                                vec![wanted(), wanted_small()],
+                                now,
+                            );
+                        } else if sends {
                             v.request_video(feedback::SOURCE_ANY, wanted(), now);
                         }
                         let a = switch.add(leg, &conference, sends);
@@ -521,7 +543,10 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
             for e in v.poll(now) {
                 match e {
                     Event::Video(VideoEvent::AccessUnit { data, idr }) => {
-                        units.push((id, data, idr))
+                        units.push((id, data, idr, 0))
+                    }
+                    Event::Video(VideoEvent::LayerAccessUnit { prid, data, idr }) => {
+                        units.push((id, data, idr, prid))
                     }
                     Event::Video(VideoEvent::KeyFrameRequested) => lost.push(id),
                     Event::Video(VideoEvent::SourceRequested { msi, .. }) => asks.push((id, msi)),
@@ -574,8 +599,10 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
         // The dominant speaker's pictures to those who see it, and every slot's source to its
         // receivers.
         let ts = video_clock(now);
-        for (from, data, idr) in units {
-            for (to, slot) in switch.forward_slots(from, idr) {
+        for (from, data, idr, prid) in units {
+            let (targets, asked) = switch.forward_layer(from, prid, idr, now);
+            key_frames(&mut legs, asked, now);
+            for (to, slot) in targets {
                 if let Some(v) = legs.get_mut(&to).and_then(|l| l.video.as_mut()) {
                     if slot == 0 {
                         v.send_access_unit(&data, ts, now);
@@ -1235,6 +1262,120 @@ mod tests {
         }
         assert!(main, "the main video");
         assert!(slot, "B in slot 1");
+        for l in 1..=3 {
+            av.leave(l);
+        }
+        for m in [&mut aa, &mut ab, &mut ac, &mut va, &mut vb, &mut vc] {
+            m.stop(now_ms());
+        }
+    }
+
+    /// SRV-SR-52: a sender on the forwarding unit's terms is asked for two sizes; it sends both
+    /// streams, and a receiver's slot gets the small one (priority ID 1), never the large one.
+    #[test]
+    fn a_slot_takes_the_small_simulcast_stream() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let (mut aa, mut va) = video_client_on(&mut av, 1, ip, true);
+        let (mut ab, mut vb) = video_client_on(&mut av, 2, ip, true);
+        let (mut ac, mut vc) = video_client_on(&mut av, 3, ip, true);
+        let layer = |prid: u8, w: u16, h: u16| commscraft_h264uc::LayerDescription {
+            coded_width: w,
+            coded_height: h,
+            display_width: w,
+            display_height: h,
+            bitrate: 300_000,
+            fps_idx: commscraft_h264uc::fps_index(300).unwrap(),
+            layer_type: 0,
+            prid,
+            constrained_baseline: true,
+        };
+        let both =
+            commscraft_h264uc::StreamLayout::full(vec![layer(0, 640, 480), layer(1, 320, 240)])
+                .unwrap();
+        assert!(vb.set_video_layout(both));
+        let unit = |mark: u8| -> Vec<u8> {
+            [
+                &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
+                &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
+                &[0, 0, 0, 1, 0x65, 0x88, mark, 0x21, 0xa0][..],
+            ]
+            .concat()
+        };
+        let msi_b = commscraft_srv_conf::media_source_ids(2).1;
+        let (mut two_sizes, mut small, mut large_in_slot) = (false, false, false);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        let mut asked_at = None;
+        let mut ts = 0u32;
+        while now_ms() < deadline && !(two_sizes && small) {
+            let now = now_ms();
+            for m in [&mut aa, &mut ab, &mut ac, &mut va] {
+                m.poll(now);
+            }
+            for e in vb.poll(now) {
+                if let Event::Video(VideoEvent::SourceRequested { entries, .. }) = e {
+                    let sizes: Vec<(u16, u16)> = entries
+                        .iter()
+                        .map(|e| (e.max_width, e.max_height))
+                        .collect();
+                    if sizes == [(640, 480), (320, 240)] {
+                        two_sizes = true;
+                    }
+                }
+            }
+            if asked_at.is_none_or(|t| now.saturating_sub(t) > 1000) {
+                asked_at = Some(now);
+                vc.request_video_slot(1, msi_b, commscraft_rtp::feedback::VsrEntry::default(), now);
+            }
+            for e in vc.poll(now) {
+                if let Event::Video(VideoEvent::SlotAccessUnit { slot: 1, data, .. }) = e {
+                    if data.windows(3).any(|w| w == [0x65, 0x88, 0xcc]) {
+                        small = true;
+                    }
+                    if data.windows(3).any(|w| w == [0x65, 0x88, 0xbb]) {
+                        large_in_slot = true;
+                    }
+                }
+            }
+            if Instant::now() >= next {
+                next += Duration::from_millis(33);
+                ts = ts.wrapping_add(3000);
+                va.send_access_unit(&unit(0xaa), ts, now);
+                vb.send_layer_access_unit(0, &unit(0xbb), ts, now);
+                vb.send_layer_access_unit(1, &unit(0xcc), ts, now);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(two_sizes, "B asked for two sizes");
+        assert!(small, "B's small stream in C's slot 1");
+        // Before the small stream's first picture the slot may take the large one
+        // (`large_in_slot`); once the small one runs, the slot keeps it.
+        let _ = large_in_slot;
+        let mut large_after = false;
+        let until = now_ms() + 1500;
+        while now_ms() < until {
+            let now = now_ms();
+            for m in [&mut aa, &mut ab, &mut ac, &mut va, &mut vb] {
+                m.poll(now);
+            }
+            for e in vc.poll(now) {
+                if let Event::Video(VideoEvent::SlotAccessUnit { slot: 1, data, .. }) = e {
+                    if data.windows(3).any(|w| w == [0x65, 0x88, 0xbb]) {
+                        large_after = true;
+                    }
+                }
+            }
+            if Instant::now() >= next {
+                next += Duration::from_millis(33);
+                ts = ts.wrapping_add(3000);
+                va.send_access_unit(&unit(0xaa), ts, now);
+                vb.send_layer_access_unit(0, &unit(0xbb), ts, now);
+                vb.send_layer_access_unit(1, &unit(0xcc), ts, now);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!large_after, "the slot keeps the small stream");
         for l in 1..=3 {
             av.leave(l);
         }
