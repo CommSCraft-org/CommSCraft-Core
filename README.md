@@ -1,6 +1,6 @@
 # CommSCraft Core
 
-A server for the [CommSCraft](https://github.com/NelvinBHV/CommSCraft) client, in Rust. It is not
+A server for the [CommSCraft Connect](https://github.com/CommSCraft-org/CommSCraft-Connect) client, in Rust. It is not
 a rebuild of Skype for Business Server: where current best practice or web technology is more
 secure and faster, the server uses it. The client keeps working with a real Skype for Business
 Server either way.

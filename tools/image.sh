@@ -13,7 +13,7 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$HERE/Cargo.toml" | head -1)
 TAG=${1:-commscraft-core:$VERSION}
 ENGINE=${ENGINE:-$(command -v podman || command -v docker)}
 # The client commit the server is built against (Cargo.lock: git+…?tag=vX#<commit>).
-CLIENT_REVISION=$(sed -n 's/^source = "git+https:\/\/github.com\/NelvinBHV\/CommSCraft?tag=[^#]*#\([0-9a-f]*\)"$/\1/p' "$HERE/Cargo.lock" | head -1)
+CLIENT_REVISION=$(sed -n 's/^source = "git+https:\/\/github.com\/CommSCraft-org\/CommSCraft-Connect?tag=[^#]*#\([0-9a-f]*\)"$/\1/p' "$HERE/Cargo.lock" | head -1)
 CTX=$(mktemp -d /var/tmp/commscraft-image.XXXXXX)
 trap 'rm -rf "$CTX"' EXIT
 $G -C "$HERE" archive HEAD | tar -x -C "$CTX"

@@ -1,6 +1,6 @@
 # CommSCraft Core – instructions for Claude (same rules as AGENTS.md)
 
-A server for the CommSCraft client (https://github.com/NelvinBHV/CommSCraft) on Linux, Windows
+A server for the CommSCraft Connect client (https://github.com/CommSCraft-org/CommSCraft-Connect) on Linux, Windows
 and macOS. It is **not a rebuild of Skype for Business Server**: wherever current best practice or
 web technology is more secure and above all faster, the server uses it. The hard limit is the
 client: it keeps working with a real Skype for Business Server (its SfB protocols stay; ways to

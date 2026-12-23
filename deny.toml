@@ -34,4 +34,4 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # The CommSCraft client (our own crates), pinned by tag in Cargo.toml.
-allow-git = ["https://github.com/NelvinBHV/CommSCraft"]
+allow-git = ["https://github.com/CommSCraft-org/CommSCraft-Connect"]
