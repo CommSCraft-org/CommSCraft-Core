@@ -3,7 +3,8 @@
 //! our requests, then timers and endpoints that go away. Scheduled meetings: a hostile
 //! scheduling command next to a stored meeting, and what the server would store loaded back.
 //! Persistent chat ([MS-XCCOSIP]): a hostile XCCOS document on the channel server after a
-//! join, then answers to our INFOs, timers and the endpoint going away.
+//! join, then answers to our INFOs, timers and the endpoint going away. End-to-end meetings:
+//! hostile delivery-service messages in the focus dialog after a group was made.
 #![no_main]
 use commscraft_sip_msg::Message;
 use commscraft_core_auth::Random;
@@ -186,6 +187,26 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     // A hostile join or a valid one.
     let jb_body = if kind & 2 == 0 { body.to_vec() } else { join_body(B).into_bytes() };
     let jb = c.on_request(&focus_t, &msg("INVITE", &uri("focus"), B, "fb", None, "application/cccp+xml", &jb_body), &b, 1, &mut rng);
+    // End-to-end meetings (SRV-SR-54): A makes a group, then hostile delivery-service
+    // messages of B (perhaps in the lobby) and of A.
+    if kind & 0x20 != 0 {
+        use commscraft_e2ee::wire::{DsMessage, DS_TYPE};
+        c.enable_e2ee();
+        if let (Some(ta), Some(tb)) = (tag_of(&ja), tag_of(&jb)) {
+            let join = DsMessage::Join { key_package: vec![1; 8] }.encode();
+            let created = DsMessage::Created { epoch: 0 }.encode();
+            for (who, call, t, m) in [
+                (&a, "fa", &ta, &join[..]),
+                (&a, "fa", &ta, &created[..]),
+                (&b, "fb", &tb, body),
+                (&a, "fa", &ta, body),
+            ] {
+                let _ = c.on_request(&focus_t, &msg("INFO", &uri("focus"), who.aor, call, Some(t), DS_TYPE, m), who, 2, &mut rng);
+            }
+        }
+        let _ = c.endpoint_gone(A, "e", 3, &mut rng);
+        let _ = c.tick(1_000_000, &mut rng);
+    }
     let _ = c.on_request(&focus_t, &msg("SUBSCRIBE", &uri("focus"), B, "sb", None, "", b""), &b, 1, &mut rng);
     let ca = c.on_request(&chat_t, &msg("INVITE", &uri("chat"), A, "ca", None, "application/sdp", SDP), &a, 1, &mut rng);
     let sdp_b: &[u8] = if kind & 4 == 0 { body } else { SDP };

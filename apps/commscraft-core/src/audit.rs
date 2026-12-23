@@ -182,6 +182,7 @@ pub fn conn_of(a: &AuditEvent) -> Option<ConnId> {
         | AuditEvent::Redirected { conn, .. }
         | AuditEvent::RelayIssued { conn, .. }
         | AuditEvent::RelayRefused { conn, .. }
+        | AuditEvent::E2eeCredential { conn, .. }
         | AuditEvent::SessionRevoked { conn, .. }
         | AuditEvent::PeerRefused { conn, .. } => Some(*conn),
         AuditEvent::Blocked { conn, .. } => *conn,
@@ -278,6 +279,23 @@ pub fn event(a: &AuditEvent, peer: Option<SocketAddr>) {
                 ("aor", aor.clone()),
                 ("count", count.to_string()),
                 ("minutes", minutes.to_string()),
+                ("peer", peer),
+            ],
+        ),
+        // SRV-SR-53: who got a member credential, or was refused one; never key or credential.
+        AuditEvent::E2eeCredential { aor, issued, .. } => line(
+            "audit",
+            &[
+                (
+                    "event",
+                    if *issued {
+                        "e2ee-credential"
+                    } else {
+                        "e2ee-credential-refused"
+                    }
+                    .into(),
+                ),
+                ("aor", aor.clone()),
                 ("peer", peer),
             ],
         ),

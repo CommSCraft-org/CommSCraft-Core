@@ -891,3 +891,85 @@ fn without_a_relay_the_service_is_neither_announced_nor_answered() {
     assert_eq!(replies[0].status_code(), Some(501));
     assert!(replies[0].body.is_empty());
 }
+
+/// SRV-SR-53: a signed-in user gets a member credential for its own address only, with a
+/// valid proof of possession, signed and audited; a bad proof gets 403; without `[e2ee]` the
+/// service is not there.
+#[test]
+fn the_signed_in_user_gets_a_member_credential_for_itself() {
+    use commscraft_e2ee::service::{CoreKey, Issuer};
+    use commscraft_e2ee::store::Member;
+    use commscraft_e2ee::wire::{
+        CredentialRequest, CredentialResponse, CREDENTIAL_REQUEST_TYPE, CREDENTIAL_RESPONSE_TYPE,
+    };
+    let issuer = Issuer::new(CoreKey::from_root(&[5; 32]).unwrap(), vec![]).unwrap();
+    let announced = issuer.fingerprints();
+    let run_with = |core: &mut Core, body: Vec<u8>| {
+        let (mut client, _) = client("alice@EXAMPLE.TEST");
+        let mut rng = Lcg(12);
+        let first = client.start(NOW);
+        let (events, _) = exchange(core, &mut client, first, &mut rng);
+        let second = sent(&events).unwrap();
+        exchange(core, &mut client, second, &mut rng);
+        let mut req = mras_request("sip:alice@example.test", String::new(), 5);
+        req.headers
+            .retain(|h| !h.name.eq_ignore_ascii_case("Content-Type"));
+        req.push_header("Content-Type", CREDENTIAL_REQUEST_TYPE);
+        req.body = body;
+        client.sign_request(&mut req).unwrap();
+        let wire =
+            commscraft_sip_msg::parse(&req.to_bytes().unwrap(), &Default::default()).unwrap();
+        let mut env = Env {
+            acceptor: &mut ServerKerberos,
+            directory: &Dir,
+            rng: &mut rng,
+        };
+        let out = core.on_message(1, &wire, NOW, &mut env);
+        let issued = out.iter().find_map(|o| match o {
+            Output::Audit(AuditEvent::E2eeCredential { aor, issued, .. }) => {
+                assert_eq!(aor, "sip:alice@example.test");
+                Some(*issued)
+            }
+            _ => None,
+        });
+        let reply = out
+            .into_iter()
+            .find_map(|o| match o {
+                Output::Send(_, m) => Some(
+                    commscraft_sip_msg::parse(&m.to_bytes().unwrap(), &Default::default()).unwrap(),
+                ),
+                _ => None,
+            })
+            .unwrap();
+        assert!(client.verify_message(&reply));
+        (reply, issued)
+    };
+    let member = Member::generate().unwrap();
+    let good = CredentialRequest::new("sip:alice@example.test", &member.secret, &member.public)
+        .unwrap()
+        .encode();
+    let mut e2ee_core = core().with_e2ee(issuer);
+    let (reply, issued) = run_with(&mut e2ee_core, good.clone());
+    assert_eq!((reply.status_code(), issued), (Some(200), Some(true)));
+    assert_eq!(
+        reply.header_values("Content-Type").next(),
+        Some(CREDENTIAL_RESPONSE_TYPE)
+    );
+    let (credential, keys) = CredentialResponse::decode(&reply.body)
+        .unwrap()
+        .accept(&announced, "sip:alice@example.test", &member.public, NOW)
+        .unwrap();
+    assert!(!credential.is_empty() && keys.len() == 1);
+    // A proof for another address does not hold for the signed-in one.
+    let other = CredentialRequest::new("sip:bob@example.test", &member.secret, &member.public)
+        .unwrap()
+        .encode();
+    let (reply, issued) = run_with(&mut e2ee_core, other);
+    assert_eq!((reply.status_code(), issued), (Some(403), Some(false)));
+    let (reply, _) = run_with(&mut e2ee_core, vec![0xff; 12]);
+    assert_eq!(reply.status_code(), Some(403));
+    // Without end-to-end meetings: not a service of this server.
+    let mut plain = core();
+    let (reply, issued) = run_with(&mut plain, good);
+    assert_eq!((reply.status_code(), issued), (Some(501), None));
+}

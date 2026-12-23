@@ -80,6 +80,10 @@ secrets:
   #   key_file = "/etc/commscraft-core/chat/chat.key"
   # Every node needs the same key (each one reads every room's chats).
   chatKey: ""
+  # End-to-end meetings (SRV-SR-53, recommended): e2ee.key, a 256-bit root from
+  # `commscraft-core-admin e2ee-key e2ee.key`. Mounted at /etc/commscraft-core/e2ee; the chart
+  # then writes [e2ee] itself. "" without end-to-end meetings. Every node needs the same key.
+  e2eeKey: ""
   # Admin API: ca.pem, the CA that issues the administrators' client certificates. "" without
   # [admin]. Mounted at /etc/commscraft-core/admin; configure
   #   [admin]

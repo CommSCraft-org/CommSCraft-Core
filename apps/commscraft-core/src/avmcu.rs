@@ -53,6 +53,9 @@ enum Cmd {
         video: Option<(Box<CallMedia>, bool, bool)>,
         /// The client took the forwarding unit's terms (SRV-SR-49).
         forwarded: bool,
+        /// Its audio is SFrame of an end-to-end meeting (SRV-SR-55): forwarded only to the
+        /// other SFrame legs, never decoded, mixed or sent a mix.
+        sframe: bool,
     },
     Update(u64, Box<sdp::Negotiated>),
     Heard(u64, bool),
@@ -292,6 +295,9 @@ impl AvMedia for Av {
             }
         }
         let mut local = media.local_description();
+        // SRV-SR-55: SFrame (draft-ietf-avtcore-rtp-sframe-03 §6) only with the forwarding
+        // unit: the MCU cannot mix what it cannot decrypt.
+        local.sframe = self.sfu;
         let key = local.key.clone().ok_or(503u16)?;
         let range = ssrc_range();
         let mut vlocal = video.as_ref().map(|(v, _)| sdp::video::VideoLocal {
@@ -321,6 +327,11 @@ impl AvMedia for Av {
         if !audio_keyed || !video_keyed {
             return Err(488);
         }
+        // SFrame without the forwarding unit's terms could only be mixed: refused.
+        if n.sframe && n.sfu.is_none() {
+            return Err(488);
+        }
+        local.sframe = n.sframe;
         media.start(&n, false, CNAME, now).map_err(|_| 488u16)?;
         if let (Some(k), Some(tag)) = (local.key.as_mut(), n.remote_key.as_ref().map(|r| r.tag)) {
             k.tag = tag;
@@ -360,6 +371,7 @@ impl AvMedia for Av {
                 media: Box::new(media),
                 video,
                 forwarded,
+                sframe: n.sframe,
             })
             .map_err(|_| 503u16)?;
         Ok(body)
@@ -379,6 +391,10 @@ impl AvMedia for Av {
         // The peer keeps encrypting ([MS-SDPEXT] SD-13 in the client's evidence): an SDES
         // key, or the DTLS association of the join (SRV-SR-51).
         if n.remote_key.is_none() && n.dtls.is_none() {
+            return Err(488);
+        }
+        // SRV-SR-55: an end-to-end leg stays SFrame (rtp-sframe §6: a re-offer keeps it).
+        if local.sframe && !n.sframe {
             return Err(488);
         }
         self.tx
@@ -405,6 +421,18 @@ struct Leg {
     heard: bool,
     /// The SSRC of its client's audio as last reported (forwarding unit legs).
     ssrc: Option<u32>,
+    /// SFrame audio of an end-to-end meeting (SRV-SR-55).
+    sframe: bool,
+}
+
+/// The forwarding group of a leg: SFrame legs only among themselves (SRV-SR-55), so no
+/// client gets audio it cannot play.
+fn forwarding_group(conference: &str, sframe: bool) -> String {
+    if sframe {
+        format!("{conference}\u{0}sframe")
+    } else {
+        conference.to_string()
+    }
 }
 
 /// Key frame requests of the video switch to the sources.
@@ -441,11 +469,15 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                     media,
                     video,
                     forwarded,
+                    sframe,
                 } => {
-                    mixer.add(leg, &conference, media.sample_rate());
+                    // SRV-SR-55: SFrame legs are neither mixed nor sent a mix.
+                    if !sframe {
+                        mixer.add(leg, &conference, media.sample_rate());
+                    }
                     if forwarded {
                         mixer.set_forwarded(leg);
-                        forwarder.add(leg, &conference);
+                        forwarder.add(leg, &forwarding_group(&conference, sframe));
                     }
                     let now = now_ms();
                     let video = video.map(|(mut v, sends, layered)| {
@@ -474,6 +506,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                             video,
                             heard: true,
                             ssrc: None,
+                            sframe,
                         },
                     );
                     key_frames(&mut legs, actions, now);
@@ -649,6 +682,11 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                 next_frame = Instant::now() + frame;
             }
             for (&id, l) in legs.iter_mut() {
+                // An SFrame leg's audio is ciphertext to the MCU: never played out or mixed.
+                if l.sframe {
+                    switch.audio(id, 0);
+                    continue;
+                }
                 let pcm = l.media.playout();
                 switch.audio(id, if l.heard { energy(&pcm) } else { 0 });
                 mixer.push(id, &pcm);
@@ -882,6 +920,127 @@ mod tests {
         av.leave(1);
         av.leave(2);
         av.leave(3);
+    }
+
+    /// A client of an end-to-end meeting (SRV-SR-55): on the unit's terms, SFrame under the
+    /// meeting's key as member `own` of `size`.
+    fn e2ee_client(av: &mut Av, leg: u64, ip: IpAddr, own: u32, size: u32) -> CallMedia {
+        let now = now_ms();
+        let (mut c, _) = CallMedia::prepare(ip, None, now).unwrap();
+        c.allow_sources();
+        c.enable_e2ee();
+        c.add_e2ee_key(&commscraft_sframe::media::EpochKey {
+            epoch: 1,
+            base_key: zeroize::Zeroizing::new(vec![9; commscraft_sframe::mls::EXPORTER_LEN]),
+            group_size: size,
+            own_index: own,
+        });
+        let local = c.local_description();
+        assert!(local.sframe);
+        let offer = sdp::offer(&local, sdp::Encryption::Required);
+        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let n = sdp::answer_to_offer(
+            answer.as_bytes(),
+            local.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap();
+        assert!(n.sframe && n.sfu.is_some(), "SFrame on the unit's terms");
+        c.start(&n, true, "client@test", now).unwrap();
+        c
+    }
+
+    /// SRV-SR-55: two members of an end-to-end meeting and a client on the unit's terms without
+    /// it. A's SFrame voice reaches B forwarded and decrypted; C gets it neither forwarded nor
+    /// mixed; A's leg gets no mix, and a re-offer without `a=sframe` is refused. Without the
+    /// unit, SFrame is not answered.
+    #[test]
+    fn end_to_end_audio_is_forwarded_only_between_members() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let mut a = e2ee_client(&mut av, 1, ip, 0, 2);
+        let mut b = e2ee_client(&mut av, 2, ip, 1, 2);
+        let mut c = sfu_client(&mut av, 3, ip);
+        let tone: Vec<i16> = (0..320)
+            .map(|i| {
+                (8000.0 * (2.0 * std::f64::consts::PI * 1020.0 * f64::from(i) / 16000.0).sin())
+                    as i16
+            })
+            .collect();
+        let silence = vec![0i16; 320];
+        let (mut at_b, mut at_c, mut at_a) = (0f64, 0f64, 0f64);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        let mut frames = 0;
+        while now_ms() < deadline && (at_b < 1e9 || frames < 150) {
+            let now = now_ms();
+            a.poll(now);
+            b.poll(now);
+            c.poll(now);
+            if Instant::now() >= next {
+                next += Duration::from_millis(20);
+                frames += 1;
+                a.send_frame(&tone, now);
+                b.send_frame(&silence, now);
+                c.send_frame(&tone, now);
+                at_a += energy(&a.playout());
+                at_b += energy(&b.playout());
+                at_c += energy(&c.playout());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(at_b > 1e9, "A forwarded to B and decrypted: {at_b}");
+        assert!(at_c < at_b / 100.0, "nothing of A at C: {at_c}");
+        assert!(at_a < at_b / 100.0, "no mix of C for A: {at_a}");
+        // A re-offer without SFrame: refused.
+        let mut plain = a.local_description();
+        plain.sframe = false;
+        let offer = sdp::offer(&plain, sdp::Encryption::Required);
+        assert_eq!(av.reoffer(1, offer.as_bytes()), Err(488));
+        for (leg, m) in [(1, &mut a), (2, &mut b), (3, &mut c)] {
+            av.leave(leg);
+            m.stop(now_ms());
+        }
+        // Without the forwarding unit the MCU does not answer SFrame, and the member's
+        // stream does not start (no plaintext fallback).
+        let mut mixing = Av::start(ip, None, None, false, |_| {}).unwrap();
+        let now = now_ms();
+        let (mut d, _) = CallMedia::prepare(ip, None, now).unwrap();
+        d.enable_e2ee();
+        let local = d.local_description();
+        let offer = sdp::offer(&local, sdp::Encryption::Required);
+        let answer = mixing.join(9, "conf", offer.as_bytes()).unwrap();
+        assert!(!answer.contains("a=sframe"));
+        let n = sdp::answer_to_offer(
+            answer.as_bytes(),
+            local.key.as_ref(),
+            sdp::Encryption::Required,
+        )
+        .unwrap();
+        assert!(d.start(&n, true, "client@test", now).is_err());
+        mixing.leave(9);
+        d.stop(now_ms());
+    }
+
+    /// SRV-SR-55: the unit forwards an SFrame leg's packets only to the conference's other
+    /// SFrame legs, and a plain leg's only to the plain ones.
+    #[test]
+    fn sframe_legs_forward_only_among_themselves() {
+        let mut f = Forwarder::default();
+        f.add(1, &forwarding_group("conf", true));
+        f.add(2, &forwarding_group("conf", true));
+        f.add(3, &forwarding_group("conf", false));
+        f.add(4, &forwarding_group("conf", false));
+        f.add(5, &forwarding_group("other", true));
+        for _ in 0..40 {
+            for leg in 1..=5 {
+                f.on_packet(leg, Some((true, 10)));
+            }
+            f.tick();
+        }
+        assert_eq!(f.on_packet(1, Some((true, 10))), vec![2]);
+        assert_eq!(f.on_packet(3, Some((true, 10))), vec![4]);
+        assert!(f.on_packet(5, Some((true, 10))).is_empty());
     }
 
     /// SRV-SR-49: two clients on the forwarding unit's terms and one without. A's voice reaches

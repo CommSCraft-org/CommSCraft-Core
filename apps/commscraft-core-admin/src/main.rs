@@ -9,6 +9,8 @@
 //!     [--auditorium] [--open] [--disabled] [--members SIP,…] [--managers SIP,…]
 //!     [--presenters SIP,…]                (a new GUID: `uuidgen`)
 //! commscraft-core-admin [options] room-delete <guid>   (with its chats)
+//! commscraft-core-admin e2ee-key <file>   a new root of the Core key of end-to-end meetings
+//!     (`[e2ee] key_file`; written mode 0600, never over an existing file; no server needed)
 //!
 //! options (or environment):
 //!   --url  https://host:port   COMMSCRAFT_ADMIN_URL
@@ -39,7 +41,7 @@ const USAGE: &str =
 status | metrics | users | user-put <sip> <principal> [--disabled] | user-delete <sip> | rooms | \
 room-put <guid> <domain> <name> [--description TEXT] [--auditorium] [--open] [--disabled] \
 [--members SIP,...] [--managers SIP,...] [--presenters SIP,...] | room-delete <guid> | \
-oidc-refresh | oidc-invalidate [<kid> ...] | approvals | approve <id> | reject <id>";
+oidc-refresh | oidc-invalidate [<kid> ...] | approvals | approve <id> | reject <id> | e2ee-key <file>";
 
 /// The body of `room-put`.
 fn room_body(domain: &str, name: &str, rest: &[&str]) -> Result<serde_json::Value, String> {
@@ -268,11 +270,50 @@ async fn call(o: &Options) -> Result<(u16, Vec<u8>), String> {
     Ok((status, body))
 }
 
+/// SRV-SR-53: a new 256-bit root from the operating system's random source (through
+/// aws-lc-rs), as 64 hex digits, in a new file only the owner may read.
+fn e2ee_key(path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut root = [0u8; 32];
+    rustls::crypto::aws_lc_rs::default_provider()
+        .secure_random
+        .fill(&mut root)
+        .map_err(|_| "no random source".to_string())?;
+    let hex: String = root.iter().map(|b| format!("{b:02x}")).collect();
+    root.fill(0);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(format!("{hex}\n").as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") || args.is_empty() {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
+    }
+    if let [cmd, file] = args.as_slice() {
+        if cmd == "e2ee-key" {
+            return match e2ee_key(Path::new(file)) {
+                Ok(()) => {
+                    println!(
+                        "written {file} (mode 0600); copy it to every front end as [e2ee] key_file"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
     }
     let o = match options(&args) {
         Ok(o) => o,
@@ -422,5 +463,26 @@ mod tests {
         assert!(parse_url("http://cs01.example.org").is_err());
         assert!(parse_url("https://user@cs01.example.org").is_err());
         assert!(parse_url("https://cs01.example.org/v1").is_err());
+    }
+
+    /// SRV-SR-53: a new root is 64 hex digits, mode 0600, never written over a file, and
+    /// another one each time.
+    #[test]
+    fn an_e2ee_root_is_new_private_and_random() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("cc-admin-e2ee-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.key"), dir.join("b.key"));
+        e2ee_key(&a).unwrap();
+        e2ee_key(&b).unwrap();
+        let text = std::fs::read_to_string(&a).unwrap();
+        assert_eq!(text.trim().len(), 64);
+        assert!(text.trim().bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(text, std::fs::read_to_string(&b).unwrap());
+        let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(e2ee_key(&a).is_err());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

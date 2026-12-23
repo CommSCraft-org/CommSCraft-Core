@@ -7,6 +7,14 @@ all-features = false
 # RustSec advisory database; unmaintained crates are reported for the whole graph.
 unmaintained = "all"
 yanked = "deny"
+ignore = [
+    # proc-macro-error2 is unmaintained (a notice, not a vulnerability). It is in Cargo.lock only
+    # through libcrux-intrinsics (ML-KEM of the MLS suite in commscraft-e2ee) -> core-models ->
+    # hax-lib-macros, all of them dependencies under `cfg(hax)`, the formal-verification build of
+    # libcrux; a normal build never compiles them. The client ignores the same notice. Remove this
+    # entry when hax-lib-macros drops the crate. Any other advisory still fails.
+    { id = "RUSTSEC-2026-0173", reason = "unmaintained notice; only under cfg(hax) in libcrux" },
+]
 
 [licenses]
 # Permissive licences compatible with MIT OR Apache-2.0 only.

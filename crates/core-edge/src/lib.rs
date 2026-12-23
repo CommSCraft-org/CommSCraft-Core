@@ -25,6 +25,9 @@
 //! Accept  (10)  front end → edge, body: until:u64 (end of the token, Unix seconds; 0: none)
 //! Refuse  (11)  front end → edge, body: error:u8 (0 none, 1 invalid_request, 2 invalid_token,
 //!               3 invalid_dpop_proof)
+//! CoreKeys (12) conn 0, front end → edge, body: 0 … 4 SHA-384 fingerprints (48 octets each)
+//!               of the keys that sign member credentials of end-to-end meetings – for the
+//!               edge's `/.well-known/commscraft` (SRV-SR-53)
 //! ```
 //!
 //! The edge never vouches for a user: it hands the credentials of the WebSocket handshake to the
@@ -37,7 +40,9 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The tunnel version this build speaks.
-pub const VERSION: u8 = 2;
+pub const VERSION: u8 = 3;
+/// Core key fingerprints in a CoreKeys frame, at most.
+pub const MAX_CORE_KEYS: usize = 4;
 /// Octets before the body: kind and connection number.
 const HEAD: usize = 1 + 8;
 /// The largest body of a frame other than Data.
@@ -126,6 +131,9 @@ pub enum Frame {
     Site {
         url: String,
     },
+    CoreKeys {
+        fingerprints: Vec<[u8; 48]>,
+    },
     Auth {
         conn: u64,
         authorization: Vec<String>,
@@ -200,6 +208,16 @@ pub fn encode(f: &Frame) -> Vec<u8> {
         }
         Frame::Accept { conn, until } => (10, *conn, until.to_be_bytes().to_vec()),
         Frame::Refuse { conn, error } => (11, *conn, vec![AuthError::code(*error)]),
+        Frame::CoreKeys { fingerprints } => (
+            12,
+            0,
+            fingerprints
+                .iter()
+                .take(MAX_CORE_KEYS)
+                .flatten()
+                .copied()
+                .collect(),
+        ),
     };
     let len = HEAD.saturating_add(body.len());
     let mut out = Vec::with_capacity(4usize.saturating_add(len));
@@ -380,6 +398,16 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
                 _ => return Err(Error::Body),
             };
             some(Frame::Refuse { conn, error })
+        }
+        12 => {
+            if body.len() % 48 != 0 || body.len() > 48 * MAX_CORE_KEYS {
+                return Err(Error::Body);
+            }
+            let fingerprints = body
+                .chunks_exact(48)
+                .filter_map(|k| <[u8; 48]>::try_from(k).ok())
+                .collect();
+            none(Frame::CoreKeys { fingerprints })
         }
         k => Err(Error::Kind(k)),
     }

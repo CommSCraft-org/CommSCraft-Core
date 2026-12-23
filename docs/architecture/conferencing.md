@@ -199,8 +199,14 @@ Design (inference unless cited):
   has authenticated a packet under it, so the client can name each source and give it a volume
   of its own. Video: with the terms on the main video line too, a receiver names up to three
   further sources in slots (VSR with the slot's SSRC as media source, the source's MSI); the
-  unit forwards each from a key frame on, unchanged, beside the main video. The simulcast
-  layer choice per receiver and end-to-end encryption (SFrame, MLS) follow.
+  unit forwards each from a key frame on, unchanged, beside the main video.
+- **End-to-end meetings** (SRV-SR-53 … SRV-SR-55): with `[e2ee]` the front end issues member
+  credentials (SERVICE to the own address, proof of possession, the Core key's fingerprints in
+  `/.well-known/commscraft`); the focus is the delivery service of the meeting's MLS group (INFO
+  `application/vnd.commscraft.mls` in the focus dialogs, one member endpoint per user, removal
+  on leaving); the forwarding unit answers `a=sframe` and forwards SFrame audio only among the
+  members, never decoding or mixing it. The Core never holds a meeting key. Video and shared
+  screens in such meetings follow.
 
 | What | Bound |
 |---|---|

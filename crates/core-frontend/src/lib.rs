@@ -100,6 +100,13 @@ pub enum AuditEvent {
         count: usize,
         minutes: u64,
     },
+    /// A member credential of end-to-end meetings issued, or refused (SRV-SR-53; never the
+    /// key or the credential).
+    E2eeCredential {
+        conn: ConnId,
+        aor: String,
+        issued: bool,
+    },
     /// The Media Relay Authentication Service refused a request by policy (SRV-SR-24).
     RelayRefused {
         conn: ConnId,
@@ -339,6 +346,25 @@ pub struct Core {
     /// Focus factory, focus and IM MCU of the conferences at home here.
     conferencing: Conferencing,
     relay: Option<mras::Config>,
+    /// The issuer of member credentials of end-to-end meetings (SRV-SR-53).
+    e2ee: Option<Box<commscraft_e2ee::service::Issuer>>,
+}
+
+/// A credential request of the user for itself (SRV-SR-53): SERVICE to the own address with
+/// the request's content type.
+fn is_credential_request(msg: &Message, request_uri: &str, aor: &str) -> bool {
+    let typed = msg
+        .header_values("Content-Type")
+        .next()
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|t| {
+            t.trim()
+                .eq_ignore_ascii_case(commscraft_e2ee::wire::CREDENTIAL_REQUEST_TYPE)
+        });
+    let own = Uri::parse(request_uri)
+        .zip(Uri::parse(aor))
+        .is_some_and(|(r, a)| r.aor.eq_ignore_ascii_case(&a.aor));
+    typed && own
 }
 
 fn conf_config(fqdn: &str, port: u16, domains: &[String]) -> conf::Config {
@@ -473,6 +499,7 @@ impl Core {
             remote_watchers: HashMap::new(),
             hand_over_per_tick: 0,
             relay: None,
+            e2ee: None,
         }
     }
 
@@ -571,6 +598,14 @@ impl Core {
     pub fn with_relay(mut self, cfg: mras::Config) -> Self {
         self.relay = Some(cfg);
         self.provisioning.mras = true;
+        self
+    }
+
+    /// End-to-end meetings (SRV-SR-53, SRV-SR-54): member credentials from `issuer`, the
+    /// delivery of MLS messages at the focus.
+    pub fn with_e2ee(mut self, issuer: commscraft_e2ee::service::Issuer) -> Self {
+        self.e2ee = Some(Box::new(issuer));
+        self.conferencing.enable_e2ee();
         self
     }
 
@@ -1146,6 +1181,36 @@ impl Core {
                     out.push(Output::Send(conn, reply));
                 }
                 out.extend(self.deliver(notifies, now, &mut *env.rng));
+                return out;
+            }
+            // SRV-SR-53: the credential names the authenticated address, never one of the
+            // request's; the proof of possession must hold for it.
+            "SERVICE" if self.e2ee.is_some() && is_credential_request(msg, &request_uri, &aor) => {
+                let issued = self
+                    .e2ee
+                    .as_ref()
+                    .and_then(|i| i.issue(&aor, &msg.body, now).ok());
+                out.push(Output::Audit(AuditEvent::E2eeCredential {
+                    conn,
+                    aor: aor.clone(),
+                    issued: issued.is_some(),
+                }));
+                let mut m = match issued {
+                    Some(r) => {
+                        let mut m = response(msg, 200, "OK", None);
+                        m.push_header(
+                            "Content-Type",
+                            commscraft_e2ee::wire::CREDENTIAL_RESPONSE_TYPE,
+                        );
+                        m.body = r.encode();
+                        m
+                    }
+                    None => response(msg, 403, "Forbidden", None),
+                };
+                m.push_header("Server", "RTC/4.0");
+                if self.sign(sa, &mut m, now, env).is_ok() {
+                    out.push(Output::Send(conn, m));
+                }
                 return out;
             }
             "SERVICE" if presence::is_service(msg) => {

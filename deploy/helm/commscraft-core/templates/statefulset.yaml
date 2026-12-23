@@ -107,6 +107,9 @@ spec:
             {{- if .Values.secrets.chatKey }}
             - {name: chat-key, mountPath: /etc/commscraft-core/chat, readOnly: true}
             {{- end }}
+            {{- if .Values.secrets.e2eeKey }}
+            - {name: e2ee-key, mountPath: /etc/commscraft-core/e2ee, readOnly: true}
+            {{- end }}
             {{- if .Values.secrets.adminCa }}
             - {name: admin-ca, mountPath: /etc/commscraft-core/admin, readOnly: true}
             {{- end }}
@@ -154,6 +157,10 @@ spec:
         {{- if .Values.secrets.chatKey }}
         - name: chat-key
           secret: {secretName: {{ .Values.secrets.chatKey }}, defaultMode: 0440}
+        {{- end }}
+        {{- if .Values.secrets.e2eeKey }}
+        - name: e2ee-key
+          secret: {secretName: {{ .Values.secrets.e2eeKey }}, defaultMode: 0440}
         {{- end }}
         {{- if .Values.secrets.adminCa }}
         - name: admin-ca

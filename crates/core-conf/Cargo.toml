@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 commscraft-sip-msg = { workspace = true }
 commscraft-xml = { workspace = true }
+commscraft-e2ee = { workspace = true }
 commscraft-core-auth = { path = "../core-auth" }
 
 [dev-dependencies]

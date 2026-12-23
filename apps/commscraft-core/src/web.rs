@@ -52,6 +52,8 @@ pub struct Shared {
     /// Where the directory watch sends revocations for this node's relay (set when it runs).
     pub relay_revocations:
         Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::directory::Revocation>>>,
+    /// Fingerprints of the Core keys of end-to-end meetings, the current first (SRV-SR-53).
+    pub core_keys: Arc<Vec<[u8; 48]>>,
 }
 
 /// Issuer and HTTP Kerberos acceptor of the certificate service.
@@ -347,6 +349,7 @@ async fn serve(
                                             turn_rfc8656: shared.cfg.media.turn_rfc8656,
                                             sfu: shared.cfg.media.sfu,
                                         },
+                                        &shared.core_keys,
                                     )
                                 }
                                 (Service::Autodiscover, Some(cfg), _)

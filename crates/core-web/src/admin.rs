@@ -98,6 +98,10 @@ pub struct Counters {
     pub relay_tokens: u64,
     /// Relay token requests refused by policy (SRV-SR-24).
     pub relay_refusals: u64,
+    /// Member credentials of end-to-end meetings issued (SRV-SR-53).
+    pub e2ee_credentials: u64,
+    /// Credential requests refused: no valid proof of possession (SRV-SR-53).
+    pub e2ee_refusals: u64,
     /// Client connections the edge refused: no front end, per-source or overall limit
     /// (SRV-SR-30).
     pub edge_refused: u64,
@@ -803,6 +807,18 @@ pub fn metrics(s: &Status) -> String {
         "counter",
         "Relay token requests refused by policy.",
         c.relay_refusals,
+    );
+    metric(
+        "commscraft_e2ee_credentials",
+        "counter",
+        "Member credentials of end-to-end meetings issued.",
+        c.e2ee_credentials,
+    );
+    metric(
+        "commscraft_e2ee_refusals",
+        "counter",
+        "Member credential requests refused.",
+        c.e2ee_refusals,
     );
     metric(
         "commscraft_chat_refusals",
