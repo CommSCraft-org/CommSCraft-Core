@@ -116,9 +116,9 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
 name = "block-buffer"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0f73270c90b44a606fe795a9343b4dcdde2ba004e100a2657480afc6c70dfd7"
+checksum = "43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88"
 dependencies = [
  "hybrid-array",
 ]
@@ -143,9 +143,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.14.0"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2c83b047f9bcb5587644e37662f4d130495e397921920a78a9f7508bb9f9fc9"
+checksum = "6bcc41d6ea6a5a81790848dd0b869637a838ca83a3947105d9d9e415cb25f915"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -187,8 +187,8 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "commscraft-conf"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 dependencies = [
  "commscraft-presence",
  "commscraft-sip-msg",
@@ -197,13 +197,13 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ice"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 
 [[package]]
 name = "commscraft-ntlm"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 dependencies = [
  "hmac",
  "md-5",
@@ -214,8 +214,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-presence"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-xml",
@@ -251,21 +251,21 @@ dependencies = [
 
 [[package]]
 name = "commscraft-sip-identity"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "commscraft-sip-msg"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 
 [[package]]
 name = "commscraft-sipae"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 dependencies = [
  "commscraft-ntlm",
  "commscraft-sip-msg",
@@ -459,8 +459,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-stun"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 dependencies = [
  "commscraft-ice",
  "hmac",
@@ -472,8 +472,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-xml"
-version = "1.9.3"
-source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.3#8dfda9af9074e7bf82f03fa489b77a85ca7ee299"
+version = "1.9.4"
+source = "git+https://github.com/NelvinBHV/CommSCraft?tag=v1.9.4#71a63c69de6b9e9ea6a37b8402fc74838c99718d"
 
 [[package]]
 name = "const-oid"
@@ -736,9 +736,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jobserver"
-version = "0.1.35"
+version = "0.1.36"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
+checksum = "a1cd2b3c7d559deea925c21c9ec750b70fccb124d77d9d66bdaad54796a61be2"
 dependencies = [
  "getrandom 0.4.4",
  "libc",
@@ -763,9 +763,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libfuzzer-sys"
@@ -951,7 +951,7 @@ dependencies = [
  "libc",
  "redox_syscall",
  "smallvec",
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
@@ -1278,9 +1278,9 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "socket2"
@@ -1304,9 +1304,9 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "041d3b724dec5e8a8d664028967a027b9a02b304101e83f4db79af17efc8d860"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
  "rsqlite-vfs",
@@ -1441,9 +1441,9 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.54.2"
+version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+checksum = "ecb21a858e7bdbe77dd1bc4a733743458aa1264d26f127ee7de297c57de2af1e"
 dependencies = [
  "bytes",
  "libc",
@@ -1451,7 +1451,7 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "tokio-macros",
- "windows-sys 0.61.2",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
@@ -1687,6 +1687,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1701,7 +1707,7 @@ version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

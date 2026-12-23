@@ -197,8 +197,10 @@ Design (inference unless cited):
   levels, a margin against flapping, muted legs never (inference, `srv-avmcu::sfu`). The
   roster's `main-audio` carries the leg's SSRC as `src-id` ([RFC 4575] §5.8.4) once the MCU
   has authenticated a packet under it, so the client can name each source and give it a volume
-  of its own. Video
-  through the unit (simulcast/SVC) and end-to-end encryption (SFrame, MLS) follow.
+  of its own. Video: with the terms on the main video line too, a receiver names up to three
+  further sources in slots (VSR with the slot's SSRC as media source, the source's MSI); the
+  unit forwards each from a key frame on, unchanged, beside the main video. The simulcast
+  layer choice per receiver and end-to-end encryption (SFrame, MLS) follow.
 
 | What | Bound |
 |---|---|
