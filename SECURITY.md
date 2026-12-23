@@ -37,7 +37,7 @@ If you get no acknowledgement within 7 days, please add a comment to your privat
 
 In scope: the code in this repository, the container image, the Helm chart and the release files
 published here. Out of scope: the CommSCraft client (report to its
-[repository](https://github.com/NelvinBHV/CommSCraft/security/advisories/new)), Skype for
+[repository](https://github.com/CommSCraft-org/CommSCraft-Connect/security/advisories/new)), Skype for
 Business Server and other Microsoft products (report those to Microsoft), and vulnerabilities
 in distribution packages of system libraries (report those to the distribution; the image is
 rebuilt with their fixes).
