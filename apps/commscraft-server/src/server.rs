@@ -695,7 +695,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     crate::avmcu::Report::Failed(leg) => ToCore::AvFailed(leg),
                     crate::avmcu::Report::Source(leg, ssrc) => ToCore::AvSource(leg, ssrc),
                 });
-            })?;
+            })?
+            .with_gcm(cfg.media.srtp_gcm)
+            .with_dtls(cfg.media.dtls_srtp);
             audit::info(&format!(
                 "A/V MCU on: audio, media from {address} (ports {}), relay {}, at most {} legs",
                 a.ports

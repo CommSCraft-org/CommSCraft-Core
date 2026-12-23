@@ -204,7 +204,8 @@ sqlite = "/var/lib/commscraft-server/store.db"
 # Calls between CommSCraft clients (SRV-SR-32): /.well-known/commscraft announces DTLS-SRTP, so
 # the clients key SRTP end to end on the media path instead of SDES keys in SIP.
 # [media]
-# dtls_srtp = true                 # default; false: clients keep SDES
+# dtls_srtp = true                 # default; DTLS 1.3 with a hybrid post-quantum key exchange between clients and on the MCU legs (SRV-SR-51); false: SDES
+# srtp_gcm = true                  # default; AES-256-GCM SDES keys over post-quantum TLS for peers without DTLS; false: AES_CM
 # turn_rfc8656 = true              # default; the relay also serves RFC 8656 TURN; false: MS-TURN only
 
 # Users from this file, in addition to the store (the admin API manages the store).

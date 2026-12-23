@@ -1,6 +1,6 @@
 # Security model – CommsCraft Server
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -605,7 +605,35 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     slot from a key frame on, and a source asks for a key frame only when it is new to the slot.
     A gone source and a source that becomes the main video leave their slots.
   - Trade-off (open): the unit sees the audio and video (no end-to-end encryption yet); SFrame
-    with MLS follows.
+    with MLS follows. Its legs take AES-256-GCM where the client offers it (SRV-SR-50).
+- **SRV-SR-50** AES-256-GCM media keys over post-quantum TLS.
+  - `[media] srtp_gcm` (default on) announces `media.srtp_gcm` in `/.well-known/commscraft`
+    and makes every A/V MCU leg offer and take `AEAD_AES_256_GCM` SDES keys (RFC 7714 §14.1:
+    32-octet key, 12-octet salt, no MKI) beside AES_CM.
+  - A leg whose client offers a GCM key is answered with one GCM key alone; a client without
+    it (Skype for Business clients among them) keeps `AES_CM_128_HMAC_SHA1_80`. Both keys of a
+    stream are of one suite; keys come from the OS random source, are never logged and are
+    wiped on drop (the client's `commscraft-sdp` and `commscraft-call-media`, its SR-96).
+  - The SDES key travels in SIP over TLS with SecP384r1MLKEM1024 first (SRV-SR-01), a hybrid
+    key exchange. Since the client's version 1.9.7 DTLS-SRTP is hybrid post-quantum too
+    (SRV-SR-51); where both are announced, a CommSCraft client offers both and a peer with
+    DTLS answers with DTLS, so the keys of a call between two clients no longer pass the
+    server's signalling. GCM over SDES stays the fallback for a peer without DTLS.
+  - Meetings stay hop by hop (SRV-SR-49); the client shows it.
+- **SRV-SR-51** DTLS-SRTP with a hybrid post-quantum key exchange, also on the MCU legs.
+  - The DTLS library is the client's `commscraft-dimpl` (dimpl 0.9.0 carried in the client's
+    `vendor/dimpl`, reached through the client's `call-media` from git): DTLS 1.3 with
+    SecP384r1MLKEM1024 first, then SecP256r1MLKEM768, X25519MLKEM768, then classical groups;
+    the FIPS 203 §7.2 key check; P-384 certificates; SRTP AEAD_AES_256_GCM first (the client's
+    SR-97).
+  - `[media] dtls_srtp` (default on) announces it (SRV-SR-32) and now also gives every A/V MCU
+    leg a DTLS identity: a leg whose client offers a fingerprint is answered with DTLS alone,
+    so its keys are agreed on the media path, fresh per leg, and never travel in the
+    signalling. A client without DTLS keeps SDES (GCM where offered, SRV-SR-50; Skype for
+    Business clients AES_CM). A leg is accepted only with an SDES key or a DTLS association
+    for each stream; a re-INVITE keeps the association.
+  - The unit still decrypts (hop by hop, SRV-SR-49): DTLS makes the leg's keys post-quantum
+    and keeps them out of SIP, it does not make the meeting end to end.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -922,3 +950,45 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   DTLS like any other datagram. Off: the member is left out and clients keep SDES. The server
   does not change SDP; the fingerprint's integrity rests on the TLS-protected signalling
   (inference: RFC 8122 §5 / RFC 8842 – an identity assertion is not used).
+
+## Post-quantum cryptography
+
+Owner rule: always the strongest post-quantum protection available, and every choice written
+down. Where a mechanism is still classical, the gap and its deadline are named.
+
+| Where | What the server uses | Post-quantum status |
+|---|---|---|
+| SIP over TLS, HTTPS, WebSocket, edge tunnels (`tls.rs`, SRV-SR-01) | TLS 1.3 groups SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768, then classical ones; the server picks the client's first shared group | Hybrid ML-KEM-1024 with the CommSCraft client. Skype for Business and Windows clients negotiate a classical group (interop) |
+| A/V MCU legs of CommSCraft clients (SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first, SRTP AEAD_AES_256_GCM | Hybrid ML-KEM-1024 per leg, keys agreed on the media path and not in the signalling; AES-256 (**inference**: 128-bit margin against Grover's search) |
+| A/V MCU legs of clients without DTLS (SRV-SR-50) | SDES `AEAD_AES_256_GCM` where the client offers it, keyed over the TLS above | Post-quantum key transport per TLS hop |
+| A/V MCU legs of Skype for Business clients | SDES `AES_CM_128_HMAC_SHA1_80` | Classical; the only suite those clients take |
+| Calls between CommSCraft clients with DTLS-SRTP (SRV-SR-32, SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first (client 1.9.7 and later) | Hybrid ML-KEM-1024 between the two clients; the server relays only the fingerprints. Older clients negotiate a classical group |
+| Media relay (SRV-SR-33) | TURN with SHA-256 integrity | Integrity only, no secrecy needed; the media inside are SRTP |
+
+**Deadline (documented):** CCN-STIC 807 (November 2026, §6) allows classical asymmetric
+mechanisms in ENS category ALTA only until 31 December 2027; from then on only "Recommended"
+mechanisms, all of them quantum resistant (§2). Symmetric ciphers and MACs must be
+Recommended now; HMAC-SHA-1 is only "Legacy" (§3.7).
+
+## Media rules against the security frameworks
+
+Owner rule: every step is checked against all binding frameworks, and each measure says how it
+is secured. **documented** = the requirement's text; **inference** = our reading of where a
+general control applies. Sources: BSI Mindeststandard Videokonferenzdienste 1.0 (MST VK),
+BSI TR-02102-1 2026-01, CCN-STIC 807 (November 2026), RD 311/2022 Annex II (ENS), NIST SP
+800-53 Rev. 5 with the 800-53B High baseline, IEC 62443-3-3 (requirement titles), ISO/IEC
+27001:2022 Annex A, CIS Controls v8.1, NIS2 (EU 2022/2555), DORA (EU 2022/2554, RTS 2024/1774).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| MST VK.2.2.01 a (documented): media and signalling encrypted over untrusted paths, per TR-02102, deviations assessed. NIST SC-8, SC-8(1) (High, documented). ENS mp.com.2, mp.com.3 (documented). IEC 62443-3-3 SR 4.1, SR 3.1 (inference). ISO A.8.24 (inference). CIS 3.10 (documented title). NIS2 Art. 21(2)(h) (documented) | MCU legs SRTP only (SRV-SR-26); AES-256-GCM where offered (SRV-SR-50), the suite TR-02102-1 C.1 recommends first; signalling TLS with hybrid ML-KEM (SRV-SR-01) | `avmcu::tests::legs_take_aes_256_gcm_when_offered`, the SRV-SR-26 and SRV-SR-01 tests. Deviation: AES-CM/HMAC-SHA1 for Skype for Business clients (interop), named here |
+| CCN-STIC 807 Tables 5-5, 5-6 (documented): ENS ALTA at medium or high threat needs Recommended mechanisms | GCM, hybrid DTLS and hybrid TLS as above | Gap: Skype for Business legs (AES-CM, classical TLS there) |
+| MST VK.2.2.01 footnote 23, VK.2.5.01 b (documented): users must know whether media are end to end or hop by hop; "end to end" with keys known to the provider is to be questioned | Meetings are documented as hop by hop (SRV-SR-49); the client's quality panel says so. DTLS-SRTP keys (SRV-SR-32) do not pass the server, but the server relays the fingerprints, so this is end to end only against passive reading (**inference**) | The client's `ui::the_call_window_shows_the_connection_quality` |
+| NIST SC-12, SC-13 (High, documented). IEC 62443-3-3 SR 4.3 (inference). ENS op.exp.10 (inference). CIS 16.11 (documented title) | MCU keys from the OS random source, never logged, wiped on drop; AES-GCM from aws-lc-rs | Client crates' key tests (`sdp::tests::gcm_keys_over_sdes`) |
+| NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1, SR 7.2 (documented titles). ENS mp.s.4 (documented) | Forwarding bounded: 3 speakers, 3 video slots per receiver, 16 packets per leg between passes, bounded report queue (SRV-SR-49) | The SRV-SR-49 tests |
+| NIST SI-10 (High, documented). IEC 62443-3-3 SR 3.5 (inference) | Offers parsed by the bounded SDP parser; only our two suites with exact key lengths | Client `sdp` tests; server fuzz target |
+| CCN-STIC 807 §2, §6 (documented): classical asymmetric mechanisms in ALTA only until 31 December 2027; SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768 are Recommended. TR-02102-2 §3.4.2 (documented): (EC)DHE alone recommended only until the end of 2031. NIST SC-12, SC-13 (High, documented) | MCU legs of CommSCraft clients keyed by hybrid DTLS (SRV-SR-51) | `avmcu::tests::legs_take_post_quantum_dtls_when_offered` (DTLS answer without a key, SecP384r1MLKEM1024 on the leg, voice forwarded and mixed, a client without DTLS on GCM, a re-INVITE keeps DTLS); the client's `dimpl` and `call-media` tests |
+| CCN-STIC 807 §4 (documented): classical authentication keeps a protocol Recommended with EC keys of at least 384 bits. TR-02102-2 Table 11 (documented): `ecdsa_secp384r1_sha384` | DTLS certificates P-384 with ECDSA-SHA-384 (the client's library) | The client's `dimpl` signature tests |
+| MST VK.2.2.01 footnote 23 (documented): keys known to the provider | With DTLS a leg's keys are not in the signalling; the unit still decrypts and the client calls the meeting hop by hop | As above; the client's `ui::the_call_window_shows_the_connection_quality` |
+| NIST CM-7 (High, documented). MST VK.2.2.08, VK.2.4.02 (documented): unneeded features can be switched off | `[media] srtp_gcm`, `dtls_srtp`, `sfu`, `turn_rfc8656` each switch off on their own | `config::tests::the_media_section_defaults_to_dtls_srtp` |
+

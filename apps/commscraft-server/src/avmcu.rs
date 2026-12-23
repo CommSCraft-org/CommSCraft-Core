@@ -84,6 +84,10 @@ pub struct Av {
     videos: HashMap<u64, sdp::video::VideoLocal>,
     /// Answer the forwarding unit's terms (`[media] sfu`, SRV-SR-49).
     sfu: bool,
+    /// Offer and take AEAD_AES_256_GCM over SDES on every leg (`[media] srtp_gcm`, SRV-SR-50).
+    gcm: bool,
+    /// DTLS-SRTP on the legs (SRV-SR-51).
+    dtls: bool,
 }
 
 /// What the MCU sends: VGA at 30 fps, one base layer (what the CommSCraft client sends; the
@@ -158,7 +162,25 @@ impl Av {
             locals: HashMap::new(),
             videos: HashMap::new(),
             sfu,
+            gcm: false,
+            dtls: false,
         })
+    }
+
+    /// AEAD_AES_256_GCM over SDES on the legs (SRV-SR-50): a leg whose client offers a GCM key
+    /// is answered with one; others keep AES_CM.
+    pub fn with_gcm(mut self, on: bool) -> Self {
+        self.gcm = on;
+        self
+    }
+
+    /// DTLS-SRTP on the legs (SRV-SR-51): a leg whose client offers a DTLS fingerprint is
+    /// answered with DTLS 1.3, keyed by a hybrid post-quantum group (SecP384r1MLKEM1024 first),
+    /// so the leg's keys are agreed on the media path and never travel in the signalling; a
+    /// client without DTLS keeps SDES (GCM where offered, else AES_CM).
+    pub fn with_dtls(mut self, on: bool) -> Self {
+        self.dtls = on;
+        self
     }
 }
 
@@ -193,6 +215,13 @@ impl AvMedia for Av {
         if self.sfu {
             media.serve_forwarding();
         }
+        if self.gcm {
+            media.enable_gcm();
+        }
+        // Without a certificate the leg keeps SDES (the answer then simply has no fingerprint).
+        if self.dtls {
+            let _ = media.enable_dtls();
+        }
         // Video only when offered; without sockets for it the leg gets audio alone.
         let mut video = if sdp::video::offered_video(offer) {
             let relay = relay_for("-v");
@@ -207,6 +236,12 @@ impl AvMedia for Av {
         // The forwarding unit's terms on the video line too: further sources in slots.
         if let (true, Some((v, _))) = (self.sfu, video.as_mut()) {
             v.serve_forwarding();
+        }
+        if let (true, Some((v, _))) = (self.gcm, video.as_mut()) {
+            v.enable_gcm();
+        }
+        if let (true, Some((v, _))) = (self.dtls, video.as_mut()) {
+            let _ = v.enable_dtls();
         }
         let video_first = video.as_mut().map(|(_, f)| std::mem::take(f));
         if !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty()) {
@@ -263,7 +298,12 @@ impl AvMedia for Av {
             sdp::Encryption::Required,
         )
         .map_err(|_| 488u16)?;
-        if n.remote_key.is_none() || nv.as_ref().is_some_and(|v| v.remote_key.is_none()) {
+        // Keyed: an SDES key of the client's, or DTLS-SRTP (SRV-SR-51).
+        let audio_keyed = n.remote_key.is_some() || n.dtls.is_some();
+        let video_keyed = nv
+            .as_ref()
+            .is_none_or(|v| v.remote_key.is_some() || v.dtls.is_some());
+        if !audio_keyed || !video_keyed {
             return Err(488);
         }
         media.start(&n, false, CNAME, now).map_err(|_| 488u16)?;
@@ -321,8 +361,9 @@ impl AvMedia for Av {
         let (body, n, _) =
             sdp::video::answer_with_video(offer, local, key, video, sdp::Encryption::Required)
                 .map_err(|_| 488u16)?;
-        // The peer keeps encrypting ([MS-SDPEXT] SD-13 in the client's evidence).
-        if n.remote_key.is_none() {
+        // The peer keeps encrypting ([MS-SDPEXT] SD-13 in the client's evidence): an SDES
+        // key, or the DTLS association of the join (SRV-SR-51).
+        if n.remote_key.is_none() && n.dtls.is_none() {
             return Err(488);
         }
         self.tx
@@ -646,6 +687,174 @@ mod tests {
         assert!(n.sfu.is_some(), "the unit took the terms");
         c.start(&n, true, "client@test", now).unwrap();
         c
+    }
+
+    /// SRV-SR-50: with `[media] srtp_gcm` a forwarding leg whose client offers a GCM key is
+    /// answered with AES-256-GCM alone; a client without GCM keeps AES_CM; A's voice, sent
+    /// with GCM, reaches the AES_CM client in the mix and the GCM client forwarded.
+    #[test]
+    fn legs_take_aes_256_gcm_when_offered() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {})
+            .unwrap()
+            .with_gcm(true);
+        let join = |av: &mut Av, leg: u64, gcm: bool| {
+            let now = now_ms();
+            let (mut c, _) = CallMedia::prepare(ip, None, now).unwrap();
+            c.allow_sources();
+            if gcm {
+                c.enable_gcm();
+            }
+            let local = c.local_description();
+            let offer = sdp::offer(&local, sdp::Encryption::Required);
+            let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+            assert_eq!(
+                answer.matches("a=crypto:").count(),
+                1,
+                "one key in the answer"
+            );
+            assert_eq!(answer.contains("AEAD_AES_256_GCM"), gcm, "{answer}");
+            let n = sdp::answer_to_offer_keys(
+                answer.as_bytes(),
+                local.key.as_ref(),
+                local.gcm.as_ref(),
+                sdp::Encryption::Required,
+            )
+            .unwrap();
+            let suite = n.remote_key.as_ref().map(|k| k.suite);
+            assert_eq!(
+                suite,
+                Some(if gcm {
+                    sdp::Suite::AeadAes256Gcm
+                } else {
+                    sdp::Suite::AesCm128HmacSha1_80
+                })
+            );
+            c.start(&n, true, "client@test", now).unwrap();
+            c
+        };
+        let mut a = join(&mut av, 1, true);
+        let mut b = join(&mut av, 2, true);
+        let mut c = join(&mut av, 3, false);
+        let tone: Vec<i16> = (0..320)
+            .map(|i| {
+                (8000.0 * (2.0 * std::f64::consts::PI * 1020.0 * f64::from(i) / 16000.0).sin())
+                    as i16
+            })
+            .collect();
+        let silence = vec![0i16; 320];
+        let (mut at_b, mut at_c) = (0f64, 0f64);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        while now_ms() < deadline && (at_b < 1e9 || at_c < 1e9) {
+            let now = now_ms();
+            a.poll(now);
+            b.poll(now);
+            c.poll(now);
+            if Instant::now() >= next {
+                next += Duration::from_millis(20);
+                a.send_frame(&tone, now);
+                b.send_frame(&silence, now);
+                c.send_frame(&silence, now);
+                a.playout();
+                at_b += energy(&b.playout());
+                at_c += energy(&c.playout());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(at_b > 1e9, "A forwarded to B with GCM: {at_b}");
+        assert!(at_c > 1e9, "A mixed for C with AES_CM: {at_c}");
+        for m in [&a, &b, &c] {
+            assert!(m.quality().is_none_or(|q| q.encrypted));
+        }
+        let gcm = a.quality().and_then(|q| q.cipher);
+        assert!(gcm.is_none_or(|c| c == "AES-256-GCM"), "{gcm:?}");
+        av.leave(1);
+        av.leave(2);
+        av.leave(3);
+    }
+
+    /// SRV-SR-51: with `[media] dtls_srtp` a forwarding leg whose client offers a DTLS
+    /// fingerprint (beside its GCM key) is answered with DTLS alone and keyed by
+    /// SecP384r1MLKEM1024; a client without DTLS keeps the GCM SDES key; A's voice reaches B
+    /// forwarded and C in the mix; a re-INVITE keeps the leg's DTLS keys.
+    #[test]
+    fn legs_take_post_quantum_dtls_when_offered() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {})
+            .unwrap()
+            .with_gcm(true)
+            .with_dtls(true);
+        let mut offers = Vec::new();
+        let mut join = |av: &mut Av, leg: u64, dtls: bool| {
+            let now = now_ms();
+            let (mut c, _) = CallMedia::prepare(ip, None, now).unwrap();
+            c.allow_sources();
+            c.enable_gcm();
+            if dtls {
+                c.enable_dtls().unwrap();
+            }
+            let local = c.local_description();
+            let offer = sdp::offer(&local, sdp::Encryption::Required);
+            let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+            assert_eq!(answer.contains("a=fingerprint:"), dtls, "{answer}");
+            assert_eq!(answer.contains("a=crypto:"), !dtls, "{answer}");
+            let n = sdp::answer_to_offer_keys(
+                answer.as_bytes(),
+                local.key.as_ref(),
+                local.gcm.as_ref(),
+                sdp::Encryption::Required,
+            )
+            .unwrap();
+            assert_eq!(n.dtls.is_some(), dtls);
+            c.start(&n, true, "client@test", now).unwrap();
+            offers.push((leg, offer));
+            c
+        };
+        let mut a = join(&mut av, 1, true);
+        let mut b = join(&mut av, 2, true);
+        let mut c = join(&mut av, 3, false);
+        // A re-INVITE of A (the same offer again) is answered and keeps the leg.
+        let (leg, offer) = offers[0].clone();
+        let again = av.reoffer(leg, offer.as_bytes()).unwrap();
+        assert!(again.contains("a=fingerprint:") && !again.contains("a=crypto:"));
+        let tone: Vec<i16> = (0..320)
+            .map(|i| {
+                (8000.0 * (2.0 * std::f64::consts::PI * 1020.0 * f64::from(i) / 16000.0).sin())
+                    as i16
+            })
+            .collect();
+        let silence = vec![0i16; 320];
+        let (mut at_b, mut at_c) = (0f64, 0f64);
+        let deadline = now_ms() + 15_000;
+        let mut next = Instant::now();
+        while now_ms() < deadline && (at_b < 1e9 || at_c < 1e9) {
+            let now = now_ms();
+            a.poll(now);
+            b.poll(now);
+            c.poll(now);
+            if Instant::now() >= next {
+                next += Duration::from_millis(20);
+                a.send_frame(&tone, now);
+                b.send_frame(&silence, now);
+                c.send_frame(&silence, now);
+                a.playout();
+                at_b += energy(&b.playout());
+                at_c += energy(&c.playout());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(at_b > 1e9, "A forwarded to B over DTLS: {at_b}");
+        assert!(at_c > 1e9, "A mixed for C with GCM SDES: {at_c}");
+        for m in [&a, &b] {
+            let q = m.quality();
+            assert!(q.is_none_or(|q| q.encrypted && q.dtls_srtp));
+            assert!(q.is_none_or(|q| q.key_exchange == Some("SecP384r1MLKEM1024")));
+        }
+        assert!(c.quality().is_none_or(|q| q.encrypted && !q.dtls_srtp));
+        av.leave(1);
+        av.leave(2);
+        av.leave(3);
     }
 
     /// SRV-SR-49: two clients on the forwarding unit's terms and one without. A's voice reaches

@@ -343,6 +343,7 @@ async fn serve(
                                         oidc.as_deref(),
                                         commscraft_srv_web::wellknown::Media {
                                             dtls_srtp: shared.cfg.media.dtls_srtp,
+                                            srtp_gcm: shared.cfg.media.srtp_gcm,
                                             turn_rfc8656: shared.cfg.media.turn_rfc8656,
                                             sfu: shared.cfg.media.sfu,
                                         },
