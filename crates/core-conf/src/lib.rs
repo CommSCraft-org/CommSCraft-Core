@@ -29,7 +29,7 @@ pub mod meetings;
 pub mod mime;
 pub mod pchat;
 
-pub use av::{media_source_ids, AvMedia, NoAv, AV};
+pub use av::{media_source_ids, Answer, AvMedia, NoAv, AV, AV_ANSWER_WITHIN, LOST};
 use c3p::{Admission, Role};
 use commscraft_core_auth::{response, Random, TxKey};
 use commscraft_sip_msg::Message;
@@ -235,6 +235,9 @@ pub enum Out {
     ChatToNodes(Box<ChatRecord>, (u64, u64)),
     /// The users joined to a room on this node, to every other node.
     RoomUsersToNodes(String, Vec<String>),
+    /// The response to the request being processed follows later: the A/V leg waits for a
+    /// media node's answer ([`Conferencing::av_answered`]); the core keeps where it goes.
+    AvPending(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -572,6 +575,8 @@ pub struct Conferencing {
     pchat: pchat::State,
     av_media: Box<dyn AvMedia>,
     next_leg: u64,
+    /// A/V offers waiting for a media node's answer, by leg.
+    av_pending: HashMap<u64, av::PendingAv>,
     /// End-to-end meetings on (`e2ee`).
     e2ee: bool,
     /// The MLS groups of end-to-end meetings (`e2ee`).
@@ -657,6 +662,7 @@ impl Conferencing {
             pchat: pchat::State::default(),
             av_media: Box::new(NoAv),
             next_leg: 1,
+            av_pending: HashMap::new(),
             e2ee: false,
             groups: HashMap::new(),
         }

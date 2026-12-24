@@ -10,6 +10,8 @@ struct Log {
     reoffered: Vec<u64>,
     left: Vec<u64>,
     heard: Vec<(u64, bool)>,
+    /// Answers come later (a media node over the cluster link).
+    later: bool,
 }
 
 struct FakeAv(Arc<Mutex<Log>>, Option<u16>);
@@ -25,28 +27,34 @@ impl Log {
 }
 
 impl AvMedia for FakeAv {
-    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
+    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
         if let Some(code) = self.1 {
             return Err(code);
         }
-        self.0
-            .lock()
-            .unwrap()
-            .joined
-            .push((leg, conference.to_string(), offer.to_vec()));
+        let mut l = self.0.lock().unwrap();
+        l.joined.push((leg, conference.to_string(), offer.to_vec()));
+        if l.later {
+            return Ok(Answer::Later);
+        }
         // Video taken when offered (as the MCU does).
         let video = if String::from_utf8_lossy(offer).contains("m=video 5002") {
             "m=video 4002 RTP/SAVP 122\r\n"
         } else {
             ""
         };
-        Ok(format!(
+        Ok(Answer::Now(format!(
             "v=0\r\nm=audio 4000 RTP/SAVP 9\r\na=x-leg:{leg}\r\n{video}"
-        ))
+        )))
     }
-    fn reoffer(&mut self, leg: u64, _: &[u8]) -> Result<String, u16> {
-        self.0.lock().unwrap().reoffered.push(leg);
-        Ok("v=0\r\nm=audio 4000 RTP/SAVP 9\r\na=x-again\r\n".into())
+    fn reoffer(&mut self, leg: u64, _: &[u8]) -> Result<Answer, u16> {
+        let mut l = self.0.lock().unwrap();
+        l.reoffered.push(leg);
+        if l.later {
+            return Ok(Answer::Later);
+        }
+        Ok(Answer::Now(
+            "v=0\r\nm=audio 4000 RTP/SAVP 9\r\na=x-again\r\n".into(),
+        ))
     }
     fn leave(&mut self, leg: u64) {
         self.0.lock().unwrap().left.push(leg);
@@ -478,4 +486,147 @@ fn the_source_of_a_leg_is_in_the_roster() {
         ),
         "{full}"
     );
+}
+
+fn replies(out: &[Out]) -> Vec<u16> {
+    out.iter()
+        .filter_map(|o| match o {
+            Out::Reply(m) => m.status_code(),
+            _ => None,
+        })
+        .collect()
+}
+
+fn pending(out: &[Out]) -> Option<u64> {
+    out.iter().find_map(|o| match o {
+        Out::AvPending(l) => Some(*l),
+        _ => None,
+    })
+}
+
+const ANSWER: &str = "v=0\r\nm=audio 4000 RTP/SAVP 9\r\na=x-node\r\n";
+
+#[test]
+fn a_media_node_answers_later() {
+    let (mut e, log) = av_engine(None);
+    log.lock().unwrap().later = true;
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    // 100 Trying at once, the final answer when the node's comes (RFC 3261 §17.2.1).
+    let out = invite_av(&mut e, ALICE, "ca", None, "e1");
+    assert_eq!(replies(&out), vec![100]);
+    let leg = pending(&out).unwrap();
+    assert!(!roster_of(&mut e, ALICE, "e1", "sa").contains("audio-video\" msci:endpoint-uri"));
+    let out = e.av_answered(leg, Ok(ANSWER.into()), NOW + 1, &mut Lcg(5));
+    let ok = reply_of(&out);
+    assert_eq!(ok.status_code(), Some(200));
+    assert!(String::from_utf8_lossy(&ok.body).contains("a=x-node"));
+    assert_eq!(e.av_legs(), 1);
+    assert!(roster_of(&mut e, ALICE, "e1", "sa2").contains("audio-video\" msci:endpoint-uri"));
+    // A re-offer waits too; another offer meanwhile gets 491 (RFC 3261 §14.2).
+    let ab = to_tag(ok);
+    let out = invite_av(&mut e, ALICE, "ca", Some(&ab), "e1");
+    assert_eq!((replies(&out), pending(&out)), (vec![100], Some(leg)));
+    assert_eq!(
+        replies(&invite_av(&mut e, ALICE, "ca", Some(&ab), "e1")),
+        vec![491]
+    );
+    let out = e.av_answered(leg, Ok(ANSWER.into()), NOW + 2, &mut Lcg(6));
+    assert_eq!(replies(&out), vec![200]);
+    // A refused re-offer leaves the leg as it was.
+    let _ = invite_av(&mut e, ALICE, "ca", Some(&ab), "e1");
+    assert_eq!(
+        replies(&e.av_answered(leg, Err(488), NOW + 3, &mut Lcg(7))),
+        vec![488]
+    );
+    assert_eq!(e.av_legs(), 1);
+    assert!(log.lock().unwrap().left.is_empty());
+    // An answer nobody waits for changes nothing.
+    assert!(e
+        .av_answered(leg, Ok(ANSWER.into()), NOW + 4, &mut Lcg(8))
+        .is_empty());
+    assert_eq!(e.av_legs(), 1);
+}
+
+#[test]
+fn a_media_node_that_does_not_answer_in_time_gets_503() {
+    let (mut e, log) = av_engine(None);
+    log.lock().unwrap().later = true;
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    let _ = joined(&mut e, CAROL, "e3", "fc");
+    let a = pending(&invite_av(&mut e, ALICE, "ca", None, "e1")).unwrap();
+    // Waiting dial-ins count against the bound of legs (2 here).
+    let b = pending(&invite_av(&mut e, BOB, "cb", None, "e2")).unwrap();
+    assert_eq!(
+        replies(&invite_av(&mut e, CAROL, "cc", None, "e3")),
+        vec![503]
+    );
+    // Before the deadline nothing; at it 503 per leg and the leg is released.
+    assert!(e.av_late(NOW + AV_ANSWER_WITHIN - 1).is_empty());
+    let late = e.av_late(NOW + AV_ANSWER_WITHIN);
+    let mut legs: Vec<u64> = late.iter().map(|(l, _)| *l).collect();
+    legs.sort_unstable();
+    assert_eq!(legs, vec![a, b]);
+    let out: Vec<Out> = late.into_iter().map(|(_, o)| o).collect();
+    assert_eq!(replies(&out), vec![503, 503]);
+    assert!(!e.av_waits(a) && !e.av_waits(b));
+    let mut left = log.lock().unwrap().left.clone();
+    left.sort_unstable();
+    assert_eq!(left, vec![a, b]);
+    // The late answer: released again, nobody joins.
+    let _ = e.av_answered(a, Ok(ANSWER.into()), NOW + 11, &mut Lcg(3));
+    assert_eq!(e.av_legs(), 0);
+    assert_eq!(
+        log.lock().unwrap().left.iter().filter(|l| **l == a).count(),
+        2
+    );
+}
+
+#[test]
+fn a_waiting_dial_in_can_be_cancelled() {
+    let (mut e, log) = av_engine(None);
+    log.lock().unwrap().later = true;
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let invite = av_invite(&e, ALICE, "ca", None);
+    let leg = pending(&send_av(&mut e, &invite, ALICE, "e1")).unwrap();
+    // Someone else's CANCEL does not match (481).
+    let cancel = request("CANCEL", &av(&e), ALICE, "ca", None);
+    assert_eq!(replies(&send_av(&mut e, &cancel, ALICE, "e9")), vec![481]);
+    // RFC 3261 §9.2: 200 to the CANCEL, 487 to the INVITE.
+    assert_eq!(
+        replies(&send_av(&mut e, &cancel, ALICE, "e1")),
+        vec![200, 487]
+    );
+    assert_eq!(log.lock().unwrap().left, vec![leg]);
+    assert!(!e.av_waits(leg));
+    assert!(e.av_answered(leg, Err(503), NOW, &mut Lcg(1)).is_empty());
+    assert_eq!(e.av_legs(), 0);
+}
+
+#[test]
+fn a_lost_media_node_ends_its_legs_with_503() {
+    let (mut e, log) = av_engine(None);
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    assert_eq!(status(&invite_av(&mut e, ALICE, "ca", None, "e1")), 200);
+    // The BYE says why (RFC 3326), so the client dials in again.
+    let out = e.av_lost(1, NOW, &mut Lcg(3));
+    let bye = sends_to(&out, ALICE)
+        .into_iter()
+        .find(|m| m.method() == Some("BYE"))
+        .unwrap();
+    assert_eq!(bye.single("Reason").unwrap(), Some(LOST));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Out::Audit(Audit::Av {
+            why: "media node lost",
+            ..
+        })
+    )));
+    assert_eq!(e.av_legs(), 0);
+    // A dial-in still waiting gets 503.
+    log.lock().unwrap().later = true;
+    let leg = pending(&invite_av(&mut e, BOB, "cb", None, "e2")).unwrap();
+    assert_eq!(replies(&e.av_lost(leg, NOW, &mut Lcg(4))), vec![503]);
+    assert_eq!(log.lock().unwrap().left, vec![1, leg]);
 }

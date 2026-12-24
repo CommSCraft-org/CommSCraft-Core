@@ -12,7 +12,7 @@ use commscraft_call_media::{CallMedia, Event};
 use commscraft_core_avmcu::sfu::Forwarder;
 use commscraft_core_avmcu::video::{Action, VideoSwitch, Want};
 use commscraft_core_avmcu::{energy, frame_at, Mixer, FRAME_MS};
-use commscraft_core_conf::AvMedia;
+use commscraft_core_conf::{Answer, AvMedia};
 use commscraft_media::VideoEvent;
 use commscraft_rtp::feedback;
 use commscraft_sdp as sdp;
@@ -203,7 +203,28 @@ impl Av {
 }
 
 impl AvMedia for Av {
-    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
+    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
+        self.join_now(leg, conference, offer).map(Answer::Now)
+    }
+
+    fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<Answer, u16> {
+        self.reoffer_now(leg, offer).map(Answer::Now)
+    }
+
+    fn leave(&mut self, leg: u64) {
+        self.locals.remove(&leg);
+        self.videos.remove(&leg);
+        let _ = self.tx.send(Cmd::Leave(leg));
+    }
+
+    fn set_heard(&mut self, leg: u64, heard: bool) {
+        let _ = self.tx.send(Cmd::Heard(leg, heard));
+    }
+}
+
+impl Av {
+    /// A new leg: the SDP answer at once, or the status to refuse with.
+    pub fn join_now(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
         let now = now_ms();
         // One relay identity per stream (the relay's per-user limit counts them apart).
         let relay_for = |stream: &str| {
@@ -389,7 +410,8 @@ impl AvMedia for Av {
         Ok(body)
     }
 
-    fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<String, u16> {
+    /// A new offer in a leg's dialog: the answer at once, or the status to refuse with.
+    pub fn reoffer_now(&mut self, leg: u64, offer: &[u8]) -> Result<String, u16> {
         let local = self.locals.get(&leg).ok_or(481u16)?;
         let key = local.key.clone().ok_or(488u16)?;
         // The video line stays as answered at the join (same key, same candidates).
@@ -413,16 +435,6 @@ impl AvMedia for Av {
             .send(Cmd::Update(leg, Box::new(n)))
             .map_err(|_| 503u16)?;
         Ok(body)
-    }
-
-    fn leave(&mut self, leg: u64) {
-        self.locals.remove(&leg);
-        self.videos.remove(&leg);
-        let _ = self.tx.send(Cmd::Leave(leg));
-    }
-
-    fn set_heard(&mut self, leg: u64, heard: bool) {
-        let _ = self.tx.send(Cmd::Heard(leg, heard));
     }
 }
 
@@ -756,7 +768,7 @@ mod tests {
         let (mut c, _) = CallMedia::prepare(ip, None, now).unwrap();
         let local = c.local_description();
         let offer = sdp::offer(&local, sdp::Encryption::Required);
-        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let answer = av.join_now(leg, "conf", offer.as_bytes()).unwrap();
         let n = sdp::answer_to_offer(
             answer.as_bytes(),
             local.key.as_ref(),
@@ -775,7 +787,7 @@ mod tests {
         c.allow_sources();
         let local = c.local_description();
         let offer = sdp::offer(&local, sdp::Encryption::Required);
-        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let answer = av.join_now(leg, "conf", offer.as_bytes()).unwrap();
         let n = sdp::answer_to_offer(
             answer.as_bytes(),
             local.key.as_ref(),
@@ -805,7 +817,7 @@ mod tests {
             }
             let local = c.local_description();
             let offer = sdp::offer(&local, sdp::Encryption::Required);
-            let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+            let answer = av.join_now(leg, "conf", offer.as_bytes()).unwrap();
             assert_eq!(
                 answer.matches("a=crypto:").count(),
                 1,
@@ -894,7 +906,7 @@ mod tests {
             }
             let local = c.local_description();
             let offer = sdp::offer(&local, sdp::Encryption::Required);
-            let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+            let answer = av.join_now(leg, "conf", offer.as_bytes()).unwrap();
             assert_eq!(answer.contains("a=fingerprint:"), dtls, "{answer}");
             assert_eq!(answer.contains("a=crypto:"), !dtls, "{answer}");
             let n = sdp::answer_to_offer_keys(
@@ -914,7 +926,7 @@ mod tests {
         let mut c = join(&mut av, 3, false);
         // A re-INVITE of A (the same offer again) is answered and keeps the leg.
         let (leg, offer) = offers[0].clone();
-        let again = av.reoffer(leg, offer.as_bytes()).unwrap();
+        let again = av.reoffer_now(leg, offer.as_bytes()).unwrap();
         assert!(again.contains("a=fingerprint:") && !again.contains("a=crypto:"));
         let tone: Vec<i16> = (0..320)
             .map(|i| {
@@ -971,7 +983,7 @@ mod tests {
         let local = c.local_description();
         assert!(local.sframe);
         let offer = sdp::offer(&local, sdp::Encryption::Required);
-        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let answer = av.join_now(leg, "conf", offer.as_bytes()).unwrap();
         let n = sdp::answer_to_offer(
             answer.as_bytes(),
             local.key.as_ref(),
@@ -1029,7 +1041,7 @@ mod tests {
         let mut plain = a.local_description();
         plain.sframe = false;
         let offer = sdp::offer(&plain, sdp::Encryption::Required);
-        assert_eq!(av.reoffer(1, offer.as_bytes()), Err(488));
+        assert_eq!(av.reoffer_now(1, offer.as_bytes()), Err(488));
         for (leg, m) in [(1, &mut a), (2, &mut b), (3, &mut c)] {
             av.leave(leg);
             m.stop(now_ms());
@@ -1042,7 +1054,7 @@ mod tests {
         d.enable_e2ee();
         let local = d.local_description();
         let offer = sdp::offer(&local, sdp::Encryption::Required);
-        let answer = mixing.join(9, "conf", offer.as_bytes()).unwrap();
+        let answer = mixing.join_now(9, "conf", offer.as_bytes()).unwrap();
         assert!(!answer.contains("a=sframe"));
         let n = sdp::answer_to_offer(
             answer.as_bytes(),
@@ -1174,7 +1186,7 @@ mod tests {
         // A plain RTP offer is refused (SRV-SR-26).
         let (c, _) = CallMedia::prepare(ip, None, now_ms()).unwrap();
         let plain = sdp::offer(&c.local_description(), sdp::Encryption::Off);
-        assert_eq!(av.join(3, "conf", plain.as_bytes()), Err(488));
+        assert_eq!(av.join_now(3, "conf", plain.as_bytes()), Err(488));
 
         let tone: Vec<i16> = (0..320)
             .map(|i| {
@@ -1266,7 +1278,7 @@ mod tests {
             let mut av = Av::start(ip, Some(range), Some(own), false, |_| {}).unwrap();
             let (c, _) = CallMedia::prepare(ip, None, now_ms()).unwrap();
             let offer = sdp::offer(&c.local_description(), sdp::Encryption::Required);
-            let answer = av.join(1, "conf", offer.as_bytes()).unwrap();
+            let answer = av.join_now(1, "conf", offer.as_bytes()).unwrap();
             av.leave(1);
             answer
         })
@@ -1314,7 +1326,7 @@ mod tests {
         };
         let offer =
             sdp::video::offer_with_video(&local, &vlocal, sdp::Encryption::Required).unwrap();
-        let answer = av.join(leg, "conf", offer.as_bytes()).unwrap();
+        let answer = av.join_now(leg, "conf", offer.as_bytes()).unwrap();
         let n = sdp::answer_to_offer(
             answer.as_bytes(),
             local.key.as_ref(),
@@ -1437,7 +1449,7 @@ mod tests {
         };
         let offer =
             sdp::video::offer_with_video(&local, &vlocal, sdp::Encryption::Required).unwrap();
-        let answer = av.join(leg, "conf", offer.as_bytes())?;
+        let answer = av.join_now(leg, "conf", offer.as_bytes())?;
         let n = sdp::answer_to_offer(
             answer.as_bytes(),
             local.key.as_ref(),
