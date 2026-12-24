@@ -162,6 +162,13 @@ sqlite = "/var/lib/commscraft-core/store.db"
 # id = "fe02"
 # address = "fe02.example.org:5070"
 # sip = "fe02.example.org:5061"
+# Media nodes of their own (SRV-SR-56): a front end places its conferences' A/V legs there
+# (then no [av] on the front end). A media node has roles = ["media"], its own [av], and a
+# [cluster] that names itself here and the front ends it serves in [[cluster.nodes]].
+# media_legs = 500                                         # legs this front end places, at most
+# [[cluster.media]]
+# id = "media01"
+# address = "media01.example.org:5070"                     # the media node's cluster listener
 
 # Persistent chat rooms ([MS-XCCOSIP]; needs [store]). Chats are stored sealed with AES-256-GCM
 # under this key (SRV-SR-16): create it once with

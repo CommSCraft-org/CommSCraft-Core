@@ -33,13 +33,29 @@ pub const MAIN_VIDEO: &str = "main-video";
 const AV_SESSION_MIN: u64 = 90;
 const AV_SESSION_MAX: u64 = 7200;
 
+/// The Reason of a BYE when the media node is lost (RFC 3326 §2: protocol SIP, cause 503).
+pub const LOST: &str = "SIP;cause=503;text=\"media node lost\"";
+
+/// How long an answer from a media node may take (inference: well below the client's INVITE
+/// transaction timeout, 64·T1 = 32 s by RFC 3261 §17.1.1.2); then 503.
+pub const AV_ANSWER_WITHIN: u64 = 10;
+
+/// The media side's answer to an offer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The SDP answer, at once (the MCU on this node).
+    Now(String),
+    /// It follows with [`Conferencing::av_answered`] (a media node over the cluster link).
+    Later,
+}
+
 /// The media side of the A/V MCU (the adapter: sockets, ICE, SRTP, codecs, mixer).
 pub trait AvMedia: Send {
     /// A new leg `leg` in conference `conference` with the client's SDP offer: the SDP answer,
     /// or the SIP status to refuse with (488 offer not usable, 503 no capacity).
-    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16>;
+    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16>;
     /// A new offer in the leg's dialog (re-INVITE): the answer, or the status to refuse with.
-    fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<String, u16>;
+    fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<Answer, u16>;
     /// The leg ended (BYE, conference end, endpoint gone).
     fn leave(&mut self, leg: u64);
     /// Whether the leg's audio goes into the mix (media-ingress-filter; mute).
@@ -50,10 +66,10 @@ pub trait AvMedia: Send {
 pub struct NoAv;
 
 impl AvMedia for NoAv {
-    fn join(&mut self, _: u64, _: &str, _: &[u8]) -> Result<String, u16> {
+    fn join(&mut self, _: u64, _: &str, _: &[u8]) -> Result<Answer, u16> {
         Err(488)
     }
-    fn reoffer(&mut self, _: u64, _: &[u8]) -> Result<String, u16> {
+    fn reoffer(&mut self, _: u64, _: &[u8]) -> Result<Answer, u16> {
         Err(488)
     }
     fn leave(&mut self, _: u64) {}
@@ -77,6 +93,76 @@ pub(crate) struct AvEp {
     /// Session timer: `None` when the client asked for none.
     pub(crate) interval: Option<u64>,
     pub(crate) expires_at: u64,
+}
+
+/// A dial-in: who joins with it, and its dialog (the local tag comes with the 200).
+#[derive(Debug, Clone)]
+pub(crate) struct DialIn {
+    k: Key,
+    aor: String,
+    epid: String,
+    /// The endpoint URI for the roster.
+    gruu: String,
+    /// The GRUU the INVITE came from (the endpoint is mapped by it, else by EPID).
+    via: Option<String>,
+    dlg: Dlg,
+}
+
+/// An offer waiting for a media node's answer.
+#[derive(Debug, Clone)]
+pub(crate) enum Waiting {
+    DialIn(Box<DialIn>),
+    /// A re-INVITE in the leg's dialog (the leg stays where it is).
+    Reoffer,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingAv {
+    pub(crate) what: Waiting,
+    /// The INVITE (the final response goes to it).
+    pub(crate) msg: Message,
+    pub(crate) since: u64,
+}
+
+impl PendingAv {
+    fn dial_in(&self) -> Option<&DialIn> {
+        match &self.what {
+            Waiting::DialIn(d) => Some(d),
+            Waiting::Reoffer => None,
+        }
+    }
+}
+
+/// The dialog an INVITE opens: Call-ID, From tag and URI, Contact ([RFC 3261] §12.1.1).
+///
+/// [RFC 3261]: https://www.rfc-editor.org/rfc/rfc3261
+fn dialog_of(msg: &Message) -> Option<Dlg> {
+    let from = msg.from().ok().flatten()?;
+    Some(Dlg {
+        call_id: msg.call_id().ok().flatten()?.to_string(),
+        remote_tag: from.param("tag")?.to_string(),
+        local_tag: String::new(),
+        target: contact_of(msg)?,
+        remote: from.uri,
+        cseq: 0,
+    })
+}
+
+/// A refusal by the media: 503 stays 503 (the node is full or gone), else 488.
+fn refused(msg: &Message, code: u16) -> Out {
+    Out::Reply(if code == 503 {
+        reply(msg, 503, "Service Unavailable", None)
+    } else {
+        reply(msg, 488, "Not Acceptable Here", None)
+    })
+}
+
+/// [MS-CONFAV] §3.2.7.1.2 steps 1–2: the dial-in maps to a focus endpoint by GRUU, else by
+/// EPID (the From URI is the authenticated user, checked by the core).
+fn maps_to(focus: &[crate::FocusEp], via: Option<&str>, epid: &str) -> bool {
+    focus
+        .iter()
+        .any(|f| via.is_some_and(|g| g.eq_ignore_ascii_case(&f.gruu)) || f.epid == epid)
 }
 
 /// The audio SDP of an INVITE body: `application/sdp`, or the last such part with an audio
@@ -156,7 +242,16 @@ impl Conferencing {
             ("INVITE", true) => self.reinvite_av(k, msg, who, now),
             ("UPDATE", true) => self.refresh_av(k, msg, who, now),
             ("BYE", true) => self.bye_av(k, msg, who, now, rng),
-            ("CANCEL", _) | (_, true) => vec![Out::Reply(reply(
+            ("CANCEL", false) => match self.pending_of(msg, who) {
+                Some(leg) => self.cancel_av(leg, msg),
+                None => vec![Out::Reply(reply(
+                    msg,
+                    481,
+                    "Call/Transaction Does Not Exist",
+                    None,
+                ))],
+            },
+            ("CANCEL", true) | (_, true) => vec![Out::Reply(reply(
                 msg,
                 481,
                 "Call/Transaction Does Not Exist",
@@ -177,22 +272,23 @@ impl Conferencing {
         now: u64,
         rng: &mut dyn Random,
     ) -> Vec<Out> {
-        let (Some(call_id), Some(remote_tag), Some(from), Some(contact)) = (
-            msg.call_id().ok().flatten().map(str::to_string),
-            msg.from()
-                .ok()
-                .flatten()
-                .and_then(|f| f.param("tag").map(str::to_string)),
-            msg.from().ok().flatten().map(|f| f.uri),
-            contact_of(msg),
-        ) else {
+        let Some(dlg) = dialog_of(msg) else {
             return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
         };
         let Some(offer) = sdp_offer(msg) else {
             return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))];
         };
         let (max_ep, max_legs) = (self.cfg.max_endpoints, self.cfg.max_av_legs);
-        let legs = self.av_legs();
+        // Dial-ins waiting for a media node's answer count too: all against the legs, the
+        // member's against its endpoints. RFC 3261 §14.2 by analogy: one offer of an
+        // endpoint at a time; a second dial-in while the first waits gets 491.
+        let dial_ins = || self.av_pending.values().filter_map(PendingAv::dial_in);
+        let legs = self.av_legs() + dial_ins().count();
+        let member_waits = || dial_ins().filter(|d| d.k == *k && d.aor == who.aor);
+        if member_waits().any(|d| d.epid == who.epid) {
+            return vec![Out::Reply(reply(msg, 491, "Request Pending", None))];
+        }
+        let waiting = member_waits().count();
         let Some(conf) = self.conferences.get_mut(k) else {
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
         };
@@ -213,12 +309,7 @@ impl Conferencing {
         if member.lobby {
             return refuse("audio from the lobby", 403, "Forbidden");
         }
-        // §3.2.7.1.2 steps 1–2: GRUU against the endpoint URI, else EPID (the From URI is the
-        // authenticated user, checked by the core).
-        let mapped = member.focus.iter().any(|f| {
-            who.gruu.is_some_and(|g| g.eq_ignore_ascii_case(&f.gruu)) || f.epid == who.epid
-        });
-        if !mapped {
+        if !maps_to(&member.focus, who.gruu, who.epid) {
             return refuse(
                 "audio from an endpoint not in the conference",
                 404,
@@ -234,32 +325,86 @@ impl Conferencing {
             .map(|e| e.leg)
             .collect();
         member.av.retain(|e| e.epid != who.epid);
-        if member.av.len() >= max_ep {
+        if member.av.len() + waiting >= max_ep {
             return vec![Out::Reply(reply(msg, 486, "Busy Here", None))];
         }
         if legs.saturating_sub(old.len()) >= max_legs {
             return vec![Out::Reply(reply(msg, 503, "Service Unavailable", None))];
         }
+        let replaced = !old.is_empty();
         for l in old {
             self.av_media.leave(l);
         }
+        // The old leg is gone whatever the new one's fate: the others learn it now.
+        if replaced {
+            out.extend(self.user_changed(k, who.aor, rng));
+        }
         let leg = self.next_leg;
         self.next_leg = self.next_leg.wrapping_add(1).max(1);
-        let answer = match self.av_media.join(leg, &conference, &offer) {
-            Ok(a) => a,
-            Err(503) => return vec![Out::Reply(reply(msg, 503, "Service Unavailable", None))],
-            Err(_) => return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))],
+        let d = DialIn {
+            k: k.clone(),
+            aor: who.aor.to_string(),
+            epid: who.epid.to_string(),
+            gruu: crate::endpoint_uri(who),
+            via: who.gruu.map(str::to_string),
+            dlg,
         };
+        match self.av_media.join(leg, &conference, &offer) {
+            Ok(Answer::Now(a)) => out.extend(self.joined_av(d, msg, leg, a, now, rng)),
+            Ok(Answer::Later) => {
+                self.av_pending.insert(
+                    leg,
+                    PendingAv {
+                        what: Waiting::DialIn(Box::new(d)),
+                        msg: msg.clone(),
+                        since: now,
+                    },
+                );
+                // RFC 3261 §17.2.1: a provisional response while the answer is on its way.
+                out.push(Out::Reply(reply(msg, 100, "Trying", None)));
+                out.push(Out::AvPending(leg));
+            }
+            Err(code) => out.push(refused(msg, code)),
+        }
+        out
+    }
+
+    /// The media took leg `leg` of dial-in `d` (INVITE `msg`) with `answer`: the endpoint
+    /// joins, 200 OK, the roster.
+    fn joined_av(
+        &mut self,
+        d: DialIn,
+        msg: &Message,
+        leg: u64,
+        answer: String,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Out> {
+        let DialIn {
+            k,
+            aor,
+            epid,
+            gruu,
+            via,
+            mut dlg,
+        } = d;
+        let (k, aor) = (&k, aor.as_str());
         let Some(conf) = self.conferences.get_mut(k) else {
             self.av_media.leave(leg);
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
         };
         let av_uri = conf.av_uri();
         let rules = conf.av_rules;
-        let Some(member) = conf.members.get_mut(who.aor) else {
+        let Some(member) = conf.members.get_mut(aor) else {
             self.av_media.leave(leg);
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
         };
+        // While the answer was on its way the endpoint may have left the focus or gone to the
+        // lobby: then the leg is not taken (as at the dial-in).
+        if member.lobby || !maps_to(&member.focus, via.as_deref(), &epid) {
+            self.av_media.leave(leg);
+            return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
+        }
         // §2.2.1.1.5.2 (p. 18): the initial filter of the user's role.
         let blocked = rules.initial_block(member.role);
         if blocked {
@@ -267,18 +412,12 @@ impl Conferencing {
         }
         let tag = random_hex(rng);
         let interval = session_interval(msg);
+        dlg.local_tag.clone_from(&tag);
         member.av.push(AvEp {
             entity: guid(rng),
-            epid: who.epid.to_string(),
-            gruu: crate::endpoint_uri(who),
-            dlg: Dlg {
-                call_id,
-                remote_tag,
-                local_tag: tag.clone(),
-                target: contact,
-                remote: from,
-                cseq: 0,
-            },
+            epid,
+            gruu,
+            dlg,
             leg,
             blocked,
             video: answer_has_video(&answer),
@@ -297,14 +436,145 @@ impl Conferencing {
         ok.push_header("Supported", "timer");
         ok.push_header("Content-Type", "application/sdp");
         ok.body = answer.into_bytes();
-        out.push(Out::Reply(ok));
-        out.push(Out::Audit(Audit::Av {
-            aor: who.aor.to_string(),
-            conference: self.conf_id(k),
-            why: "joined",
-        }));
-        out.extend(self.user_changed(k, who.aor, rng));
+        let mut out = vec![
+            Out::Reply(ok),
+            Out::Audit(Audit::Av {
+                aor: aor.to_string(),
+                conference: self.conf_id(k),
+                why: "joined",
+            }),
+        ];
+        out.extend(self.user_changed(k, aor, rng));
         out
+    }
+
+    /// A media node answered leg `leg` (after [`Answer::Later`]): the waiting INVITE gets its
+    /// final response. An answer nobody waits for (late, cancelled) releases the leg unless it
+    /// is a re-offer of a leg that stays.
+    pub fn av_answered(
+        &mut self,
+        leg: u64,
+        answer: Result<String, u16>,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Out> {
+        let Some(p) = self.av_pending.remove(&leg) else {
+            if answer.is_ok() && !self.has_leg(leg) {
+                self.av_media.leave(leg);
+            }
+            return Vec::new();
+        };
+        match (p.what, answer) {
+            (Waiting::DialIn(d), Ok(a)) => self.joined_av(*d, &p.msg, leg, a, now, rng),
+            (Waiting::DialIn(_), Err(code)) => vec![refused(&p.msg, code)],
+            (Waiting::Reoffer, Ok(a)) => match self.leg_interval(leg) {
+                Some(i) => vec![Out::Reply(reoffer_ok(&p.msg, i, a))],
+                // The leg ended meanwhile.
+                None => vec![Out::Reply(reply(
+                    &p.msg,
+                    481,
+                    "Call/Transaction Does Not Exist",
+                    None,
+                ))],
+            },
+            // RFC 3261 §14.2: a refused re-INVITE leaves the session as it was.
+            (Waiting::Reoffer, Err(_)) => {
+                vec![Out::Reply(reply(&p.msg, 488, "Not Acceptable Here", None))]
+            }
+        }
+    }
+
+    /// Answers waiting longer than [`AV_ANSWER_WITHIN`]: 503 per leg. A dial-in's leg is
+    /// released. A re-offer's leg ends too (BYE with `Reason: SIP;cause=503`): the media node
+    /// may have taken the new offer the client now drops (RFC 3261 §14.2), so the client
+    /// dials in again. The core sends each reply where the leg's INVITE came from.
+    pub fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<(u64, Out)> {
+        let late: Vec<u64> = self
+            .av_pending
+            .iter()
+            .filter(|(_, p)| now >= p.since + AV_ANSWER_WITHIN)
+            .map(|(l, _)| *l)
+            .collect();
+        late.into_iter()
+            .flat_map(|leg| {
+                self.abandon(leg, now, rng)
+                    .into_iter()
+                    .map(move |o| (leg, o))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The offer of leg `leg` gets no answer (late, node lost): 503 to its INVITE. A dial-in's
+    /// leg is released; a re-offer's leg ends with a BYE with `Reason: SIP;cause=503` (the
+    /// media node may hold the offer the client drops). Nothing waits: the leg's end alone.
+    fn abandon(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
+        let mut out = Vec::new();
+        match self.av_pending.remove(&leg) {
+            Some(PendingAv {
+                what: Waiting::DialIn(_),
+                msg,
+                ..
+            }) => {
+                self.av_media.leave(leg);
+                return vec![Out::Reply(reply(&msg, 503, "Service Unavailable", None))];
+            }
+            Some(p) => out.push(Out::Reply(reply(&p.msg, 503, "Service Unavailable", None))),
+            None => {}
+        }
+        out.extend(self.av_ended(leg, Some(LOST), now, rng));
+        out
+    }
+
+    /// Whether leg `leg` waits for a media node's answer.
+    pub fn av_waits(&self, leg: u64) -> bool {
+        self.av_pending.contains_key(&leg)
+    }
+
+    /// The dial-in a CANCEL names (RFC 3261 §9.2: Call-ID, From tag and CSeq number of the
+    /// INVITE), from the same user and endpoint.
+    fn pending_of(&self, cancel: &Message, who: &Requester<'_>) -> Option<u64> {
+        let call_id = cancel.call_id().ok().flatten()?;
+        let from = cancel.from().ok().flatten()?;
+        let tag = from.param("tag")?;
+        let seq = cancel.cseq().ok().flatten()?.number;
+        self.av_pending.iter().find_map(|(leg, p)| {
+            let d = p.dial_in()?;
+            let same = d.aor == who.aor
+                && d.epid == who.epid
+                && d.dlg.call_id == call_id
+                && d.dlg.remote_tag == tag
+                && p.msg.cseq().ok().flatten().map(|c| c.number) == Some(seq);
+            same.then_some(*leg)
+        })
+    }
+
+    /// CANCEL of a dial-in still waiting for the media node: 200 to the CANCEL, 487 to the
+    /// INVITE (RFC 3261 §9.2), the leg released.
+    fn cancel_av(&mut self, leg: u64, msg: &Message) -> Vec<Out> {
+        let Some(p) = self.av_pending.remove(&leg) else {
+            return Vec::new();
+        };
+        self.av_media.leave(leg);
+        vec![
+            Out::Reply(reply(msg, 200, "OK", None)),
+            Out::Reply(reply(&p.msg, 487, "Request Terminated", None)),
+        ]
+    }
+
+    /// Whether leg `leg` belongs to an endpoint in a conference.
+    fn has_leg(&self, leg: u64) -> bool {
+        self.leg_interval(leg).is_some()
+    }
+
+    /// The session interval of leg `leg` (`Some(None)`: no timer), if the leg is taken.
+    fn leg_interval(&self, leg: u64) -> Option<Option<u64>> {
+        self.conferences
+            .values()
+            .flat_map(|c| c.members.values())
+            .flat_map(|m| m.av.iter())
+            .find(|e| e.leg == leg)
+            .map(|e| e.interval)
     }
 
     fn av_ep_mut(&mut self, k: &Key, msg: &Message, who: &Requester<'_>) -> Option<&mut AvEp> {
@@ -335,16 +605,25 @@ impl Conferencing {
         let Some(offer) = sdp_offer(msg) else {
             return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))];
         };
+        if self.av_pending.contains_key(&leg) {
+            // RFC 3261 §14.2: an offer while ours is outstanding gets 491.
+            return vec![Out::Reply(reply(msg, 491, "Request Pending", None))];
+        }
         match self.av_media.reoffer(leg, &offer) {
-            Ok(answer) => {
-                let mut ok = reply(msg, 200, "OK", None);
-                if let Some(i) = interval {
-                    ok.push_header("Session-Expires", &format!("{i};refresher=uac"));
-                    ok.push_header("Require", "timer");
-                }
-                ok.push_header("Content-Type", "application/sdp");
-                ok.body = answer.into_bytes();
-                vec![Out::Reply(ok)]
+            Ok(Answer::Now(answer)) => vec![Out::Reply(reoffer_ok(msg, interval, answer))],
+            Ok(Answer::Later) => {
+                self.av_pending.insert(
+                    leg,
+                    PendingAv {
+                        what: Waiting::Reoffer,
+                        msg: msg.clone(),
+                        since: now,
+                    },
+                );
+                vec![
+                    Out::Reply(reply(msg, 100, "Trying", None)),
+                    Out::AvPending(leg),
+                ]
             }
             // RFC 3261 §14.2: a refused re-INVITE leaves the session as it was.
             Err(_) => vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))],
@@ -422,6 +701,23 @@ impl Conferencing {
     /// The media of leg `leg` failed (no ICE pair, consent lost, RTCP BYE): BYE to the client,
     /// the endpoint leaves the roster.
     pub fn av_failed(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
+        self.av_ended(leg, None, now, rng)
+    }
+
+    /// The media node of leg `leg` is lost (link down, no heartbeat): BYE with
+    /// `Reason: SIP;cause=503` (RFC 3326 §2), so that the client can dial in again (the next
+    /// dial-in goes to another media node); a dial-in still waiting gets 503.
+    pub fn av_lost(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
+        self.abandon(leg, now, rng)
+    }
+
+    fn av_ended(
+        &mut self,
+        leg: u64,
+        reason: Option<&str>,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Out> {
         let found = self.conferences.iter_mut().find_map(|(k, c)| {
             let av_uri = c.av_uri();
             c.members.iter_mut().find_map(|(aor, m)| {
@@ -434,12 +730,20 @@ impl Conferencing {
             return Vec::new();
         };
         self.av_media.leave(leg);
+        let mut bye = bye_msg(&self.cfg, &av_uri, &aor, &e.epid, &mut e.dlg, rng);
+        if let (Some(r), Out::Send { msg, .. }) = (reason, &mut bye) {
+            msg.push_header("Reason", r);
+        }
         let mut out = vec![
-            bye_msg(&self.cfg, &av_uri, &aor, &e.epid, &mut e.dlg, rng),
+            bye,
             Out::Audit(Audit::Av {
                 aor: aor.clone(),
                 conference: self.conf_id(&k),
-                why: "media failed",
+                why: if reason.is_some() {
+                    "media node lost"
+                } else {
+                    "media failed"
+                },
             }),
         ];
         out.extend(self.after_change(&k, &aor, now, rng));
@@ -488,6 +792,18 @@ impl Conferencing {
         }
         out
     }
+}
+
+/// 200 OK to a re-INVITE with the media's answer.
+fn reoffer_ok(msg: &Message, interval: Option<u64>, answer: String) -> Message {
+    let mut ok = reply(msg, 200, "OK", None);
+    if let Some(i) = interval {
+        ok.push_header("Session-Expires", &format!("{i};refresher=uac"));
+        ok.push_header("Require", "timer");
+    }
+    ok.push_header("Content-Type", "application/sdp");
+    ok.body = answer.into_bytes();
+    ok
 }
 
 /// The keys and change of a modifyEndpointMedia request.

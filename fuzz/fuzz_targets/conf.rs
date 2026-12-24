@@ -9,19 +9,23 @@
 use commscraft_sip_msg::Message;
 use commscraft_core_auth::Random;
 use commscraft_core_conf::{
-    AvMedia, Behavior, ChatRecord, Config, Conferencing, MeetingRecord, Out, Persist, Requester,
+    Answer, AvMedia, Behavior, ChatRecord, Config, Conferencing, MeetingRecord, Out, Persist, Requester,
     RoomRecord,
 };
 
-/// A media side that answers every offer (the signalling is under test, not the media).
-struct EchoAv;
+/// A media side that answers every offer (the signalling is under test, not the media); with
+/// `true` its answers come later, as from a media node.
+struct EchoAv(bool);
 
 impl AvMedia for EchoAv {
-    fn join(&mut self, _: u64, _: &str, offer: &[u8]) -> Result<String, u16> {
-        Ok(String::from_utf8_lossy(offer.get(..64).unwrap_or(offer)).into_owned())
+    fn join(&mut self, _: u64, _: &str, offer: &[u8]) -> Result<Answer, u16> {
+        if self.0 {
+            return Ok(Answer::Later);
+        }
+        Ok(Answer::Now(String::from_utf8_lossy(offer.get(..64).unwrap_or(offer)).into_owned()))
     }
-    fn reoffer(&mut self, _: u64, offer: &[u8]) -> Result<String, u16> {
-        if offer.is_empty() { Err(488) } else { Ok("v=0\r\n".into()) }
+    fn reoffer(&mut self, _: u64, offer: &[u8]) -> Result<Answer, u16> {
+        if offer.is_empty() { Err(488) } else if self.0 { Ok(Answer::Later) } else { Ok(Answer::Now("v=0\r\n".into())) }
     }
     fn leave(&mut self, _: u64) {}
 }
@@ -120,7 +124,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         ..Config::default()
     });
     // The A/V MCU's signalling with a media side that answers every offer.
-    c.enable_av(Box::new(EchoAv), 4);
+    c.enable_av(Box::new(EchoAv(kind & 0x40 != 0)), 4);
     let mut rng = Lcg(u32::from(kind));
     let a = Requester { aor: A, epid: "e", gruu: None };
     let b = Requester { aor: B, epid: "e", gruu: None };
@@ -246,7 +250,31 @@ fn av(c: &mut Conferencing, added: &[Out], ct: &str, body: &[u8], rng: &mut Lcg)
     let a = Requester { aor: A, epid: "e", gruu: None };
     let ja = c.on_request(&focus_t, &msg("INVITE", &focus, A, "fa", None, "application/cccp+xml", join_body(A).as_bytes()), &a, 1, rng);
     let _ = c.on_request(&av_t, &msg("INVITE", &av, A, "h", None, ct, body), &a, 1, rng);
-    let ok = c.on_request(&av_t, &msg("INVITE", &av, A, "v", None, "multipart/alternative;boundary=\"b1\"", AV_OFFER), &a, 1, rng);
+    let invite = msg("INVITE", &av, A, "v", None, "multipart/alternative;boundary=\"b1\"", AV_OFFER);
+    let mut ok = c.on_request(&av_t, &invite, &a, 1, rng);
+    // A media node's answer: the SDP, a refusal, a CANCEL, too late, or the node is lost.
+    let waiting = ok.iter().find_map(|o| match o {
+        Out::AvPending(l) => Some(*l),
+        _ => None,
+    });
+    if let Some(leg) = waiting {
+        let pick = body.last().copied().unwrap_or(0);
+        ok = match pick % 5 {
+            0 => c.av_answered(leg, Ok(String::from_utf8_lossy(body).into_owned()), 1, rng),
+            1 => c.av_answered(leg, Err(u16::from(pick) + 300), 1, rng),
+            2 => {
+                let mut cancel = msg("CANCEL", &av, A, "v", None, "", b"");
+                if pick & 0x80 != 0 {
+                    cancel.push_header("X", "y");
+                }
+                c.on_request(&av_t, &cancel, &a, 1, rng)
+            }
+            3 => c.av_late(100, rng).into_iter().map(|(_, o)| o).collect(),
+            _ => c.av_lost(leg, 1, rng),
+        };
+        // An answer nobody waits for any more.
+        let _ = c.av_answered(leg, Ok("v=0\r\n".into()), 2, rng);
+    }
     if let Some(t) = tag_of(&ok) {
         let _ = c.on_request(&av_t, &msg("INVITE", &av, A, "v", Some(&t), ct, body), &a, 2, rng);
         let _ = c.on_request(&av_t, &msg("UPDATE", &av, A, "v", Some(&t), ct, body), &a, 2, rng);

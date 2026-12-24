@@ -4,7 +4,7 @@ Status: P0 draft, 2026-12-15 (**inference**: own protocol, not in any public spe
 The sections after "As built" are the original draft; the code (`crates/core-cluster/src/proto.rs`)
 is the reference.
 
-## As built (version 4, 2026-12-22)
+## As built (version 5, 2026-12-24)
 
 Own binary encoding (no Protocol Buffers): `u32` length, one type byte, fields; strings `u16`
 length (at most 4096, no control characters), texts `u32` length. An unknown type, a bad
@@ -22,6 +22,15 @@ field or trailing bytes close the link.
 | 11 | `RoomsChanged` | 2 | node → every node | an administrator changed the rooms; read them again |
 | 12 | `RoomUsers { room, users }` | 3 | node → every node | all users joined to a room on the sender (on every change and when a link opens) |
 | 13 | `UsersChanged { revision }` | 4 | node → every node | an administrator changed the users; the store's directory is at `revision`: load it and revoke what it no longer allows (SRV-SR-34; a version 3 node learns it by its poll) |
+| 14 | `AvJoin { leg, conference, offer }` | 5 | front end → media node | a new A/V leg with the client's SDP offer (SRV-SR-56) |
+| 15 | `AvReoffer { leg, offer }` | 5 | front end → media node | a new offer in the leg's dialog |
+| 16 | `AvAnswer { leg, status, sdp }` | 5 | media node → front end | 200 with the SDP answer, or the status to refuse with |
+| 17 | `AvLeave { leg }` | 5 | front end → media node | the leg ended |
+| 18 | `AvHeard { leg, heard }` | 5 | front end → media node | whether the leg's audio is mixed (mute) |
+| 19 | `AvFailed { leg }` | 5 | media node → front end | the leg's media failed |
+| 20 | `AvSource { leg, ssrc }` | 5 | media node → front end | the SSRC of the leg's audio (roster `src-id`) |
+
+The A/V messages run only on the link between a front end and a media node, which needs version 5 at least. Front ends do not exchange them: one there closes the link. Legs are numbered by the front end and belong to the link. An SDP is at most 64 KiB of UTF-8 and never logged.
 
 Rolling update: a node never sends a frame above the version agreed on the link (a node of
 version 1 would close the link on it) and closes a link on which it receives one. Until every
@@ -54,6 +63,8 @@ for. The receiving core also checks responsibility for every message about a use
 | `ChatPost` / `Chat` | the author's home node / the room owner's node (SRV-SR-36) |
 | `Watch`, `Unwatch` | any node (only the sender's own watch changes; the user must be at home here) |
 | `RoomsChanged`, `UsersChanged` | any node (only a hint: the receiver reads the store) |
+| `AvJoin`, `AvReoffer`, `AvLeave`, `AvHeard` | a front end of the media node's `[cluster].nodes`, by its certificate; only its own legs |
+| `AvAnswer`, `AvFailed`, `AvSource` | the media node the front end placed the leg on |
 
 - Responsibility comes from the receiver's own partition map at the time the message arrives.
 - After a partition moves, the new home speaks for its users. Messages still in flight from

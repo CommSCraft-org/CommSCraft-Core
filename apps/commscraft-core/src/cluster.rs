@@ -27,7 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 /// Time for the TLS handshake and the `Hello` exchange.
-const HANDSHAKE: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Longest pause between reconnection attempts.
 const MAX_BACKOFF: u64 = 10;
 
@@ -367,18 +367,7 @@ pub async fn start(
         current: Mutex::new(HashMap::new()),
     });
     let (server, client, id) = tls_with(&cfg)?;
-    {
-        let cfg = cfg.clone();
-        tokio::spawn(async move {
-            let mut t = tokio::time::interval(IDENTITY_CHECK);
-            t.tick().await;
-            loop {
-                t.tick().await;
-                let (cfg, id) = (cfg.clone(), id.clone());
-                let _ = tokio::task::spawn_blocking(move || refresh_identity(&cfg, &id)).await;
-            }
-        });
-    }
+    keep_identity(cfg.clone(), id);
     let listener = TcpListener::bind(cfg.listen)
         .await
         .map_err(|e| format!("cluster {}: {e}", cfg.listen))?;
@@ -398,24 +387,9 @@ pub async fn start(
                 };
                 let (ctx, acceptor) = (ctx.clone(), acceptor.clone());
                 tokio::spawn(async move {
-                    let _ = tcp.set_nodelay(true);
-                    let tls = match tokio::time::timeout(HANDSHAKE, acceptor.accept(tcp)).await {
-                        Ok(Ok(s)) => s,
-                        _ => {
-                            audit::warn(&format!("cluster: TLS with {peer} failed"));
-                            return;
-                        }
-                    };
-                    let cert = tls
-                        .get_ref()
-                        .1
-                        .peer_certificates()
-                        .and_then(|c| c.first())
-                        .cloned();
-                    let check = move |claimed: &str| {
-                        cert.as_ref().is_some_and(|c| certificate_names(c, claimed))
-                    };
-                    session(tls, peer, None, &check, &ctx).await;
+                    if let Some((tls, names)) = accept(&acceptor, tcp, peer, "cluster").await {
+                        session(tls, peer, None, &names, &ctx).await;
+                    }
                 });
             }
         });
@@ -425,28 +399,18 @@ pub async fn start(
         let (id, address) = (peer.id.clone(), peer.address.clone());
         tokio::spawn(async move {
             let connector = tokio_rustls::TlsConnector::from(client);
+            let Ok(name) = ServerName::try_from(id.clone()) else {
+                audit::warn(&format!("cluster: node id {id} is no TLS server name"));
+                return;
+            };
             let mut backoff = 1u64;
             loop {
-                if let Ok(name) = ServerName::try_from(id.clone()) {
-                    let attempt = async {
-                        let tcp = TcpStream::connect(address.as_str()).await.ok()?;
-                        let _ = tcp.set_nodelay(true);
-                        let addr = tcp.peer_addr().ok()?;
-                        Some((connector.connect(name, tcp).await.ok()?, addr))
-                    };
-                    if let Ok(Some((tls, addr))) = tokio::time::timeout(HANDSHAKE, attempt).await {
-                        backoff = 1;
-                        // The TLS server name already proved the id.
-                        session(tls, addr, Some(&id), &|_| true, &ctx).await;
-                    }
+                if let Some((tls, addr)) = dial(&connector, &name, &address).await {
+                    backoff = 1;
+                    // The TLS server name already proved the id.
+                    session(tls, addr, Some(&id), &|_| true, &ctx).await;
                 }
-                // Jitter from the clock's sub-second part, so restarted nodes do not dial in step.
-                let jitter = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| u64::from(d.subsec_millis()))
-                    .unwrap_or(0);
-                tokio::time::sleep(Duration::from_millis(backoff * 1000 + jitter)).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                back_off(&mut backoff).await;
             }
         });
     }
@@ -479,7 +443,122 @@ pub(crate) fn report(changes: &[Change]) {
     }
 }
 
-async fn read_msg<R: AsyncRead + Unpin>(
+/// Renews the node identity from its files every [`IDENTITY_CHECK`] (a renewed certificate is
+/// taken without a restart).
+pub(crate) fn keep_identity(cfg: Arc<Cluster>, id: Arc<NodeIdentity>) {
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(IDENTITY_CHECK);
+        t.tick().await;
+        loop {
+            t.tick().await;
+            let (cfg, id) = (cfg.clone(), id.clone());
+            let _ = tokio::task::spawn_blocking(move || refresh_identity(&cfg, &id)).await;
+        }
+    });
+}
+
+/// Waits `backoff` seconds before the next dial, then doubles it up to [`MAX_BACKOFF`]. The
+/// jitter from the clock's sub-second part keeps restarted nodes from dialling in step.
+pub(crate) async fn back_off(backoff: &mut u64) {
+    let jitter = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_millis()))
+        .unwrap_or(0);
+    tokio::time::sleep(Duration::from_millis(*backoff * 1000 + jitter)).await;
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+}
+
+/// One dial within [`HANDSHAKE`]: TCP to `address`, TLS with server name `name`.
+pub(crate) async fn dial(
+    connector: &tokio_rustls::TlsConnector,
+    name: &ServerName<'static>,
+    address: &str,
+) -> Option<(tokio_rustls::client::TlsStream<TcpStream>, SocketAddr)> {
+    let attempt = async {
+        let tcp = TcpStream::connect(address).await.ok()?;
+        let _ = tcp.set_nodelay(true);
+        let addr = tcp.peer_addr().ok()?;
+        Some((connector.connect(name.clone(), tcp).await.ok()?, addr))
+    };
+    tokio::time::timeout(HANDSHAKE, attempt)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The TLS of an accepted connection within [`HANDSHAKE`] (`what`: the log's prefix), and
+/// whether its client certificate names a claimed id.
+pub(crate) async fn accept(
+    acceptor: &tokio_rustls::TlsAcceptor,
+    tcp: TcpStream,
+    peer: SocketAddr,
+    what: &str,
+) -> Option<(
+    tokio_rustls::server::TlsStream<TcpStream>,
+    impl Fn(&str) -> bool + Send + Sync + 'static,
+)> {
+    let _ = tcp.set_nodelay(true);
+    let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(tcp)).await else {
+        audit::warn(&format!("{what}: TLS with {peer} failed"));
+        return None;
+    };
+    let cert = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|c| c.first())
+        .cloned();
+    let names = move |claimed: &str| cert.as_ref().is_some_and(|c| certificate_names(c, claimed));
+    Some((tls, names))
+}
+
+/// Our `Hello`: versions `min` up to ours.
+pub(crate) fn hello(cfg: &Cluster, min: u16) -> Msg {
+    Msg::Hello {
+        node: cfg.node.clone(),
+        min,
+        max: proto::VERSION_MAX,
+    }
+}
+
+/// Writes one frame within `silence`, flush included: a peer that reads nothing any more ends
+/// the link.
+pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    frame: &[u8],
+    silence: Duration,
+) -> Result<(), String> {
+    let sent = async {
+        wr.write_all(frame).await?;
+        wr.flush().await
+    };
+    match tokio::time::timeout(silence, sent).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("write timed out".to_string()),
+    }
+}
+
+/// The next frame within `silence` (measured from the last one received), at most of the
+/// negotiated `version`.
+pub(crate) async fn next_frame<R: AsyncRead + Unpin>(
+    rd: &mut R,
+    dec: &mut Decoder,
+    buf: &mut [u8],
+    silence: Duration,
+    version: u16,
+) -> Result<Msg, String> {
+    let m = match tokio::time::timeout(silence, read_msg(rd, dec, buf)).await {
+        Ok(m) => m?,
+        Err(_) => return Err("silent".to_string()),
+    };
+    if proto::version_of(&m) > version {
+        return Err("frame above the negotiated version".to_string());
+    }
+    Ok(m)
+}
+
+pub(crate) async fn read_msg<R: AsyncRead + Unpin>(
     r: &mut R,
     d: &mut Decoder,
     buf: &mut [u8],
@@ -497,7 +576,7 @@ async fn read_msg<R: AsyncRead + Unpin>(
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<(), String> {
+pub(crate) async fn send<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<(), String> {
     w.write_all(&proto::encode(m))
         .await
         .map_err(|e| e.to_string())?;
@@ -517,13 +596,8 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     let (mut rd, mut wr) = tokio::io::split(stream);
     let mut dec = Decoder::default();
     let mut buf = vec![0u8; 4096];
-    let hello = Msg::Hello {
-        node: cfg.node.clone(),
-        min: proto::VERSION_MIN,
-        max: proto::VERSION_MAX,
-    };
     let greeting = async {
-        send(&mut wr, &hello).await?;
+        send(&mut wr, &hello(cfg, proto::VERSION_MIN)).await?;
         read_msg(&mut rd, &mut dec, &mut buf).await
     };
     let (peer, version) = match tokio::time::timeout(HANDSHAKE, greeting).await {
@@ -618,40 +692,27 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                     None => return "send queue full".to_string(),
                 },
             };
-            let sent = async {
-                wr.write_all(&frame).await?;
-                wr.flush().await
-            };
-            match tokio::time::timeout(silence, sent).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return e.to_string(),
-                Err(_) => return "write timed out".to_string(),
+            if let Err(e) = write_frame(&mut wr, &frame, silence).await {
+                return e;
             }
         }
     };
     let reader = async {
-        // Silence is measured from the last frame received, not from our own heartbeats.
-        let mut deadline = tokio::time::Instant::now() + silence;
         loop {
-            let m = tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => return "silent".to_string(),
-                m = read_msg(&mut rd, &mut dec, &mut buf) => m,
+            // Silence is measured from the last frame received, not from our own heartbeats.
+            let m = match next_frame(&mut rd, &mut dec, &mut buf, silence, version).await {
+                Ok(m) => m,
+                Err(e) => return e,
             };
-            deadline = tokio::time::Instant::now() + silence;
-            if let Ok(m) = &m {
-                if proto::version_of(m) > version {
-                    return "frame above the negotiated version".to_string();
-                }
-            }
             match m {
-                Ok(Msg::Heartbeat { draining, .. }) => {
+                Msg::Heartbeat { draining, .. } => {
                     let changes = match shared.lock() {
                         Ok(mut ms) => ms.on_heartbeat(&peer, version, draining, now()),
                         Err(_) => return "state".to_string(),
                     };
                     report(&changes);
                 }
-                Ok(Msg::Sip(bytes)) => {
+                Msg::Sip(bytes) => {
                     // Parsed with the same limits as client messages; a node that sends
                     // something unparsable is cut off (fail closed).
                     let Ok(m) = commscraft_sip_msg::parse(&bytes, &limits) else {
@@ -663,26 +724,31 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                 }
-                Ok(
-                    m @ (Msg::Watch(_)
-                    | Msg::Unwatch(_)
-                    | Msg::AddSubscriber { .. }
-                    | Msg::State(_)
-                    | Msg::ChatPost(_)
-                    | Msg::Chat(_)
-                    | Msg::RoomsChanged
-                    | Msg::RoomUsers { .. }
-                    | Msg::UsersChanged { .. }),
-                ) => {
+                m @ (Msg::Watch(_)
+                | Msg::Unwatch(_)
+                | Msg::AddSubscriber { .. }
+                | Msg::State(_)
+                | Msg::ChatPost(_)
+                | Msg::Chat(_)
+                | Msg::RoomsChanged
+                | Msg::RoomUsers { .. }
+                | Msg::UsersChanged { .. }) => {
                     if let (Some(core), Some(conn)) = (&ctx.core, conn) {
                         if core.send(ToCore::Cluster(conn, m)).await.is_err() {
                             return "core gone".to_string();
                         }
                     }
                 }
-                Ok(Msg::Bye) => return "bye".to_string(),
-                Ok(Msg::Hello { .. }) => return "second hello".to_string(),
-                Err(e) => return e,
+                Msg::Bye => return "bye".to_string(),
+                Msg::Hello { .. } => return "second hello".to_string(),
+                // Front ends do not exchange A/V legs; that is the media nodes' link.
+                Msg::AvJoin { .. }
+                | Msg::AvReoffer { .. }
+                | Msg::AvAnswer { .. }
+                | Msg::AvLeave { .. }
+                | Msg::AvHeard { .. }
+                | Msg::AvFailed { .. }
+                | Msg::AvSource { .. } => return "A/V frame between front ends".to_string(),
             }
         }
     };
@@ -741,6 +807,8 @@ mod tests {
             down_after: 3,
             hand_over_per_second: 20,
             drain_seconds: 60,
+            media: Vec::new(),
+            media_legs: 500,
             nodes: ports
                 .iter()
                 .map(|(n, p)| ClusterNode {

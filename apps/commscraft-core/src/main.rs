@@ -17,6 +17,7 @@ mod config;
 mod directory;
 mod edge;
 mod ldap;
+mod medialink;
 mod meetings;
 mod oidc;
 mod relay;

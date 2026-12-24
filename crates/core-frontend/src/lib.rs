@@ -322,6 +322,8 @@ const PERSIST_TIMEOUT: u64 = 60;
 pub struct Core {
     /// SRV-SR-38: changes waiting for the store, by ticket.
     held: std::collections::BTreeMap<u64, Held>,
+    /// A/V legs waiting for a media node's answer → where the answer goes.
+    av_waiting: HashMap<u64, ReplyTo>,
     next_ticket: u64,
     auth: Authenticator,
     registrar: Registrar,
@@ -487,6 +489,7 @@ impl Core {
             registrar: Registrar::new(registrar),
             sources: HashMap::new(),
             held: std::collections::BTreeMap::new(),
+            av_waiting: HashMap::new(),
             next_ticket: 0,
             by_source: Lockout::new(SOURCE_POLICY, MAX_TRACKED),
             by_principal: Lockout::new(PRINCIPAL_POLICY, MAX_TRACKED),
@@ -574,6 +577,45 @@ impl Core {
     pub fn av_failed(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Output> {
         let outs = self.conferencing.av_failed(leg, now, rng);
         self.conf_out(outs, ReplyTo::Nobody, now, rng)
+    }
+
+    /// A media node answered A/V leg `leg`: the waiting INVITE gets its response.
+    pub fn av_answered(
+        &mut self,
+        leg: u64,
+        answer: Result<String, u16>,
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Output> {
+        let to = self.waiter(leg);
+        let outs = self.conferencing.av_answered(leg, answer, now, rng);
+        self.conf_out(outs, to, now, rng)
+    }
+
+    /// A/V answers that did not come in time: 503 to where each INVITE came from; answers
+    /// nobody waits for any more (cancelled) are forgotten.
+    fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let mut out = Vec::new();
+        for (leg, o) in self.conferencing.av_late(now, rng) {
+            let to = self.waiter(leg);
+            out.extend(self.conf_out_now(vec![o], to, now, rng));
+        }
+        let conferencing = &self.conferencing;
+        self.av_waiting.retain(|leg, _| conferencing.av_waits(*leg));
+        out
+    }
+
+    /// Where the response to the INVITE of A/V leg `leg` goes (nowhere once it went).
+    fn waiter(&mut self, leg: u64) -> ReplyTo {
+        self.av_waiting.remove(&leg).unwrap_or(ReplyTo::Nobody)
+    }
+
+    /// The media node of A/V leg `leg` is lost: its dialog ends with 503 (the client dials in
+    /// again), a dial-in still waiting gets 503.
+    pub fn av_lost(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let to = self.waiter(leg);
+        let outs = self.conferencing.av_lost(leg, now, rng);
+        self.conf_out(outs, to, now, rng)
     }
 
     /// The SSRC of a leg's audio, learned by the MCU: into the roster (`src-id`).
@@ -1733,6 +1775,9 @@ impl Core {
                         out.push(Output::Cluster(node, msg));
                     }
                 }
+                conf::Out::AvPending(leg) => {
+                    self.av_waiting.insert(leg, to.clone());
+                }
                 conf::Out::RoomUsersToNodes(room, users) => {
                     let msg = ClusterMsg::RoomUsers { room, users };
                     let mut nodes: Vec<ConnId> = self.peer_conns.iter().copied().collect();
@@ -1896,6 +1941,7 @@ impl Core {
     pub fn tick(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
         let mut out = self.tick_inner(now, rng);
         out.extend(self.expire_held(now, rng));
+        out.extend(self.av_late(now, rng));
         if self.hand_over_per_tick > 0 {
             out.extend(self.hand_over(self.hand_over_per_tick, now, rng).0);
         }

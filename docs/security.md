@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-23 (SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-56 media nodes of their own, focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -707,6 +707,38 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     meetings.
   - SRTP with Cryptex stays on every leg (SRV-SR-49): SFrame protects the payload only
     (rtp-sframe §9.1); the unit sees headers, sizes and audio levels (§9.4).
+- **SRV-SR-56** Media nodes: the A/V MCU on nodes of its own (role `media` without
+  `frontend`, named in `[[cluster.media]]`).
+  - The link is the cluster's (SRV-SR-21): mutual TLS 1.3 with the cluster CA. A front end
+    dials the media node by its id as TLS server name. A media node accepts only the front ends
+    of `[cluster].nodes`, each by the id its client certificate names. Protocol version 5 at
+    least; frames bounded, an SDP at most 64 KiB of UTF-8. Only a final status carries an
+    answer and only 200 carries SDP. A frame the side does not send closes the link
+    (fail closed), and so do frames between front ends.
+  - SDP carries SDES keys and ICE passwords. It crosses only this encrypted link and never
+    shows in logs or panics: its `Debug` names its length.
+  - Legs belong to the link they came on. A front end can neither see, change nor end
+    another's legs. Conferences of different front ends never meet, so their media never
+    mixes or crosses. A media node's reports go only to the leg's front end.
+  - Bounds: legs per front end (`media_legs`) and per media node (`[av] max_legs`, 503),
+    frames queued per link. An answer the front end waits for longer than 10 s gives 503
+    (inference: well below the client's INVITE timeout, RFC 3261 §17.1.1.2). A CANCEL of a
+    waiting dial-in gives 200 and 487 (RFC 3261 §9.2). One offer per endpoint at a time: a
+    second re-INVITE (§14.2) or a second dial-in from the same endpoint meanwhile gives 491,
+    and waiting dial-ins count against the legs and endpoints allowed. A late answer
+    finds nobody and is released. A re-offer that gets no answer in time ends its leg: the
+    media node may already have taken the offer that the client drops after the 503.
+  - A waiting dial-in is mapped to the focus endpoint the same way as when it came (by GRUU,
+    else EPID; [MS-CONFAV] §3.2.7.1.2). A leg it replaces goes from the roster at once,
+    whatever the answer.
+  - A conference's legs stay on one media node: mixing and forwarding are per conference,
+    and so are the end-to-end meetings' SFrame legs (SRV-SR-55). The node never holds a
+    meeting key. Its first leg goes to the connected node with the fewest legs.
+  - Availability: a link that closes or is silent for `down_after` ends its legs on the front
+    end. The dialog gets a BYE with `Reason: SIP;cause=503` (RFC 3326 §2), so the client dials
+    in again and lands on another node. A dial-in still waiting gets 503; a waiting
+    re-INVITE gets 503 and its dialog the BYE. The media node
+    releases the legs of a front end whose link went.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only

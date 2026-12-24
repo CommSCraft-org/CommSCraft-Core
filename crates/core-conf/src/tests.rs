@@ -120,6 +120,11 @@ fn create_chat(e: &mut Conferencing) {
 
 /// `aor` joins the focus; returns the focus dialog's To tag.
 fn join(e: &mut Conferencing, aor: &str, epid: &str, call_id: &str) -> (u16, Vec<Out>) {
+    join_as(e, &who(aor, epid), call_id)
+}
+
+fn join_as(e: &mut Conferencing, w: &Requester<'_>, call_id: &str) -> (u16, Vec<Out>) {
+    let aor = w.aor;
     let body = client::add_user_join(
         2,
         aor,
@@ -132,7 +137,7 @@ fn join(e: &mut Conferencing, aor: &str, epid: &str, call_id: &str) -> (u16, Vec
     m.push_header("Content-Type", c3p::CONTENT_TYPE);
     m.body = body.into_bytes();
     let t = e.target(&focus(e)).unwrap();
-    let out = e.on_request(&t, &m, &who(aor, epid), NOW, &mut Lcg(2));
+    let out = e.on_request(&t, &m, w, NOW, &mut Lcg(2));
     (status(&out), out)
 }
 
