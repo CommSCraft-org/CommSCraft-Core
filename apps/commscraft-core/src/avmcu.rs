@@ -73,29 +73,37 @@ impl Prepared {
     }
 }
 
+/// What the gather thread is told.
+enum Gather {
+    /// A leg whose candidates are to be gathered.
+    Add(u64, Box<Prepared>),
+    /// The leg left (CANCEL, BYE): its sockets and allocations go at once.
+    Drop(u64),
+}
+
 /// The gather thread: polls the legs waiting for their relayed candidates, each until it has
 /// them or `GATHER_WAIT` is over, and hands them back. No join waits on anyone's thread: the
-/// relay may run on the same runtime with a single worker (a pod's CPU limit).
+/// relay may run on the same runtime with a single worker (a pod's CPU limit). Every pass
+/// takes all that came meanwhile, so a burst of joins starts its waits together.
 fn gather_thread(
-    rx: mpsc::Receiver<(u64, Prepared)>,
+    rx: mpsc::Receiver<Gather>,
     done: mpsc::Sender<(u64, Prepared)>,
     report: Arc<dyn Fn(Report) + Send + Sync>,
 ) {
     let mut waiting: Vec<(u64, Prepared, Instant)> = Vec::new();
     loop {
-        let next = if waiting.is_empty() {
-            rx.recv().ok()
-        } else {
+        if waiting.is_empty() {
+            match rx.recv() {
+                Ok(g) => take(&mut waiting, g),
+                Err(_) => return,
+            }
+        }
+        loop {
             match rx.try_recv() {
-                Ok(p) => Some(p),
-                Err(mpsc::TryRecvError::Empty) => None,
+                Ok(g) => take(&mut waiting, g),
+                Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => return,
             }
-        };
-        match next {
-            Some((leg, p)) => waiting.push((leg, p, Instant::now() + GATHER_WAIT)),
-            None if waiting.is_empty() => return,
-            None => {}
         }
         let now = now_ms();
         let mut i = 0;
@@ -116,6 +124,13 @@ fn gather_thread(
         if !waiting.is_empty() {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+fn take(waiting: &mut Vec<(u64, Prepared, Instant)>, g: Gather) {
+    match g {
+        Gather::Add(leg, p) => waiting.push((leg, *p, Instant::now() + GATHER_WAIT)),
+        Gather::Drop(leg) => waiting.retain(|(l, _, _)| *l != leg),
     }
 }
 
@@ -170,7 +185,7 @@ pub struct Av {
     dtls: bool,
     /// Joins waiting for their relayed candidates: the conference and the offer.
     gathering: HashMap<u64, (String, Vec<u8>)>,
-    to_gather: mpsc::Sender<(u64, Prepared)>,
+    to_gather: mpsc::Sender<Gather>,
     gathered: mpsc::Receiver<(u64, Prepared)>,
     /// Gathered legs not yet completed.
     ready: HashMap<u64, Prepared>,
@@ -305,19 +320,16 @@ impl AvMedia for Av {
         }
         // The relayed candidates belong in the answer: gathered on the gather thread, the
         // answer follows with Report::Gathered.
-        self.to_gather.send((leg, p)).map_err(|_| 503u16)?;
+        self.to_gather
+            .send(Gather::Add(leg, Box::new(p)))
+            .map_err(|_| 503u16)?;
         self.gathering
             .insert(leg, (conference.to_string(), offer.to_vec()));
         Ok(Answer::Later)
     }
 
     fn complete(&mut self, leg: u64) -> Option<Result<String, u16>> {
-        while let Ok((l, p)) = self.gathered.try_recv() {
-            // Legs that left meanwhile are dropped with their sockets.
-            if self.gathering.contains_key(&l) {
-                self.ready.insert(l, p);
-            }
-        }
+        self.collect();
         let p = self.ready.remove(&leg)?;
         let (conference, offer) = self.gathering.remove(&leg)?;
         Some(self.finish(leg, &conference, &offer, p, now_ms()))
@@ -328,8 +340,11 @@ impl AvMedia for Av {
     }
 
     fn leave(&mut self, leg: u64) {
-        self.gathering.remove(&leg);
-        self.ready.remove(&leg);
+        if self.gathering.remove(&leg).is_some() {
+            let _ = self.to_gather.send(Gather::Drop(leg));
+            self.ready.remove(&leg);
+        }
+        self.collect();
         self.locals.remove(&leg);
         self.videos.remove(&leg);
         let _ = self.tx.send(Cmd::Leave(leg));
@@ -341,6 +356,16 @@ impl AvMedia for Av {
 }
 
 impl Av {
+    /// Takes what the gather thread finished; legs that left meanwhile are dropped with their
+    /// sockets and allocations.
+    fn collect(&mut self) {
+        while let Ok((l, p)) = self.gathered.try_recv() {
+            if self.gathering.contains_key(&l) {
+                self.ready.insert(l, p);
+            }
+        }
+    }
+
     /// A new leg without relayed candidates (tests): the SDP answer at once.
     #[cfg(test)]
     pub fn join_now(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
@@ -1415,6 +1440,14 @@ mod tests {
             let answer = av.complete(1).unwrap().unwrap();
             // Taken once.
             assert_eq!(av.complete(1), None);
+            // A leg that leaves while it gathers (CANCEL) has nothing to complete, also once
+            // its report would have come.
+            assert_eq!(av.join(2, "conf", offer.as_bytes()), Ok(Answer::Later));
+            av.leave(2);
+            tokio::time::sleep(GATHER_WAIT + Duration::from_millis(200)).await;
+            while gathered.try_recv().is_ok() {}
+            assert_eq!(av.complete(2), None);
+            assert!(av.ready.is_empty() && av.gathering.is_empty());
             av.leave(1);
             answer
         })

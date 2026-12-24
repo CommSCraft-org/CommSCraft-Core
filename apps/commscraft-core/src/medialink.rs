@@ -541,7 +541,12 @@ pub async fn serve(cfg: Arc<Config>) -> Result<(), String> {
     let reports = work_tx.clone();
     let (av, max_legs) = crate::server::start_av(&cfg, move |r| {
         // The media thread never waits; a full queue drops the report (see the front end).
-        let _ = reports.try_send(Work::Report(r));
+        // Gathered comes from the gather thread and waits for room: its answer is due.
+        if matches!(r, crate::avmcu::Report::Gathered(_)) {
+            let _ = reports.blocking_send(Work::Report(r));
+        } else {
+            let _ = reports.try_send(Work::Report(r));
+        }
     })?;
     let legs = Arc::new(AtomicU64::new(0));
     let worker = Worker::new(av, max_legs, legs.clone());

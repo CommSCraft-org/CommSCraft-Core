@@ -761,9 +761,12 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     (`av.max_legs`), checked at start.
   - A join that allocates on the own relay never blocks a thread the relay needs: its
     allocations run on a gather thread of the MCU, bounded to 1 s, and the answer follows
-    (`Answer::Later`, the same path as a media node's answer, with its 10 s bound). A leg
-    that leaves meanwhile is dropped with its sockets; a report that finds no waiting join
-    changes nothing.
+    (`Answer::Later`, the same path as a media node's answer, with its 10 s bound). The
+    report that the answer is ready waits for room in the core's queue (it is never
+    dropped, unlike the media thread's reports). Each pass of the gather thread takes every
+    join that came meanwhile, so a burst of rejoins keeps the 1 s bound. A leg that leaves
+    meanwhile (CANCEL) is dropped at once with its sockets and allocations, so INVITE and
+    CANCEL in a loop hold no ports; a report that finds no waiting join changes nothing.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only

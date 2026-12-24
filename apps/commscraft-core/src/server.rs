@@ -722,11 +722,19 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 // The media thread never waits on the core; a full queue drops the report
                 // (the dialog then ends with the conference or the endpoint; a source is
                 // reported again with its next packet).
-                let _ = tx.try_send(match r {
-                    crate::avmcu::Report::Failed(leg) => ToCore::AvFailed(leg),
-                    crate::avmcu::Report::Source(leg, ssrc) => ToCore::AvSource(leg, ssrc),
-                    crate::avmcu::Report::Gathered(leg) => ToCore::AvGathered(leg),
-                });
+                match r {
+                    crate::avmcu::Report::Failed(leg) => {
+                        let _ = tx.try_send(ToCore::AvFailed(leg));
+                    }
+                    crate::avmcu::Report::Source(leg, ssrc) => {
+                        let _ = tx.try_send(ToCore::AvSource(leg, ssrc));
+                    }
+                    // From the gather thread, never the media thread: it waits for room, as
+                    // the waiting INVITE gets no answer without it.
+                    crate::avmcu::Report::Gathered(leg) => {
+                        let _ = tx.blocking_send(ToCore::AvGathered(leg));
+                    }
+                }
             })?;
             core.with_av(Box::new(av), max_legs)
         }
