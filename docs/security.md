@@ -794,7 +794,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Encrypted only: SRTP (SDES or DTLS-SRTP with the hybrid post-quantum group, SRV-SR-26,
     SRV-SR-50, SRV-SR-51); a re-offer keeps the role, the encryption and SFrame, or it is
     refused (488). Switching roles in the dialog (§3.3.5.2.3) is refused, so the client
-    dials in again in the new role.
+    dials in again in the new role. Its old sharing leg is then ended with a BYE, so it
+    does not linger until its consent runs out.
   - End-to-end meetings: with the forwarding unit, a screen video line with `a=sframe`, Frame
     Marking and Cryptex is answered with SFrame (as SRV-SR-55). The MCU forwards the
     ciphertext to the viewers with SFrame only, in a forwarding group apart from plain legs:

@@ -990,6 +990,24 @@ fn one_sharer_shares_its_screen_to_the_viewers() {
         .unwrap()
         .starts_with("21002;"));
     assert!(roster(&mut e, BOB, "e2", "s5").screen_sharer().is_none());
+    // Bob, viewing and made presenter, shares: his viewing leg ends with a BYE (the refused
+    // attempt above left it in place).
+    let roles = client::modify_user_roles(9, ALICE, &f, BOB, client::Role::Presenter).unwrap();
+    let _ = info(&mut e, ALICE, "fa", &ta, roles);
+    let out = invite_as(&mut e, BOB, "cb3", "e2", share_offer("sharer"));
+    assert_eq!(status(&out), 200);
+    let bye = sends_to(&out, BOB)
+        .into_iter()
+        .find(|m| m.method() == Some("BYE"))
+        .unwrap();
+    assert_eq!(bye.single("Call-ID").unwrap().unwrap(), "cb");
+    assert_eq!(
+        roster(&mut e, CAROL, "e3", "s6")
+            .screen_sharer()
+            .unwrap()
+            .uri,
+        BOB
+    );
 }
 
 #[test]

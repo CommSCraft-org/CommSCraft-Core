@@ -405,13 +405,9 @@ impl Conferencing {
         // Joining the same MCU again from the same endpoint replaces the old leg.
         let mut out = Vec::new();
         let same = |e: &AvEp| e.epid == who.epid && e.share.is_some() == screen;
-        let old: Vec<u64> = member
-            .av
-            .iter()
-            .filter(|e| same(e))
-            .map(|e| e.leg)
-            .collect();
-        member.av.retain(|e| !same(e));
+        let (mut old, keep): (Vec<AvEp>, Vec<AvEp>) =
+            std::mem::take(&mut member.av).into_iter().partition(same);
+        member.av = keep;
         if member.av.len() + waiting >= max_ep {
             return vec![Out::Reply(reply(msg, 486, "Busy Here", None))];
         }
@@ -419,8 +415,15 @@ impl Conferencing {
             return vec![Out::Reply(reply(msg, 503, "Service Unavailable", None))];
         }
         let replaced = !old.is_empty();
-        for l in old {
-            self.av_media.leave(l);
+        if screen {
+            // A viewer that starts sharing (or a sharer viewing): its old sharing leg is a call
+            // of its own that would otherwise wait for its consent to end.
+            out.extend(self.av_release(who.aor, &mut old, None, rng));
+        } else {
+            // Audio and video again after a loss: the old dialog is gone at the client.
+            for e in &old {
+                self.av_media.leave(e.leg);
+            }
         }
         // The old leg is gone whatever the new one's fate: the others learn it now.
         if replaced {
