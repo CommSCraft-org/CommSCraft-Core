@@ -101,18 +101,11 @@ fn utf16le(s: &str) -> Vec<u8> {
 }
 
 fn from_utf16le(b: &[u8]) -> Option<String> {
-    if b.len() % 2 != 0 {
+    let (units, rest) = b.as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    let units: Vec<u16> = b
-        .chunks_exact(2)
-        .map(|c| {
-            u16::from_le_bytes([
-                c.first().copied().unwrap_or(0),
-                c.get(1).copied().unwrap_or(0),
-            ])
-        })
-        .collect();
+    let units: Vec<u16> = units.iter().map(|c| u16::from_le_bytes(*c)).collect();
     String::from_utf16(&units).ok()
 }
 

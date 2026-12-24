@@ -93,7 +93,10 @@ fn emit(line: &str, w: &Writer) -> bool {
     } else {
         FAILING.store(true, Ordering::Relaxed);
         // Standard output is gone: tell standard error, once in 1000.
-        if WRITE_FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0 {
+        if WRITE_FAILURES
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(1000)
+        {
             let _ = writeln!(
                 std::io::stderr(),
                 "commscraft-core: audit lines cannot be written; the node reports not ready"
@@ -101,9 +104,9 @@ fn emit(line: &str, w: &Writer) -> bool {
         }
     }
     match &w.state {
-        Some(p) if !save(p, &w.chain.last()) => {
-            STATE_FAILURES.fetch_add(1, Ordering::Relaxed) % 1000 == 0
-        }
+        Some(p) if !save(p, &w.chain.last()) => STATE_FAILURES
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(1000),
         _ => false,
     }
 }

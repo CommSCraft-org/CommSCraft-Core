@@ -32,6 +32,25 @@ jobs:
       - name: Tests
         run: cargo test --workspace --locked
 
+  # The declared minimum Rust version (rust-version in Cargo.toml) really builds everything.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain of rust-version
+        run: |
+          v=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$v"
+          rustup toolchain install "$v" --profile minimal
+          echo "MSRV=$v" >> "$GITHUB_ENV"
+      - name: Kerberos (GSSAPI) headers for the directory import
+        run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends pkg-config clang libclang-dev libkrb5-dev
+      - name: Build with rust-version
+        run: cargo "+$MSRV" check --workspace --all-targets --locked
+
   # Licences, bans, sources and RustSec advisories of every crate in Cargo.lock (deny.toml).
   deny:
     runs-on: ubuntu-latest

@@ -113,20 +113,12 @@ fn gather_thread(
         }
         let now = now_ms();
         let at = Instant::now();
-        let mut i = 0;
-        while i < waiting.len() {
-            let finished = waiting
-                .get_mut(i)
-                .is_some_and(|(_, p, until)| p.gathered(now) || at >= *until);
-            if finished {
-                let (leg, p, _) = waiting.swap_remove(i);
-                if done.send((leg, p)).is_err() {
-                    return;
-                }
-                unsent.push(leg);
-            } else {
-                i += 1;
+        let finished = waiting.extract_if(.., |(_, p, until)| p.gathered(now) || at >= *until);
+        for (leg, p, _) in finished {
+            if done.send((leg, p)).is_err() {
+                return;
             }
+            unsent.push(leg);
         }
         unsent.retain(|leg| !ready(*leg));
     }

@@ -716,7 +716,7 @@ mod tests {
         fn complete(&mut self, leg: u64) -> Option<Result<String, u16>> {
             self.0.lock().unwrap().push(format!("complete {leg}"));
             // Even legs fail at the end (their offer could not be answered after all).
-            Some(if leg % 2 == 0 {
+            Some(if leg.is_multiple_of(2) {
                 Err(488)
             } else {
                 Ok("v=0\r\na=x-late\r\n".into())

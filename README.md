@@ -15,6 +15,9 @@ Server either way.
 
 ## Building
 
+Rust 1.100 or newer (`rust-version` in `Cargo.toml`; CI builds with exactly that version and
+with the current stable).
+
 `cargo build --release` takes the client's crates from GitHub (pinned by tag in `Cargo.toml`, by
 commit in `Cargo.lock`). `tools/image.sh` builds the container image from `HEAD` with every Rust
 dependency vendored, so compiling runs offline. To build against a local client working tree,
