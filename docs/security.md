@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-56 media nodes of their own, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -743,7 +743,12 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     end. The dialog gets a BYE with `Reason: SIP;cause=503` (RFC 3326 §2), so the client dials
     in again and lands on another node. A dial-in still waiting gets 503; a waiting
     re-INVITE gets 503 and its dialog the BYE. The media node
-    releases the legs of a front end whose link went.
+    releases the legs of a front end whose link went. All legs of a lost node end at once:
+    each subscriber gets one partial roster per conference with every user whose legs
+    ended (RFC 4575 §3.7 lets a partial notification carry several `user` elements), not
+    one per leg. A node with many legs thus cannot flood the front end and the clients
+    with notifications. Answers that come too late end the same way, all of one pass at
+    once.
   - Kubernetes (Helm `mediaNodes`): a StatefulSet of its own with roles `media` and `relay`
     only – no SIP listener and no SIP key (the health probes use the pod's node certificate),
     no store, no keytab, nothing kept across restarts. Each pod has its own node key
@@ -755,6 +760,15 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     allocates there, so no client token is taken where no revocations arrive (SRV-SR-34).
     The relay addresses stay reachable. A relayed MCU needs two relay ports per leg
     (`av.max_legs`), checked at start.
+  - A join that allocates on the own relay never blocks a thread the relay needs: its
+    allocations run on a gather thread of the MCU, bounded to 1 s, and the answer follows
+    (`Answer::Later`, the same path as a media node's answer, with its 10 s bound). The
+    note that the answer is ready has a path of its own: unlike the media thread's reports
+    it is never dropped; a full core queue gets it again on the next pass, without holding
+    up the other joins. Each pass of the gather thread takes every
+    join that came meanwhile, so a burst of rejoins keeps the 1 s bound. A leg that leaves
+    meanwhile (CANCEL) is dropped at once with its sockets and allocations, so INVITE and
+    CANCEL in a loop hold no ports; a report that finds no waiting join changes nothing.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only

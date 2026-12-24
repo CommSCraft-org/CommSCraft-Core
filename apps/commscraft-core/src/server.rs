@@ -177,8 +177,10 @@ pub(crate) enum ToCore {
     AvFailed(u64),
     /// A media node answered an A/V leg's offer (SDP, or the status to refuse with).
     AvAnswered(u64, Result<String, u16>),
-    /// The media node of an A/V leg is lost.
-    AvLost(u64),
+    /// This node's MCU has the leg's answer ready (its relayed candidates are in).
+    AvGathered(u64),
+    /// A media node is lost: all the legs it carried for this front end.
+    AvLost(Vec<u64>),
     /// The SSRC of a leg's audio (forwarding unit; the roster's `src-id`).
     AvSource(u64, u32),
     /// SRV-SR-38: the store's outcome for a change with a ticket (`true`: committed).
@@ -716,15 +718,20 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     let core = match (&cfg.av, remote) {
         (Some(_), _) => {
             let tx = core_tx.clone();
-            let (av, max_legs) = start_av(&cfg, move |r| {
-                // The media thread never waits on the core; a full queue drops the report
-                // (the dialog then ends with the conference or the endpoint; a source is
-                // reported again with its next packet).
-                let _ = tx.try_send(match r {
-                    crate::avmcu::Report::Failed(leg) => ToCore::AvFailed(leg),
-                    crate::avmcu::Report::Source(leg, ssrc) => ToCore::AvSource(leg, ssrc),
-                });
-            })?;
+            let ready_tx = core_tx.clone();
+            let (av, max_legs) = start_av(
+                &cfg,
+                move |r| {
+                    // The media thread never waits on the core; a full queue drops the report
+                    // (the dialog then ends with the conference or the endpoint; a source is
+                    // reported again with its next packet).
+                    let _ = tx.try_send(match r {
+                        crate::avmcu::Report::Failed(leg) => ToCore::AvFailed(leg),
+                        crate::avmcu::Report::Source(leg, ssrc) => ToCore::AvSource(leg, ssrc),
+                    });
+                },
+                move |leg| crate::avmcu::delivered(ready_tx.try_send(ToCore::AvGathered(leg))),
+            )?;
             core.with_av(Box::new(av), max_legs)
         }
         (None, Some(c)) => {
@@ -1073,7 +1080,8 @@ async fn core_task(
             }
             ToCore::AvFailed(leg) => core.av_failed(leg, now(), &mut rng),
             ToCore::AvAnswered(leg, answer) => core.av_answered(leg, answer, now(), &mut rng),
-            ToCore::AvLost(leg) => core.av_lost(leg, now(), &mut rng),
+            ToCore::AvGathered(leg) => core.av_complete(leg, now(), &mut rng),
+            ToCore::AvLost(legs) => core.av_lost(&legs, now(), &mut rng),
             ToCore::AvSource(leg, ssrc) => core.av_source(leg, ssrc, now(), &mut rng),
             ToCore::Persisted(ticket, stored) => core.persisted(ticket, stored, now(), &mut rng),
             ToCore::Revoke(announce) => {
@@ -1575,11 +1583,12 @@ mod tests {
     }
 }
 
-/// The A/V MCU of this node from `[av]` and `[media]` (SRV-SR-26), reporting with `report`:
-/// the MCU and its bound of legs.
+/// The A/V MCU of this node from `[av]` and `[media]` (SRV-SR-26), reporting with `report`
+/// and `ready` (see [`crate::avmcu::Av::start`]): the MCU and its bound of legs.
 pub(crate) fn start_av(
     cfg: &Config,
     report: impl Fn(crate::avmcu::Report) + Send + 'static,
+    ready: impl Fn(u64) -> bool + Send + 'static,
 ) -> Result<(crate::avmcu::Av, usize), String> {
     let a = cfg.av.as_ref().ok_or("av: not configured")?;
     let address = a.address.ok_or("av: no address")?;
@@ -1605,7 +1614,7 @@ pub(crate) fn start_av(
         }
         _ => None,
     };
-    let av = crate::avmcu::Av::start(address, a.ports, own, cfg.media.sfu, report)?
+    let av = crate::avmcu::Av::start(address, a.ports, own, cfg.media.sfu, report, ready)?
         .with_gcm(cfg.media.srtp_gcm)
         .with_dtls(cfg.media.dtls_srtp);
     audit::info(&format!(

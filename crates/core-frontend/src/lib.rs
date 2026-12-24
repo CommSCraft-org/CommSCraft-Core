@@ -592,16 +592,36 @@ impl Core {
         self.conf_out(outs, to, now, rng)
     }
 
+    /// This node's MCU has leg `leg`'s answer ready (its relayed candidates are in).
+    pub fn av_complete(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let to = self.waiter(leg);
+        let outs = self.conferencing.av_complete(leg, now, rng);
+        self.conf_out(outs, to, now, rng)
+    }
+
     /// A/V answers that did not come in time: 503 to where each INVITE came from; answers
     /// nobody waits for any more (cancelled) are forgotten.
     fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let ended = self.conferencing.av_late(now, rng);
+        self.av_ended(ended, now, rng)
+    }
+
+    /// What ending A/V legs at once brings: each reply where its INVITE came from, the rest
+    /// (BYEs, one roster per conference) as it is; waiters of legs gone are forgotten.
+    fn av_ended(
+        &mut self,
+        (replies, rest): (Vec<(u64, conf::Out)>, Vec<conf::Out>),
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Output> {
         let mut out = Vec::new();
-        for (leg, o) in self.conferencing.av_late(now, rng) {
+        for (leg, o) in replies {
             let to = self.waiter(leg);
             out.extend(self.conf_out_now(vec![o], to, now, rng));
         }
         let conferencing = &self.conferencing;
         self.av_waiting.retain(|leg, _| conferencing.av_waits(*leg));
+        out.extend(self.conf_out(rest, ReplyTo::Nobody, now, rng));
         out
     }
 
@@ -610,12 +630,12 @@ impl Core {
         self.av_waiting.remove(&leg).unwrap_or(ReplyTo::Nobody)
     }
 
-    /// The media node of A/V leg `leg` is lost: its dialog ends with 503 (the client dials in
-    /// again), a dial-in still waiting gets 503.
-    pub fn av_lost(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Output> {
-        let to = self.waiter(leg);
-        let outs = self.conferencing.av_lost(leg, now, rng);
-        self.conf_out(outs, to, now, rng)
+    /// The media node of A/V legs `legs` is lost: their dialogs end with 503 (the clients dial
+    /// in again), dial-ins still waiting get 503 where their INVITEs came from; one partial
+    /// roster per conference.
+    pub fn av_lost(&mut self, legs: &[u64], now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let ended = self.conferencing.av_lost(legs, now, rng);
+        self.av_ended(ended, now, rng)
     }
 
     /// The SSRC of a leg's audio, learned by the MCU: into the roster (`src-id`).

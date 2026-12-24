@@ -33,7 +33,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// What the media thread reports to the core.
+/// What the media thread reports to the core (it never waits: a full queue may drop one).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Report {
     /// The leg's media failed (no ICE pair, consent lost, RTCP BYE).
@@ -41,6 +41,102 @@ pub enum Report {
     /// The SSRC a forwarding unit's leg sends its audio under (from its first authenticated
     /// packet; again when it changes): the roster's `src-id`.
     Source(u64, u32),
+}
+
+/// For a `ready` callback of [`Av::start`] over a tokio queue: `true` unless the queue is
+/// full (then the gather thread asks again; a closed queue has nobody to tell).
+pub fn delivered<T>(r: Result<(), tokio::sync::mpsc::error::TrySendError<T>>) -> bool {
+    !matches!(r, Err(tokio::sync::mpsc::error::TrySendError::Full(_)))
+}
+
+/// A leg whose answer waits for its relayed candidates.
+struct Prepared {
+    conference: String,
+    offer: Vec<u8>,
+    media: CallMedia,
+    video: Option<(CallMedia, commscraft_call_media::InitialAllocates)>,
+    /// Allocations on the own relay are under way: the answer waits for their candidates.
+    waits: bool,
+}
+
+impl Prepared {
+    /// Whether the candidates are in; moves the allocations on while not.
+    fn gathered(&mut self, now: u64) -> bool {
+        let audio = self.media.gathered(now);
+        let video = self.video.as_ref().is_none_or(|(v, _)| v.gathered(now));
+        if !(audio && video) {
+            self.media.poll(now);
+            if let Some((v, _)) = self.video.as_mut() {
+                v.poll(now);
+            }
+        }
+        audio && video
+    }
+}
+
+/// What the gather thread is told.
+enum Gather {
+    /// A leg whose candidates are to be gathered.
+    Add(u64, Box<Prepared>),
+    /// The leg left (CANCEL, BYE): its sockets and allocations go at once.
+    Drop(u64),
+}
+
+/// The gather thread: polls the legs waiting for their relayed candidates, each until it has
+/// them or `GATHER_WAIT` is over, and hands them back. No join waits on anyone's thread: the
+/// relay may run on the same runtime with a single worker (a pod's CPU limit). Every pass
+/// takes all that came meanwhile, so a burst of joins starts its waits together.
+///
+/// `ready(leg)` tells the core a leg's answer is due; `false` means its queue is full, and the
+/// thread tries again on the next pass instead of waiting (the other legs keep their bound).
+fn gather_thread(
+    rx: mpsc::Receiver<Gather>,
+    done: mpsc::Sender<(u64, Prepared)>,
+    ready: impl Fn(u64) -> bool,
+) {
+    let mut waiting: Vec<(u64, Prepared, Instant)> = Vec::new();
+    let mut unsent: Vec<u64> = Vec::new();
+    loop {
+        // Idle: sleep until a leg comes; else wake for the next poll or at once for news.
+        let first = if waiting.is_empty() && unsent.is_empty() {
+            rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(GATHER_POLL)
+        };
+        match first {
+            Ok(g) => take(&mut waiting, g),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        while let Ok(g) = rx.try_recv() {
+            take(&mut waiting, g);
+        }
+        let now = now_ms();
+        let at = Instant::now();
+        let mut i = 0;
+        while i < waiting.len() {
+            let finished = waiting
+                .get_mut(i)
+                .is_some_and(|(_, p, until)| p.gathered(now) || at >= *until);
+            if finished {
+                let (leg, p, _) = waiting.swap_remove(i);
+                if done.send((leg, p)).is_err() {
+                    return;
+                }
+                unsent.push(leg);
+            } else {
+                i += 1;
+            }
+        }
+        unsent.retain(|leg| !ready(*leg));
+    }
+}
+
+fn take(waiting: &mut Vec<(u64, Prepared, Instant)>, g: Gather) {
+    match g {
+        Gather::Add(leg, p) => waiting.push((leg, *p, Instant::now() + GATHER_WAIT)),
+        Gather::Drop(leg) => waiting.retain(|(l, _, _)| *l != leg),
+    }
 }
 
 enum Cmd {
@@ -76,6 +172,8 @@ pub struct OwnRelay {
 
 /// How long a join may wait for the relayed candidates (the relay is local: milliseconds).
 const GATHER_WAIT: Duration = Duration::from_millis(1000);
+/// How often the gather thread moves the waiting allocations on.
+const GATHER_POLL: Duration = Duration::from_millis(1);
 
 /// The media side the conferencing calls (`AvMedia`).
 pub struct Av {
@@ -92,6 +190,12 @@ pub struct Av {
     gcm: bool,
     /// DTLS-SRTP on the legs (SRV-SR-51).
     dtls: bool,
+    /// Joins waiting for their relayed candidates.
+    gathering: std::collections::HashSet<u64>,
+    to_gather: mpsc::Sender<Gather>,
+    gathered: mpsc::Receiver<(u64, Prepared)>,
+    /// Gathered legs not yet completed.
+    ready: HashMap<u64, Prepared>,
 }
 
 /// What the MCU sends: VGA at 30 fps, one base layer (what the CommSCraft client sends; the
@@ -159,19 +263,28 @@ fn video_clock(now_ms: u64) -> u32 {
 }
 
 impl Av {
-    /// Starts the media thread; `failed` gets the legs whose media failed.
+    /// Starts the media thread and the gather thread: `report` gets what the media thread
+    /// learns, `ready` the joins answered [`Answer::Later`] whose answer is due
+    /// ([`AvMedia::complete`]; `false`: not delivered, asked again).
     pub fn start(
         address: IpAddr,
         ports: Option<(u16, u16)>,
         relay: Option<OwnRelay>,
         sfu: bool,
         report: impl Fn(Report) + Send + 'static,
+        ready: impl Fn(u64) -> bool + Send + 'static,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("avmcu".into())
             .spawn(move || media_thread(rx, report))
             .map_err(|e| format!("avmcu: thread: {e}"))?;
+        let (to_gather, gather_rx) = mpsc::channel();
+        let (done_tx, gathered) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("avmcu-gather".into())
+            .spawn(move || gather_thread(gather_rx, done_tx, ready))
+            .map_err(|e| format!("avmcu: gather thread: {e}"))?;
         Ok(Self {
             address,
             ports,
@@ -182,6 +295,10 @@ impl Av {
             sfu,
             gcm: false,
             dtls: false,
+            gathering: std::collections::HashSet::new(),
+            to_gather,
+            gathered,
+            ready: HashMap::new(),
         })
     }
 
@@ -204,7 +321,25 @@ impl Av {
 
 impl AvMedia for Av {
     fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
-        self.join_now(leg, conference, offer).map(Answer::Now)
+        let now = now_ms();
+        let p = self.prepare(leg, conference, offer, now)?;
+        if !p.waits {
+            return self.finish(leg, p, now).map(Answer::Now);
+        }
+        // The relayed candidates belong in the answer: gathered on the gather thread, the
+        // answer follows once it reports the leg ready.
+        self.to_gather
+            .send(Gather::Add(leg, Box::new(p)))
+            .map_err(|_| 503u16)?;
+        self.gathering.insert(leg);
+        Ok(Answer::Later)
+    }
+
+    fn complete(&mut self, leg: u64) -> Option<Result<String, u16>> {
+        self.collect();
+        let p = self.ready.remove(&leg)?;
+        self.gathering.remove(&leg);
+        Some(self.finish(leg, p, now_ms()))
     }
 
     fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<Answer, u16> {
@@ -212,6 +347,11 @@ impl AvMedia for Av {
     }
 
     fn leave(&mut self, leg: u64) {
+        if self.gathering.remove(&leg) {
+            let _ = self.to_gather.send(Gather::Drop(leg));
+            self.ready.remove(&leg);
+        }
+        self.collect();
         self.locals.remove(&leg);
         self.videos.remove(&leg);
         let _ = self.tx.send(Cmd::Leave(leg));
@@ -223,9 +363,32 @@ impl AvMedia for Av {
 }
 
 impl Av {
-    /// A new leg: the SDP answer at once, or the status to refuse with.
+    /// Takes what the gather thread finished; legs that left meanwhile are dropped with their
+    /// sockets and allocations.
+    fn collect(&mut self) {
+        while let Ok((l, p)) = self.gathered.try_recv() {
+            if self.gathering.contains(&l) {
+                self.ready.insert(l, p);
+            }
+        }
+    }
+
+    /// A new leg without relayed candidates (tests): the SDP answer at once.
+    #[cfg(test)]
     pub fn join_now(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
         let now = now_ms();
+        let p = self.prepare(leg, conference, offer, now)?;
+        self.finish(leg, p, now)
+    }
+
+    /// A new leg's media: sockets, keys and the first allocations on the own relay.
+    fn prepare(
+        &mut self,
+        leg: u64,
+        conference: &str,
+        offer: &[u8],
+        now: u64,
+    ) -> Result<Prepared, u16> {
         // One relay identity per stream (the relay's per-user limit counts them apart).
         let relay_for = |stream: &str| {
             self.relay.as_ref().and_then(|r| {
@@ -283,38 +446,31 @@ impl Av {
             let _ = v.enable_dtls();
         }
         let video_first = video.as_mut().map(|(_, f)| std::mem::take(f));
-        if !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty()) {
-            // The relayed candidates belong in the answer: wait (bounded) for the local relay.
-            // The relay runs on the same tokio runtime, possibly with one worker (a pod's CPU
-            // limit): the wait must not hold that worker, or the relay never answers in time.
+        let gathers = !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty());
+        if gathers {
             media.send_initial(first);
             if let (Some((v, _)), Some(f)) = (video.as_mut(), video_first) {
                 v.send_initial(f);
             }
-            let mut wait = || {
-                let until = Instant::now() + GATHER_WAIT;
-                loop {
-                    let now = now_ms();
-                    let audio_done = media.gathered(now);
-                    let video_done = video.as_mut().is_none_or(|(v, _)| v.gathered(now));
-                    if (audio_done && video_done) || Instant::now() >= until {
-                        break;
-                    }
-                    media.poll(now);
-                    if let Some((v, _)) = video.as_mut() {
-                        v.poll(now);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            };
-            let multi = tokio::runtime::Handle::try_current()
-                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-            if multi {
-                tokio::task::block_in_place(wait);
-            } else {
-                wait();
-            }
         }
+        Ok(Prepared {
+            conference: conference.to_string(),
+            offer: offer.to_vec(),
+            media,
+            video,
+            waits: gathers,
+        })
+    }
+
+    /// The answer for a prepared leg; the leg joins its conference.
+    fn finish(&mut self, leg: u64, p: Prepared, now: u64) -> Result<String, u16> {
+        let Prepared {
+            conference,
+            offer,
+            mut media,
+            video,
+            ..
+        } = p;
         let mut local = media.local_description();
         // SRV-SR-55: SFrame (draft-ietf-avtcore-rtp-sframe-03 §6) only with the forwarding
         // unit: the MCU cannot mix what it cannot decrypt.
@@ -337,7 +493,7 @@ impl Av {
         let vkey = vlocal.as_ref().and_then(|v| v.media.key.clone());
         // SRV-SR-26: encrypted media only (SRTP; [MS-SDPEXT] §3.1.5.8).
         let (body, n, nv) = sdp::video::answer_with_video(
-            offer,
+            &offer,
             &local,
             key,
             vlocal.as_ref().zip(vkey),
@@ -400,7 +556,7 @@ impl Av {
         self.tx
             .send(Cmd::Join {
                 leg,
-                conference: conference.to_string(),
+                conference,
                 media: Box::new(media),
                 video,
                 forwarded,
@@ -805,7 +961,7 @@ mod tests {
     #[test]
     fn legs_take_aes_256_gcm_when_offered() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, true, |_| {})
+        let mut av = Av::start(ip, None, None, true, |_| {}, |_| true)
             .unwrap()
             .with_gcm(true);
         let join = |av: &mut Av, leg: u64, gcm: bool| {
@@ -891,7 +1047,7 @@ mod tests {
     #[test]
     fn legs_take_post_quantum_dtls_when_offered() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, true, |_| {})
+        let mut av = Av::start(ip, None, None, true, |_| {}, |_| true)
             .unwrap()
             .with_gcm(true)
             .with_dtls(true);
@@ -1002,7 +1158,7 @@ mod tests {
     #[test]
     fn end_to_end_audio_is_forwarded_only_between_members() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}, |_| true).unwrap();
         let mut a = e2ee_client(&mut av, 1, ip, 0, 2);
         let mut b = e2ee_client(&mut av, 2, ip, 1, 2);
         let mut c = sfu_client(&mut av, 3, ip);
@@ -1048,7 +1204,7 @@ mod tests {
         }
         // Without the forwarding unit the MCU does not answer SFrame, and the member's
         // stream does not start (no plaintext fallback).
-        let mut mixing = Av::start(ip, None, None, false, |_| {}).unwrap();
+        let mut mixing = Av::start(ip, None, None, false, |_| {}, |_| true).unwrap();
         let now = now_ms();
         let (mut d, _) = CallMedia::prepare(ip, None, now).unwrap();
         d.enable_e2ee();
@@ -1096,7 +1252,15 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let reports = Arc::new(Mutex::new(Vec::new()));
         let r = reports.clone();
-        let mut av = Av::start(ip, None, None, true, move |x| r.lock().unwrap().push(x)).unwrap();
+        let mut av = Av::start(
+            ip,
+            None,
+            None,
+            true,
+            move |x| r.lock().unwrap().push(x),
+            |_| true,
+        )
+        .unwrap();
         let mut a = sfu_client(&mut av, 1, ip);
         let mut b = sfu_client(&mut av, 2, ip);
         let mut c = client(&mut av, 3, ip);
@@ -1175,11 +1339,18 @@ mod tests {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let failed = Arc::new(Mutex::new(Vec::new()));
         let f = failed.clone();
-        let mut av = Av::start(ip, None, None, false, move |r| {
-            if let Report::Failed(leg) = r {
-                f.lock().unwrap().push(leg);
-            }
-        })
+        let mut av = Av::start(
+            ip,
+            None,
+            None,
+            false,
+            move |r| {
+                if let Report::Failed(leg) = r {
+                    f.lock().unwrap().push(leg);
+                }
+            },
+            |_| true,
+        )
         .unwrap();
         let mut a = client(&mut av, 1, ip);
         let mut b = client(&mut av, 2, ip);
@@ -1274,13 +1445,39 @@ mod tests {
             rfc8656: true,
         };
         let range = (base + 10, base + 19);
-        // On the only worker, as the core task does (no spawn_blocking): the relay task needs
-        // that worker to answer.
+        // On the only worker, as the core task does: the join must not hold it, or the relay
+        // task never answers. The join answers later; the gather thread says when.
         let answer = tokio::spawn(async move {
-            let mut av = Av::start(ip, Some(range), Some(own), false, |_| {}).unwrap();
+            let (gathered_tx, mut gathered) = tokio::sync::mpsc::unbounded_channel();
+            let mut av = Av::start(
+                ip,
+                Some(range),
+                Some(own),
+                false,
+                |_| {},
+                move |leg| gathered_tx.send(leg).is_ok(),
+            )
+            .unwrap();
             let (c, _) = CallMedia::prepare(ip, None, now_ms()).unwrap();
             let offer = sdp::offer(&c.local_description(), sdp::Encryption::Required);
-            let answer = av.join_now(1, "conf", offer.as_bytes()).unwrap();
+            assert_eq!(av.join(1, "conf", offer.as_bytes()), Ok(Answer::Later));
+            // Nothing before the report.
+            assert_eq!(av.complete(1), None);
+            let leg = tokio::time::timeout(Duration::from_secs(5), gathered.recv())
+                .await
+                .unwrap();
+            assert_eq!(leg, Some(1));
+            let answer = av.complete(1).unwrap().unwrap();
+            // Taken once.
+            assert_eq!(av.complete(1), None);
+            // A leg that leaves while it gathers (CANCEL) has nothing to complete, also once
+            // its report would have come.
+            assert_eq!(av.join(2, "conf", offer.as_bytes()), Ok(Answer::Later));
+            av.leave(2);
+            tokio::time::sleep(GATHER_WAIT + Duration::from_millis(200)).await;
+            while gathered.try_recv().is_ok() {}
+            assert_eq!(av.complete(2), None);
+            assert!(av.ready.is_empty() && av.gathering.is_empty());
             av.leave(1);
             answer
         })
@@ -1355,7 +1552,7 @@ mod tests {
     #[test]
     fn video_of_one_client_reaches_the_other_through_the_mcu() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, false, |_| {}).unwrap();
+        let mut av = Av::start(ip, None, None, false, |_| {}, |_| true).unwrap();
         let (mut aa, mut av_a) = video_client(&mut av, 1, ip);
         let (mut ab, mut av_b) = video_client(&mut av, 2, ip);
         // Audio only: no video line in the answer.
@@ -1483,7 +1680,7 @@ mod tests {
     #[test]
     fn end_to_end_video_reaches_only_members() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}, |_| true).unwrap();
         let (mut aa, mut va) = e2ee_video_client(&mut av, 1, ip, 0, true).unwrap();
         let (mut ab, mut vb) = e2ee_video_client(&mut av, 2, ip, 1, true).unwrap();
         let (mut ac, mut vc) = video_client_on(&mut av, 3, ip, true);
@@ -1541,7 +1738,7 @@ mod tests {
     #[test]
     fn the_forwarding_unit_forwards_a_video_slot() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}, |_| true).unwrap();
         let (mut aa, mut va) = video_client_on(&mut av, 1, ip, true);
         let (mut ab, mut vb) = video_client_on(&mut av, 2, ip, true);
         let (mut ac, mut vc) = video_client_on(&mut av, 3, ip, true);
@@ -1604,7 +1801,7 @@ mod tests {
     #[test]
     fn a_slot_takes_the_small_simulcast_stream() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
-        let mut av = Av::start(ip, None, None, true, |_| {}).unwrap();
+        let mut av = Av::start(ip, None, None, true, |_| {}, |_| true).unwrap();
         let (mut aa, mut va) = video_client_on(&mut av, 1, ip, true);
         let (mut ab, mut vb) = video_client_on(&mut av, 2, ip, true);
         let (mut ac, mut vc) = video_client_on(&mut av, 3, ip, true);

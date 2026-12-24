@@ -16,6 +16,7 @@
 //! in all are bounded; the media adapter answers only encrypted offers.
 
 use super::*;
+use std::collections::BTreeSet;
 
 /// Namespaces of the A/V and common MCU extensions ([MS-CONFAV] §2.2.1.1.3, p. 16;
 /// §2.2.2.2.1.5, p. 22).
@@ -45,7 +46,9 @@ pub const AV_ANSWER_WITHIN: u64 = 10;
 pub enum Answer {
     /// The SDP answer, at once (the MCU on this node).
     Now(String),
-    /// It follows with [`Conferencing::av_answered`] (a media node over the cluster link).
+    /// It follows with [`Conferencing::av_answered`]: from a media node over the cluster link,
+    /// or from this node's MCU once the leg's relayed candidates are in
+    /// ([`AvMedia::complete`]).
     Later,
 }
 
@@ -60,6 +63,11 @@ pub trait AvMedia: Send {
     fn leave(&mut self, leg: u64);
     /// Whether the leg's audio goes into the mix (media-ingress-filter; mute).
     fn set_heard(&mut self, _leg: u64, _heard: bool) {}
+    /// The answer of a join this MCU answered [`Answer::Later`] (its adapter reported it
+    /// ready): `None` if it is not ready or the leg left meanwhile.
+    fn complete(&mut self, _leg: u64) -> Option<Result<String, u16>> {
+        None
+    }
 }
 
 /// No media: every offer is refused (a node without the A/V MCU).
@@ -448,6 +456,15 @@ impl Conferencing {
         out
     }
 
+    /// This node's MCU has the answer of leg `leg` ready (after [`Answer::Later`]): taken from
+    /// it and given as [`Conferencing::av_answered`]; nothing if it is not there.
+    pub fn av_complete(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
+        match self.av_media.complete(leg) {
+            Some(answer) => self.av_answered(leg, answer, now, rng),
+            None => Vec::new(),
+        }
+    }
+
     /// A media node answered leg `leg` (after [`Answer::Later`]): the waiting INVITE gets its
     /// final response. An answer nobody waits for (late, cancelled) releases the leg unless it
     /// is a re-offer of a leg that stays.
@@ -487,43 +504,16 @@ impl Conferencing {
     /// Answers waiting longer than [`AV_ANSWER_WITHIN`]: 503 per leg. A dial-in's leg is
     /// released. A re-offer's leg ends too (BYE with `Reason: SIP;cause=503`): the media node
     /// may have taken the new offer the client now drops (RFC 3261 §14.2), so the client
-    /// dials in again. The core sends each reply where the leg's INVITE came from.
-    pub fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<(u64, Out)> {
+    /// dials in again. As [`Self::av_lost`]: the replies per leg, for the core to send where
+    /// each INVITE came from, and one roster per conference.
+    pub fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> (Vec<(u64, Out)>, Vec<Out>) {
         let late: Vec<u64> = self
             .av_pending
             .iter()
             .filter(|(_, p)| now >= p.since + AV_ANSWER_WITHIN)
             .map(|(l, _)| *l)
             .collect();
-        late.into_iter()
-            .flat_map(|leg| {
-                self.abandon(leg, now, rng)
-                    .into_iter()
-                    .map(move |o| (leg, o))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    /// The offer of leg `leg` gets no answer (late, node lost): 503 to its INVITE. A dial-in's
-    /// leg is released; a re-offer's leg ends with a BYE with `Reason: SIP;cause=503` (the
-    /// media node may hold the offer the client drops). Nothing waits: the leg's end alone.
-    fn abandon(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
-        let mut out = Vec::new();
-        match self.av_pending.remove(&leg) {
-            Some(PendingAv {
-                what: Waiting::DialIn(_),
-                msg,
-                ..
-            }) => {
-                self.av_media.leave(leg);
-                return vec![Out::Reply(reply(&msg, 503, "Service Unavailable", None))];
-            }
-            Some(p) => out.push(Out::Reply(reply(&p.msg, 503, "Service Unavailable", None))),
-            None => {}
-        }
-        out.extend(self.av_ended(leg, Some(LOST), now, rng));
-        out
+        self.av_lost(&late, now, rng)
     }
 
     /// Whether leg `leg` waits for a media node's answer.
@@ -707,8 +697,42 @@ impl Conferencing {
     /// The media node of leg `leg` is lost (link down, no heartbeat): BYE with
     /// `Reason: SIP;cause=503` (RFC 3326 §2), so that the client can dial in again (the next
     /// dial-in goes to another media node); a dial-in still waiting gets 503.
-    pub fn av_lost(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
-        self.abandon(leg, now, rng)
+    ///
+    /// All legs of a lost node come at once: per conference one partial roster carries every
+    /// user whose legs ended (not one per leg to every subscriber). The replies to waiting
+    /// INVITEs come apart, per leg, for the core to send where each INVITE came from.
+    pub fn av_lost(
+        &mut self,
+        legs: &[u64],
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> (Vec<(u64, Out)>, Vec<Out>) {
+        let mut replies = Vec::new();
+        let mut out = Vec::new();
+        let mut changed: BTreeMap<Key, BTreeSet<String>> = BTreeMap::new();
+        for &leg in legs {
+            // The offer gets no answer: 503 to its INVITE. A dial-in's leg is only released;
+            // a re-offer's leg ends below (the media node may hold the offer the client drops).
+            if let Some(p) = self.av_pending.remove(&leg) {
+                replies.push((
+                    leg,
+                    Out::Reply(reply(&p.msg, 503, "Service Unavailable", None)),
+                ));
+                if matches!(p.what, Waiting::DialIn(_)) {
+                    self.av_media.leave(leg);
+                    continue;
+                }
+            }
+            if let Some((k, aor, ended)) = self.av_end(leg, Some(LOST), rng) {
+                out.extend(ended);
+                changed.entry(k).or_default().insert(aor);
+            }
+        }
+        for (k, aors) in changed {
+            let aors: Vec<&str> = aors.iter().map(String::as_str).collect();
+            out.extend(self.after_changes(&k, &aors, now, rng));
+        }
+        (replies, out)
     }
 
     fn av_ended(
@@ -718,23 +742,37 @@ impl Conferencing {
         now: u64,
         rng: &mut dyn Random,
     ) -> Vec<Out> {
+        match self.av_end(leg, reason, rng) {
+            Some((k, aor, mut out)) => {
+                out.extend(self.after_change(&k, &aor, now, rng));
+                out
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Leg `leg` ends: media released, the BYE (`reason`: a Reason header text) and the audit
+    /// record; the conference and user it belonged to, for the roster.
+    fn av_end(
+        &mut self,
+        leg: u64,
+        reason: Option<&str>,
+        rng: &mut dyn Random,
+    ) -> Option<(Key, String, Vec<Out>)> {
         let found = self.conferences.iter_mut().find_map(|(k, c)| {
-            let av_uri = c.av_uri();
-            c.members.iter_mut().find_map(|(aor, m)| {
+            let (aor, e) = c.members.iter_mut().find_map(|(aor, m)| {
                 let i = m.av.iter().position(|e| e.leg == leg)?;
-                let e = m.av.remove(i);
-                Some((k.clone(), aor.clone(), av_uri.clone(), e))
-            })
+                Some((aor.clone(), m.av.remove(i)))
+            })?;
+            Some((k.clone(), aor, c.av_uri(), e))
         });
-        let Some((k, aor, av_uri, mut e)) = found else {
-            return Vec::new();
-        };
+        let (k, aor, av_uri, mut e) = found?;
         self.av_media.leave(leg);
         let mut bye = bye_msg(&self.cfg, &av_uri, &aor, &e.epid, &mut e.dlg, rng);
         if let (Some(r), Out::Send { msg, .. }) = (reason, &mut bye) {
             msg.push_header("Reason", r);
         }
-        let mut out = vec![
+        let out = vec![
             bye,
             Out::Audit(Audit::Av {
                 aor: aor.clone(),
@@ -746,8 +784,7 @@ impl Conferencing {
                 },
             }),
         ];
-        out.extend(self.after_change(&k, &aor, now, rng));
-        out
+        Some((k, aor, out))
     }
 
     /// The SSRC of a leg's audio, learned by the MCU from the client's first authenticated
