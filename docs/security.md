@@ -723,14 +723,21 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Bounds: legs per front end (`media_legs`) and per media node (`[av] max_legs`, 503),
     frames queued per link. An answer the front end waits for longer than 10 s gives 503
     (inference: well below the client's INVITE timeout, RFC 3261 §17.1.1.2). A CANCEL of a
-    waiting dial-in gives 200 and 487 (RFC 3261 §9.2); a second offer meanwhile gives 491
-    (§14.2).
+    waiting dial-in gives 200 and 487 (RFC 3261 §9.2). One offer per endpoint at a time: a
+    second re-INVITE (§14.2) or a second dial-in from the same endpoint meanwhile gives 491,
+    and waiting dial-ins count against the legs and endpoints allowed. A late answer
+    finds nobody and is released. A re-offer that gets no answer in time ends its leg: the
+    media node may already have taken the offer that the client drops after the 503.
+  - A waiting dial-in is mapped to the focus endpoint the same way as when it came (by GRUU,
+    else EPID; [MS-CONFAV] §3.2.7.1.2). A leg it replaces goes from the roster at once,
+    whatever the answer.
   - A conference's legs stay on one media node: mixing and forwarding are per conference,
     and so are the end-to-end meetings' SFrame legs (SRV-SR-55). The node never holds a
     meeting key. Its first leg goes to the connected node with the fewest legs.
   - Availability: a link that closes or is silent for `down_after` ends its legs on the front
     end. The dialog gets a BYE with `Reason: SIP;cause=503` (RFC 3326 §2), so the client dials
-    in again and lands on another node. A dial-in still waiting gets 503. The media node
+    in again and lands on another node. A dial-in still waiting gets 503; a waiting
+    re-INVITE gets 503 and its dialog the BYE. The media node
     releases the legs of a front end whose link went.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by

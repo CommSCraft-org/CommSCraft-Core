@@ -269,7 +269,7 @@ fn av(c: &mut Conferencing, added: &[Out], ct: &str, body: &[u8], rng: &mut Lcg)
                 }
                 c.on_request(&av_t, &cancel, &a, 1, rng)
             }
-            3 => c.av_late(100).into_iter().map(|(_, o)| o).collect(),
+            3 => c.av_late(100, rng).into_iter().map(|(_, o)| o).collect(),
             _ => c.av_lost(leg, 1, rng),
         };
         // An answer nobody waits for any more.

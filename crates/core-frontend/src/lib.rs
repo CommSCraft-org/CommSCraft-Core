@@ -596,7 +596,7 @@ impl Core {
     /// nobody waits for any more (cancelled) are forgotten.
     fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
         let mut out = Vec::new();
-        for (leg, o) in self.conferencing.av_late(now) {
+        for (leg, o) in self.conferencing.av_late(now, rng) {
             let to = self.av_waiting.remove(&leg).unwrap_or(ReplyTo::Nobody);
             out.extend(self.conf_out_now(vec![o], to, now, rng));
         }

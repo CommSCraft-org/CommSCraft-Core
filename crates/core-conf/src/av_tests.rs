@@ -562,8 +562,10 @@ fn a_media_node_that_does_not_answer_in_time_gets_503() {
         vec![503]
     );
     // Before the deadline nothing; at it 503 per leg and the leg is released.
-    assert!(e.av_late(NOW + AV_ANSWER_WITHIN - 1).is_empty());
-    let late = e.av_late(NOW + AV_ANSWER_WITHIN);
+    assert!(e
+        .av_late(NOW + AV_ANSWER_WITHIN - 1, &mut Lcg(1))
+        .is_empty());
+    let late = e.av_late(NOW + AV_ANSWER_WITHIN, &mut Lcg(2));
     let mut legs: Vec<u64> = late.iter().map(|(l, _)| *l).collect();
     legs.sort_unstable();
     assert_eq!(legs, vec![a, b]);
@@ -629,4 +631,116 @@ fn a_lost_media_node_ends_its_legs_with_503() {
     let leg = pending(&invite_av(&mut e, BOB, "cb", None, "e2")).unwrap();
     assert_eq!(replies(&e.av_lost(leg, NOW, &mut Lcg(4))), vec![503]);
     assert_eq!(log.lock().unwrap().left, vec![1, leg]);
+}
+
+/// An established leg with a waiting re-offer: alice in audio, her re-INVITE pending.
+fn reoffer_waiting(e: &mut Conferencing, log: &Arc<Mutex<Log>>) -> u64 {
+    let _ = joined(e, ALICE, "e1", "fa");
+    let ok = invite_av(e, ALICE, "ca", None, "e1");
+    assert_eq!(status(&ok), 200);
+    log.lock().unwrap().later = true;
+    let ab = to_tag(reply_of(&ok));
+    pending(&invite_av(e, ALICE, "ca", Some(&ab), "e1")).unwrap()
+}
+
+fn bye_with_lost(out: &[Out]) -> bool {
+    sends_to(out, ALICE)
+        .into_iter()
+        .any(|m| m.method() == Some("BYE") && m.single("Reason").ok().flatten() == Some(LOST))
+}
+
+#[test]
+fn a_lost_media_node_also_ends_a_leg_whose_reoffer_waits() {
+    let (mut e, log) = av_engine(None);
+    let leg = reoffer_waiting(&mut e, &log);
+    let out = e.av_lost(leg, NOW + 1, &mut Lcg(3));
+    // 503 to the re-INVITE and a BYE for the dialog: no call stays without media.
+    assert_eq!(replies(&out), vec![503]);
+    assert!(bye_with_lost(&out));
+    assert_eq!(e.av_legs(), 0);
+    assert_eq!(log.lock().unwrap().left, vec![leg]);
+}
+
+#[test]
+fn a_reoffer_answered_too_late_ends_its_leg() {
+    let (mut e, log) = av_engine(None);
+    let leg = reoffer_waiting(&mut e, &log);
+    let out: Vec<Out> = e
+        .av_late(NOW + AV_ANSWER_WITHIN, &mut Lcg(4))
+        .into_iter()
+        .map(|(l, o)| {
+            assert_eq!(l, leg);
+            o
+        })
+        .collect();
+    // The media node may have taken the offer the client drops: the leg ends, the client
+    // dials in again.
+    assert_eq!(replies(&out), vec![503]);
+    assert!(bye_with_lost(&out));
+    assert_eq!(e.av_legs(), 0);
+    // Its answer then finds nobody and is released again.
+    assert!(e
+        .av_answered(leg, Ok(ANSWER.into()), NOW + 11, &mut Lcg(5))
+        .is_empty());
+    assert_eq!(e.av_legs(), 0);
+}
+
+#[test]
+fn a_dial_in_mapped_by_its_gruu_joins_after_a_late_answer() {
+    let (mut e, log) = av_engine(None);
+    log.lock().unwrap().later = true;
+    let gruu = format!("{ALICE};opaque=user:epid:0123456789abcdef0123456789abcdef;gruu");
+    let w = Requester {
+        aor: ALICE,
+        epid: "e1",
+        gruu: Some(&gruu),
+    };
+    let (code, _) = join_as(&mut e, &w, "fa");
+    assert_eq!(code, 200);
+    // The same endpoint by GRUU, with another EPID ([MS-CONFAV] §3.2.7.1.2 step 1).
+    let d = Requester {
+        aor: ALICE,
+        epid: "e9",
+        gruu: Some(&gruu),
+    };
+    let invite = av_invite(&e, ALICE, "ca", None);
+    let t = e.target(&av(&e)).unwrap();
+    let leg = pending(&e.on_request(&t, &invite, &d, NOW, &mut Lcg(1))).unwrap();
+    let out = e.av_answered(leg, Ok(ANSWER.into()), NOW + 1, &mut Lcg(2));
+    assert_eq!(status(&out), 200);
+    assert_eq!(e.av_legs(), 1);
+}
+
+#[test]
+fn a_second_dial_in_while_one_waits_gets_491() {
+    let (mut e, log) = av_engine(None);
+    log.lock().unwrap().later = true;
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let leg = pending(&invite_av(&mut e, ALICE, "ca", None, "e1")).unwrap();
+    // The same endpoint again (a new dialog): 491, no second leg.
+    assert_eq!(
+        replies(&invite_av(&mut e, ALICE, "ca2", None, "e1")),
+        vec![491]
+    );
+    let out = e.av_answered(leg, Ok(ANSWER.into()), NOW + 1, &mut Lcg(2));
+    assert_eq!(status(&out), 200);
+    assert_eq!(e.av_legs(), 1);
+    assert_eq!(log.lock().unwrap().joined.len(), 1);
+}
+
+#[test]
+fn the_others_learn_at_once_that_a_replaced_leg_is_gone() {
+    let (mut e, log) = av_engine(None);
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    let _ = roster_of(&mut e, BOB, "e2", "sb");
+    assert_eq!(status(&invite_av(&mut e, ALICE, "ca", None, "e1")), 200);
+    // alice dials in again; the old leg goes before the media node answers.
+    log.lock().unwrap().later = true;
+    let out = invite_av(&mut e, ALICE, "ca2", None, "e1");
+    assert!(pending(&out).is_some());
+    assert!(sends_to(&out, BOB)
+        .into_iter()
+        .any(|m| m.method() == Some("BENOTIFY") || m.method() == Some("NOTIFY")));
+    assert_eq!(e.av_legs(), 0);
 }
