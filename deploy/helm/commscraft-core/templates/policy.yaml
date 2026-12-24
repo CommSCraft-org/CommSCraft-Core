@@ -38,8 +38,8 @@ spec:
 {{- if .Values.networkPolicy.egress.enabled }}
 ---
 # SRV-SR-48: connections the pods open. Answers to incoming connections are not affected
-# (policies are stateful). Always: DNS and the cluster link to the other pods; media to
-# clients when the relay or the A/V MCU runs; everything else only as listed in
+# (policies are stateful). Always: DNS and the cluster link to the other pods and the media
+# nodes; media to clients when the relay or the A/V MCU runs; everything else only as listed in
 # networkPolicy.egress.to (database, LDAP and Kerberos KDC, identity provider, edge link).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -57,29 +57,19 @@ spec:
       ports:
         - {port: 53, protocol: UDP}
         - {port: 53, protocol: TCP}
+    # The cluster link to the other front ends and the media nodes.
     - to:
         - podSelector:
             matchLabels: {{- include "cs.selector" . | nindent 14 }}
+        {{- if .Values.mediaNodes.enabled }}
+        - podSelector:
+            matchLabels: {{- include "cs.mediaSelector" . | nindent 14 }}
+        {{- end }}
       ports:
         - {port: {{ .Values.cluster.port }}, protocol: TCP}
     {{- if or .Values.relay.enabled .Values.av.enabled }}
     # Media: to any client address, never into the networks the relay must not reach.
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            {{- with (concat (list) .Values.relay.deny .Values.networkPolicy.egress.mediaDeny | uniq) }}
-            except: {{- range . }}{{ if not (contains ":" .) }}
-              - {{ . | quote }}{{ end }}{{ end }}
-            {{- end }}
-        - ipBlock:
-            cidr: ::/0
-            {{- $v6 := list }}{{- range (concat (list) .Values.relay.deny .Values.networkPolicy.egress.mediaDeny | uniq) }}{{ if contains ":" . }}{{ $v6 = append $v6 . }}{{ end }}{{ end }}
-            {{- with $v6 }}
-            except: {{- range . }}
-              - {{ . | quote }}{{ end }}
-            {{- end }}
-      ports:
-        - {protocol: UDP}
+    {{- include "cs.mediaEgress" . | nindent 4 }}
     {{- end }}
     {{- with .Values.networkPolicy.egress.to }}
     {{- toYaml . | nindent 4 }}

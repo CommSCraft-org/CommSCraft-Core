@@ -123,31 +123,7 @@ spec:
           configMap: {name: {{ $name }}-config}
         - name: sip-tls
           secret: {secretName: {{ .Values.secrets.sipTls }}, defaultMode: 0440}
-        - name: cluster-tls
-          {{- if eq .Values.cluster.identity "csi" }}
-          # SRV-SR-37: a key of this pod only, made on its Kubernetes node and kept in memory;
-          # the certificate names the pod (the node id) for server and client use.
-          csi:
-            driver: csi.cert-manager.io
-            readOnly: true
-            volumeAttributes:
-              csi.cert-manager.io/issuer-name: {{ .Values.cluster.csi.issuerName | quote }}
-              csi.cert-manager.io/issuer-kind: {{ .Values.cluster.csi.issuerKind | quote }}
-              csi.cert-manager.io/issuer-group: {{ .Values.cluster.csi.issuerGroup | quote }}
-              csi.cert-manager.io/common-name: "${POD_NAME}"
-              csi.cert-manager.io/dns-names: "${POD_NAME}"
-              csi.cert-manager.io/key-algorithm: ECDSA
-              csi.cert-manager.io/key-size: "384"
-              csi.cert-manager.io/key-encoding: PKCS8
-              csi.cert-manager.io/key-usages: "digital signature,server auth,client auth"
-              csi.cert-manager.io/duration: {{ .Values.cluster.csi.duration | quote }}
-              csi.cert-manager.io/renew-before: {{ .Values.cluster.csi.renewBefore | quote }}
-              {{- with .Values.podSecurityContext.runAsGroup }}
-              csi.cert-manager.io/fs-group: {{ . | quote }}
-              {{- end }}
-          {{- else }}
-          secret: {secretName: {{ .Values.secrets.clusterTls }}, defaultMode: 0440}
-          {{- end }}
+        {{- include "cs.clusterTls" . | nindent 8 }}
         - name: kerberos
           secret: {secretName: {{ .Values.secrets.kerberos }}, defaultMode: 0440}
         {{- if .Values.secrets.dbCa }}

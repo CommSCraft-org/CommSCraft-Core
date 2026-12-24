@@ -2,7 +2,7 @@
 # SRV-SR-48: renders the Helm chart and checks its network boundaries (run in CI; needs helm).
 #   tools/check-chart.sh [chart directory]
 # Fails if the egress policy is missing, lets the pods reach anything by default, or lets media
-# into the denied networks.
+# into the denied networks; media nodes get their own, narrower policies.
 set -eu
 CHART=${1:-$(dirname "$0")/../deploy/helm/commscraft-core}
 fail() { echo "check-chart: $*" >&2; exit 1; }
@@ -45,4 +45,28 @@ helm template t "$CHART" --set-json \
 doc NetworkPolicy t-egress < "$OUT/extra.yaml" | grep -q 'cidr: 192.0.2.10/32' || fail "operator rule missing"
 helm template t "$CHART" --set networkPolicy.egress.enabled=false > "$OUT/off.yaml"
 [ -z "$(doc NetworkPolicy t-egress < "$OUT/off.yaml")" ] || fail "egress policy despite enabled=false"
+# Media nodes (SRV-SR-56): their own policies – in only the cluster port from the front ends,
+# the relay and the health probes; out only DNS and media; the front ends may reach them.
+helm template t "$CHART" --set relay.enabled=true --set mediaNodes.enabled=true > "$OUT/media.yaml"
+MI=$(doc NetworkPolicy t-media-ingress < "$OUT/media.yaml")
+[ -n "$MI" ] || fail "media: no ingress policy"
+echo "$MI" | grep -q '^              app.kubernetes.io/name: commscraft-core$' || fail "media: cluster port not limited to the front ends"
+echo "$MI" | grep -qE 'port: (5061|8443),' && fail "media: SIP or web open on a media node"
+echo "$MI" | grep -q 'port: 30300, endPort: 30499, protocol: UDP' || fail "media: relay ports not after the front ends'"
+ME=$(doc NetworkPolicy t-media-egress < "$OUT/media.yaml")
+[ -n "$ME" ] || fail "media: no egress policy"
+echo "$ME" | grep -q 'port: 5070' && fail "media: a media node may open cluster links"
+[ "$(echo "$ME" | grep -c '^    - ')" -eq 2 ] || fail "media: egress other than DNS and media"
+echo "$ME" | grep -qF -- '- "10.42.0.0/16"' || fail "media: denied network not excluded"
+doc NetworkPolicy t-egress < "$OUT/media.yaml" | grep -q '^              app.kubernetes.io/name: commscraft-core-media$' \
+  || fail "media: front ends cannot reach the media nodes"
+doc StatefulSet t-media < "$OUT/media.yaml" | grep -q 'kerberos' && fail "media: keytab on a media node"
+# Combinations the chart refuses.
+for bad in "--set mediaNodes.enabled=true" \
+  "--set relay.enabled=true --set av.enabled=true --set mediaNodes.enabled=true" \
+  "--set relay.enabled=true --set mediaNodes.enabled=true --set cluster.identity=sharedSecret --set cluster.allowSharedKeys=true" \
+  "--set relay.enabled=true --set mediaNodes.enabled=true --set mediaNodes.replicas=30"; do
+  # shellcheck disable=SC2086
+  helm template t "$CHART" $bad > /dev/null 2>&1 && fail "accepted: $bad"
+done
 echo "chart network boundaries ok"

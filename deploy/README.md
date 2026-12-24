@@ -217,7 +217,8 @@ The A/V MCU (SRV-SR-26) mixes the audio of a conference on the organizer's node.
 the node's media address turns it on; open the UDP port range of `[av].ports` (two ports per
 leg) or set `relay = true` so clients reach it through the node's relay (`[relay]` with
 `serve`). In Kubernetes the chart does the latter (`av.enabled`, needs `relay.enabled`):
-pod IPs are not reachable from outside, every leg takes two relay ports of its pod.
+pod IPs are not reachable from outside, every leg takes two relay ports of its pod. With
+media nodes of their own (below, `mediaNodes`) the front ends run no MCU themselves.
 Audit `conference-audio`; metrics `commscraft_av_legs`, `commscraft_av_joined`,
 `commscraft_av_ended`, `commscraft_av_media_failed`.
 
@@ -379,6 +380,24 @@ per entry of `nodes`, the pod name is the node id (`--node $(POD_NAME)` picks it
 configuration the chart generates). Each node gets its own SIP service (LoadBalancer or
 NodePort) for the address in its redirects; Autodiscover and the web services sit behind one
 service (OpenShift: passthrough route).
+
+**Media nodes in Kubernetes** (`mediaNodes.enabled`, SRV-SR-56). The A/V MCU runs in a
+StatefulSet of its own, `<release>-media-0 …` (release name cut to 22 characters), with the
+roles `media` and `relay` only. The front ends place their conferences' legs there; a
+conference stays on one media node, and its first leg goes to the least loaded one.
+- Needs `relay.enabled` and `cluster.identity: csi`; `av.enabled` stays off.
+- Each media node has a relay of its own for its legs, on the NodePorts after the front
+  ends' (slot `len(nodes) + j`). `nodePortBase + (nodes + replicas) × (portsPerNode + 1)` must
+  fit the NodePort range, and `maxLegs × 2` the relay ports of one pod.
+- `mediaNodes.config` holds `[server]` (only for the health probes' certificate; the SIP
+  certificate is mounted, SIP is not served) and the same `[media]` settings as the front
+  ends'. No database, keytab or admin CA reaches these pods.
+- Network policies of their own: in only the cluster port from the front ends, the relay
+  ports and the health probes; out only DNS and media.
+- When a media node is lost, the front ends end its legs with a BYE carrying
+  `Reason: SIP;cause=503`, and the clients join again on another node. Draining a
+  Kubernetes node therefore drops the media of its conferences for a moment; keep
+  `mediaNodes.podDisruptionBudget.maxUnavailable` at 1.
 
 **Node identities in Kubernetes** (`cluster.identity`):
 - **`csi`** (default) gives every pod a private key of its own through the
