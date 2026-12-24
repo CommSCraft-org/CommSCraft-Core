@@ -193,7 +193,7 @@ pub struct Av {
     locals: HashMap<u64, sdp::Local>,
     videos: HashMap<u64, sdp::video::VideoLocal>,
     /// The screen video line of an application sharing leg, and whether it is the sharer's.
-    screens: HashMap<u64, (sdp::video::VideoLocal, bool)>,
+    screens: HashMap<u64, Screen>,
     /// Answer the forwarding unit's terms (`[media] sfu`, SRV-SR-49).
     sfu: bool,
     /// Offer and take AEAD_AES_256_GCM over SDES on every leg (`[media] srtp_gcm`, SRV-SR-50).
@@ -592,7 +592,14 @@ impl Av {
             k.tag = tag;
         }
         local.media.sframe = n.sframe;
-        self.screens.insert(leg, (local, sharer));
+        self.screens.insert(
+            leg,
+            Screen {
+                local,
+                sharer,
+                peer: Peer::of(&n),
+            },
+        );
         self.tx
             .send(Cmd::Screen {
                 leg,
@@ -717,7 +724,14 @@ impl Av {
         // An application sharing leg: the same line again (same key, same candidates) in the
         // same role; switching roles in the dialog is refused ([MS-CONFAS] §3.3.5.2.3 allows
         // it; here the client dials in again).
-        if let Some((local, sharer)) = self.screens.get(&leg) {
+        // A re-offer that changes the peer's terms is refused too (the client dials in again):
+        // the media would not take them and the screen would stop.
+        if let Some(Screen {
+            local,
+            sharer,
+            peer,
+        }) = self.screens.get(&leg)
+        {
             let key = local.media.key.clone().ok_or(488u16)?;
             let (body, n) = sdp::screen::answer(offer, local, key, sdp::Encryption::Required)
                 .map_err(|_| 488u16)?;
@@ -729,6 +743,7 @@ impl Av {
             if (n.remote_key.is_none() && n.dtls.is_none())
                 || !same_role
                 || n.sframe != local.media.sframe
+                || Peer::of(&n) != *peer
             {
                 return Err(488);
             }
@@ -757,6 +772,40 @@ impl Av {
             .send(Cmd::Update(leg, Box::new(n)))
             .map_err(|_| 503u16)?;
         Ok(body)
+    }
+}
+
+/// An application sharing leg as answered: our line, the role, the peer's terms.
+struct Screen {
+    local: sdp::video::VideoLocal,
+    sharer: bool,
+    peer: Peer,
+}
+
+/// The peer's terms of a screen leg that a re-offer must keep: the media takes no new key,
+/// ICE credentials or DTLS association within the dialog, nor (without ICE) a new address.
+#[derive(PartialEq)]
+struct Peer {
+    key: Option<sdp::Key>,
+    ice: Option<(String, String)>,
+    direct: Option<(sdp::Endpoint, sdp::Endpoint)>,
+    dtls: Option<sdp::Dtls>,
+}
+
+impl Peer {
+    fn of(n: &sdp::video::NegotiatedVideo) -> Self {
+        Peer {
+            key: n.remote_key.clone(),
+            ice: n
+                .remote_ice
+                .as_ref()
+                .map(|i| (i.ufrag.clone(), i.pwd.clone())),
+            direct: n
+                .remote_ice
+                .is_none()
+                .then_some((n.remote_rtp, n.remote_rtcp)),
+            dtls: n.dtls,
+        }
     }
 }
 
@@ -903,6 +952,28 @@ fn screen_join(
     );
 }
 
+/// An application sharing leg leaves the media thread. When a sharer goes, its group's
+/// viewers wait for a key frame of the sharer that is shown now (if one still overlaps), and
+/// that sharer is asked for one: else they would get its pictures without a key frame.
+fn screen_leave(screens: &mut HashMap<u64, ScreenLeg>, leg: u64, now: u64) {
+    let Some(mut s) = screens.remove(&leg) else {
+        return;
+    };
+    s.video.stop(now);
+    if !s.sharer {
+        return;
+    }
+    for v in screens
+        .values_mut()
+        .filter(|v| !v.sharer && v.group == s.group)
+    {
+        v.synced = false;
+    }
+    if let Some(next) = sharer_of(screens, &s.group) {
+        next.video.request_key_frame(now);
+    }
+}
+
 /// Key frame requests of the video switch to the sources.
 fn key_frames(legs: &mut HashMap<u64, Leg>, actions: Vec<Action>, now: u64) {
     for Action::KeyFrame(src) in actions {
@@ -1015,9 +1086,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
                     }
                 }
                 Cmd::Leave(leg) => {
-                    if let Some(mut s) = screens.remove(&leg) {
-                        s.video.stop(now_ms());
-                    }
+                    screen_leave(&mut screens, leg, now_ms());
                     if let Some(mut l) = legs.remove(&leg) {
                         l.media.stop(now_ms());
                         if let Some(v) = l.video.as_mut() {
@@ -1170,9 +1239,7 @@ fn media_thread(rx: mpsc::Receiver<Cmd>, report: impl Fn(Report)) {
             key_frames(&mut legs, a, now);
         }
         for id in screen_pass(&mut screens, now) {
-            if let Some(mut s) = screens.remove(&id) {
-                s.video.stop(now);
-            }
+            screen_leave(&mut screens, id, now);
             report(Report::Failed(id));
         }
         for id in gone {
@@ -2106,6 +2173,47 @@ mod tests {
     /// The sharer's key frames reach every viewer through the application sharing MCU; the MCU
     /// asks the sharer for its screen. A re-offer is answered in the same role; a camera offer
     /// to the sharing MCU is refused.
+    /// The newest sharer leaves while an older one still overlaps: the viewers wait for a key
+    /// frame of the one shown now, never get its pictures without one.
+    #[test]
+    fn viewers_wait_for_a_key_frame_when_a_sharer_leaves() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut screens = HashMap::new();
+        for (leg, sharer) in [(1, true), (2, true), (3, false)] {
+            let (video, _) = CallMedia::prepare_video(ip, None, now_ms()).unwrap();
+            screens.insert(
+                leg,
+                ScreenLeg {
+                    video: Box::new(video),
+                    group: "conf".into(),
+                    sharer,
+                    sframe: false,
+                    synced: true,
+                },
+            );
+        }
+        screen_leave(&mut screens, 3, now_ms());
+        assert_eq!(screens.len(), 2);
+        let (video, _) = CallMedia::prepare_video(ip, None, now_ms()).unwrap();
+        screens.insert(
+            3,
+            ScreenLeg {
+                video: Box::new(video),
+                group: "conf".into(),
+                sharer: false,
+                sframe: false,
+                synced: true,
+            },
+        );
+        screen_leave(&mut screens, 2, now_ms());
+        assert!(!screens[&3].synced);
+        assert_eq!(
+            sharer_of(&mut screens, "conf").map(|s| s.sharer),
+            Some(true)
+        );
+        assert!(screens.contains_key(&1));
+    }
+
     #[test]
     fn a_shared_screen_reaches_the_viewers() {
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
@@ -2155,9 +2263,9 @@ mod tests {
             at1 >= 2 && at2 >= 2,
             "both viewers see the screen: {at1} {at2}"
         );
-        // A re-offer in the same role is answered, the other role refused.
-        let (c, _) = CallMedia::prepare_video(ip, None, now_ms()).unwrap();
-        let local = sdp::video::VideoLocal {
+        // A re-offer of the same viewer in the same role is answered; the other role, or new
+        // terms (another key and ICE credentials, which the media would not take), refused.
+        let line = |c: &CallMedia| sdp::video::VideoLocal {
             codecs: Vec::new(),
             media: sdp::Local {
                 key: Some(c.key().clone()),
@@ -2165,10 +2273,14 @@ mod tests {
             },
             ssrc_range: ssrc_range(),
         };
-        let again = sdp::screen::viewer_offer(&local, sdp::Encryption::Required).unwrap();
+        let same = line(&v1);
+        let again = sdp::screen::viewer_offer(&same, sdp::Encryption::Required).unwrap();
         assert!(av.reoffer_now(2, again.as_bytes()).is_ok());
-        let switched = sdp::screen::sharer_offer(&local, sdp::Encryption::Required).unwrap();
+        let switched = sdp::screen::sharer_offer(&same, sdp::Encryption::Required).unwrap();
         assert_eq!(av.reoffer_now(2, switched.as_bytes()).err(), Some(488));
+        let (c, _) = CallMedia::prepare_video(ip, None, now_ms()).unwrap();
+        let other = sdp::screen::viewer_offer(&line(&c), sdp::Encryption::Required).unwrap();
+        assert_eq!(av.reoffer_now(2, other.as_bytes()).err(), Some(488));
         for l in 1..=3 {
             av.leave(l);
         }

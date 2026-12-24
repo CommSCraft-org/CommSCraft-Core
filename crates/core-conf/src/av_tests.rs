@@ -55,6 +55,9 @@ impl AvMedia for FakeAv {
     fn join_screen(&mut self, leg: u64, _: &str, offer: &[u8]) -> Result<Answer, u16> {
         let mut l = self.0.lock().unwrap();
         l.screens.push(leg);
+        if l.later {
+            return Ok(Answer::Later);
+        }
         // The reverse direction of the role (as the MCU answers).
         let sharer = String::from_utf8_lossy(offer).contains("role:sharer");
         let direction = if sharer != l.wrong_direction {
@@ -1010,6 +1013,45 @@ fn one_sharer_shares_its_screen_to_the_viewers() {
     );
 }
 
+/// A sharer's dial-in that a media node answers later is checked again on the answer: made
+/// attendee meanwhile, it does not share (403, 21002), and its leg is released. Audio and
+/// sharing of one endpoint may wait at the same time (separate legs, no 491).
+#[test]
+fn a_late_sharing_answer_is_checked_against_the_role() {
+    let (mut e, log) = as_engine();
+    log.lock().unwrap().later = true;
+    let ta = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    let f = focus(&e);
+    let roles = client::modify_user_roles(7, ALICE, &f, BOB, client::Role::Presenter).unwrap();
+    let _ = info(&mut e, ALICE, "fa", &ta, roles);
+    let out = invite_as(&mut e, BOB, "cb", "e2", share_offer("sharer"));
+    assert_eq!(replies(&out), vec![100]);
+    let leg = pending(&out).unwrap();
+    assert_eq!(
+        replies(&invite_av(&mut e, BOB, "ca", None, "e2")),
+        vec![100]
+    );
+    // A second sharing dial-in of the endpoint meanwhile: 491 (RFC 3261 §14.2).
+    assert_eq!(
+        replies(&invite_as(&mut e, BOB, "cb2", "e2", share_offer("viewer"))),
+        vec![491]
+    );
+    let roles = client::modify_user_roles(8, ALICE, &f, BOB, client::Role::Attendee).unwrap();
+    let _ = info(&mut e, ALICE, "fa", &ta, roles);
+    let answer = "v=0\r\nm=applicationsharing 0 TCP/RTP/AVP 127\r\nm=video 4004 RTP/SAVP 122\r\na=label:applicationsharing-video\r\na=recvonly\r\n";
+    let out = e.av_answered(leg, Ok(answer.into()), NOW + 1, &mut Lcg(5));
+    let no = reply_of(&out);
+    assert_eq!(no.status_code(), Some(403));
+    assert!(no
+        .single("ms-diagnostics-public")
+        .unwrap()
+        .unwrap()
+        .starts_with("21002;"));
+    assert!(log.lock().unwrap().left.contains(&leg));
+    assert!(roster(&mut e, ALICE, "e1", "s1").screen_sharer().is_none());
+}
+
 #[test]
 fn sharing_offers_are_checked_and_kept_apart_from_audio() {
     let (mut e, log) = as_engine();
@@ -1030,6 +1072,15 @@ fn sharing_offers_are_checked_and_kept_apart_from_audio() {
         .replace("a=x-applicationsharing-role:sharer\r\n", "")
         .into_bytes();
     assert_eq!(status(&invite_as(&mut e, ALICE, "c3", "e1", no_role)), 488);
+    // A role against the screen video's direction: the media would take the other role.
+    let viewer_sending = String::from_utf8(share_offer("viewer"))
+        .unwrap()
+        .replace("a=recvonly", "a=sendonly")
+        .into_bytes();
+    assert_eq!(
+        status(&invite_as(&mut e, ALICE, "c3b", "e1", viewer_sending)),
+        488
+    );
     assert!(log.lock().unwrap().screens.is_empty());
     // The media's answer in the wrong direction: refused, the leg released.
     log.lock().unwrap().wrong_direction = true;

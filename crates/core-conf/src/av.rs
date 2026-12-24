@@ -348,17 +348,20 @@ impl Conferencing {
         };
         let share = match screen.then(|| share_role(&offer)) {
             None => None,
-            Some(Some(r)) => Some(r),
-            Some(None) => return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))],
+            Some(Some(r)) if std::str::from_utf8(&offer).is_ok_and(|o| screen_offer_fits(o, r)) => {
+                Some(r)
+            }
+            Some(_) => return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))],
         };
         let (max_ep, max_legs) = (self.cfg.max_endpoints, self.cfg.max_av_legs);
         // Dial-ins waiting for a media node's answer count too: all against the legs, the
         // member's against its endpoints. RFC 3261 §14.2 by analogy: one offer of an
-        // endpoint at a time; a second dial-in while the first waits gets 491.
+        // endpoint at a time per MCU; a second dial-in while the first waits gets 491 (audio and
+        // sharing are separate legs).
         let dial_ins = || self.av_pending.values().filter_map(PendingAv::dial_in);
         let legs = self.av_legs() + dial_ins().count();
         let member_waits = || dial_ins().filter(|d| d.k == *k && d.aor == who.aor);
-        if member_waits().any(|d| d.epid == who.epid) {
+        if member_waits().any(|d| d.epid == who.epid && d.share.is_some() == screen) {
             return vec![Out::Reply(reply(msg, 491, "Request Pending", None))];
         }
         let waiting = member_waits().count();
@@ -505,6 +508,13 @@ impl Conferencing {
         if member.lobby || !maps_to(&member.focus, via.as_deref(), &epid) {
             self.av_media.leave(leg);
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
+        }
+        // Or it was made attendee: then it does not share (§3.3.5.7.2, as at the dial-in).
+        if share == Some(Share::Sharer) && member.role == Role::Attendee {
+            self.av_media.leave(leg);
+            let mut no = reply(msg, 403, "Forbidden", None);
+            no.push_header("ms-diagnostics-public", ATTENDEES_CANNOT_SHARE);
+            return vec![Out::Reply(no)];
         }
         // The media's answer must take the screen video in the role's direction (the sharer's
         // to the MCU, the MCU's to a viewer); else the leg is not taken.
@@ -1221,21 +1231,18 @@ pub(crate) fn share_role(offer: &[u8]) -> Option<Share> {
     role.filter(|_| lines == 1)
 }
 
-/// Whether the MCU's answer takes the screen video line in the role's direction: the
-/// sharer's offer is received (`a=recvonly`), the viewer's sent to (`a=sendonly`).
-fn screen_answer_fits(answer: &str, role: Share) -> bool {
-    let want = match role {
-        Share::Sharer => "a=recvonly",
-        Share::Viewer => "a=sendonly",
-    };
-    let mut video = false;
-    let mut label = false;
-    let mut direction = false;
-    let mut fits = false;
+/// Whether every screen video line of `sdp` that is in use (label
+/// `applicationsharing-video`, port not 0) has the direction `want`, and there is one.
+fn screen_video_is(sdp: &str, want: &str) -> bool {
+    let (mut video, mut label, mut direction) = (false, false, false);
+    let (mut seen, mut fits) = (false, true);
     let mut check = |video: bool, label: bool, direction: bool| {
-        fits |= video && label && direction;
+        if video && label {
+            seen = true;
+            fits &= direction;
+        }
     };
-    for l in answer.lines().map(str::trim) {
+    for l in sdp.lines().map(str::trim) {
         if let Some(m) = l.strip_prefix("m=") {
             check(video, label, direction);
             let mut f = m.split(' ');
@@ -1249,7 +1256,32 @@ fn screen_answer_fits(answer: &str, role: Share) -> bool {
         }
     }
     check(video, label, direction);
-    fits
+    seen && fits
+}
+
+/// Whether an offer's screen video goes in its role's direction (the sharer's `a=sendonly`,
+/// the viewer's `a=recvonly`): the media takes the role from that direction, the focus from
+/// `a=x-applicationsharing-role`, and the two must agree.
+fn screen_offer_fits(offer: &str, role: Share) -> bool {
+    screen_video_is(
+        offer,
+        match role {
+            Share::Sharer => "a=sendonly",
+            Share::Viewer => "a=recvonly",
+        },
+    )
+}
+
+/// Whether the MCU's answer takes the screen video in the role's direction: the sharer's
+/// offer is received (`a=recvonly`), the viewer's sent to (`a=sendonly`).
+fn screen_answer_fits(answer: &str, role: Share) -> bool {
+    screen_video_is(
+        answer,
+        match role {
+            Share::Sharer => "a=recvonly",
+            Share::Viewer => "a=sendonly",
+        },
+    )
 }
 
 /// The media source IDs of a leg's audio and video ([MS-SDPEXT] 20250520 §3.1.5.32, p. 46:

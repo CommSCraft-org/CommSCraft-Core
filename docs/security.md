@@ -781,19 +781,28 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Who: only an admitted member (not in the lobby) from its own focus endpoint, as for audio
     (SRV-SR-26: else 404 or 403). The role is the offer's `a=x-applicationsharing-role` on
     exactly one `m=applicationsharing` line (§3.3.1.1, p. 18). Several such lines, none, or
-    no known role give 488 (§3.3.5.2.1). The media's answer must take the screen video in
-    the reverse direction (sharer: the MCU receives; viewer: it sends), else the leg is
-    released with 488.
+    no known role give 488 (§3.3.5.2.1). The offer's screen video must go in the role's
+    direction (sharer `a=sendonly`, viewer `a=recvonly`), else 488: the media takes the role
+    from that direction, so a "viewer" that sends cannot become the sharer there. The
+    media's answer must take the screen video in the reverse direction, else the leg is
+    released with 488. One dial-in per endpoint and MCU waits at a time (491); audio and
+    sharing wait apart.
   - Least privilege: our server mode is 14, so attendees do not share (§3.3.5.7.2, p. 26):
     an attendee's sharer offer gets 403 with `ms-diagnostics-public: 21002`. A sharer made
-    attendee loses its sharing leg (BYE, the same code). Viewing is open to every member.
+    attendee loses its sharing leg (BYE, the same code); a sharer's dial-in still waiting for
+    a media node's answer is checked again when the answer comes (403, 21002, leg released).
+    Viewing is open to every member.
   - One sharer per conference: a new sharer's join ejects the previous one with a BYE and
     `ms-diagnostics-public: 21000` (§3.3.5.6, p. 24). The media thread forwards only the
     latest sharer even while two overlap. Viewers get pictures from the sharer's next key
-    frame on. Their key frame requests go to the sharer only, merged per pass.
+    frame on, also when the latest sharer leaves and an older one is shown again (it is asked
+    for one). Their key frame requests go to the sharer only, merged per pass.
   - Encrypted only: SRTP (SDES or DTLS-SRTP with the hybrid post-quantum group, SRV-SR-26,
     SRV-SR-50, SRV-SR-51); a re-offer keeps the role, the encryption and SFrame, or it is
-    refused (488). Switching roles in the dialog (§3.3.5.2.3) is refused, so the client
+    refused (488), and so is a re-offer with another key, other ICE credentials, another DTLS
+    association or (without ICE) another address, which the media would not take (the client
+    dials in again rather than its screen stopping). Switching roles in the dialog
+    (§3.3.5.2.3) is refused, so the client
     dials in again in the new role. Its old sharing leg is then ended with a BYE, so it
     does not linger until its consent runs out.
   - End-to-end meetings: with the forwarding unit, a screen video line with `a=sframe`, Frame
