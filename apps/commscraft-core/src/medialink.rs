@@ -132,11 +132,12 @@ impl RemoteAv {
         }
         let mut p = self.placement.lock().map_err(|_| 503u16)?;
         let (node, tx) = p.pick(conference).ok_or(503u16)?;
+        // A node before version 6 has no sharing MCU.
+        if screen && p.nodes.get(node).is_none_or(|l| l.version < AS_VERSION) {
+            return Err(503);
+        }
         let (conference_s, offer) = (conference.to_string(), Sdp(offer.to_vec()));
         let m = if screen {
-            if p.nodes.get(node).is_none_or(|l| l.version < AS_VERSION) {
-                return Err(503);
-            }
             Msg::AsJoin {
                 leg,
                 conference: conference_s,

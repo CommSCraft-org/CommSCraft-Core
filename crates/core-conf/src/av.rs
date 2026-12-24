@@ -387,8 +387,7 @@ impl Conferencing {
         }
         // [MS-CONFAS] §3.3.5.7.2 (p. 26): our server mode is 14, so attendees do not share.
         if share == Some(Share::Sharer) && member.role == Role::Attendee {
-            let mut no = reply(msg, 403, "Forbidden", None);
-            no.push_header("ms-diagnostics-public", ATTENDEES_CANNOT_SHARE);
+            let no = attendee_cannot_share(msg);
             return vec![
                 Out::Audit(Audit::Refused {
                     aor: who.aor.to_string(),
@@ -512,8 +511,7 @@ impl Conferencing {
         // Or it was made attendee: then it does not share (§3.3.5.7.2, as at the dial-in).
         if share == Some(Share::Sharer) && member.role == Role::Attendee {
             self.av_media.leave(leg);
-            let mut no = reply(msg, 403, "Forbidden", None);
-            no.push_header("ms-diagnostics-public", ATTENDEES_CANNOT_SHARE);
+            let no = attendee_cannot_share(msg);
             return vec![Out::Reply(no)];
         }
         // The media's answer must take the screen video in the role's direction (the sharer's
@@ -530,6 +528,7 @@ impl Conferencing {
         let tag = random_hex(rng);
         let interval = session_interval(msg);
         dlg.local_tag.clone_from(&tag);
+        let contact = format!("<{mcu}>;isfocus");
         member.av.push(AvEp {
             entity: guid(rng),
             epid,
@@ -542,11 +541,11 @@ impl Conferencing {
             interval,
             expires_at: interval.map_or(u64::MAX, |i| now + i + GRACE),
             share,
-            mcu: mcu.clone(),
+            mcu,
         });
         // §3.2.7.1.2.2 (p. 45): 200 OK with the answer, then the user's full state.
         let mut ok = reply(msg, 200, "OK", Some(&tag));
-        ok.push_header("Contact", &format!("<{mcu}>;isfocus"));
+        ok.push_header("Contact", &contact);
         ok.push_header("Allow", "INVITE, BYE, ACK, CANCEL, UPDATE");
         if let Some(i) = interval {
             ok.push_header("Session-Expires", &format!("{i};refresher=uac"));
@@ -1174,10 +1173,7 @@ pub(crate) fn av_endpoints_xml(eps: &[AvEp]) -> String {
 /// for (inference; §3.3.5.4 sends "connected" once RDP is up). Media IDs: 1 the
 /// applicationsharing medium, 2 the video (unique within the endpoint, RFC 4575 §5.7).
 fn screen_endpoint_xml(e: &AvEp, role: Share) -> String {
-    let status = match role {
-        Share::Sharer => "sendonly",
-        Share::Viewer => "recvonly",
-    };
+    let status = role.offer_direction();
     let msi = match role {
         Share::Sharer => format!(
             "<msci:media-source-id>{}</msci:media-source-id><msci:media-source-name>{SCREEN_VIDEO}</msci:media-source-name>",
@@ -1231,6 +1227,13 @@ pub(crate) fn share_role(offer: &[u8]) -> Option<Share> {
     role.filter(|_| lines == 1)
 }
 
+/// 403 to an attendee's sharer offer ([MS-CONFAS] §3.3.5.7.2, p. 26: server mode 14).
+fn attendee_cannot_share(msg: &Message) -> Message {
+    let mut no = reply(msg, 403, "Forbidden", None);
+    no.push_header("ms-diagnostics-public", ATTENDEES_CANNOT_SHARE);
+    no
+}
+
 /// Whether every screen video line of `sdp` that is in use (label
 /// `applicationsharing-video`, port not 0) has the direction `want`, and there is one.
 fn screen_video_is(sdp: &str, want: &str) -> bool {
@@ -1249,7 +1252,7 @@ fn screen_video_is(sdp: &str, want: &str) -> bool {
             video = f.next() == Some("video") && f.next().is_some_and(|p| p != "0");
             label = false;
             direction = false;
-        } else if l == format!("a=label:{SCREEN_VIDEO}") {
+        } else if l.strip_prefix("a=label:") == Some(SCREEN_VIDEO) {
             label = true;
         } else if l == want {
             direction = true;
@@ -1259,29 +1262,34 @@ fn screen_video_is(sdp: &str, want: &str) -> bool {
     seen && fits
 }
 
-/// Whether an offer's screen video goes in its role's direction (the sharer's `a=sendonly`,
-/// the viewer's `a=recvonly`): the media takes the role from that direction, the focus from
-/// `a=x-applicationsharing-role`, and the two must agree.
-fn screen_offer_fits(offer: &str, role: Share) -> bool {
-    screen_video_is(
-        offer,
-        match role {
-            Share::Sharer => "a=sendonly",
-            Share::Viewer => "a=recvonly",
-        },
-    )
+impl Share {
+    /// The direction of the role's screen video in its offer and its roster status: the
+    /// sharer sends.
+    fn offer_direction(self) -> &'static str {
+        match self {
+            Share::Sharer => "sendonly",
+            Share::Viewer => "recvonly",
+        }
+    }
+
+    /// The direction in the MCU's answer (the reverse).
+    fn answer_direction(self) -> &'static str {
+        match self {
+            Share::Sharer => "recvonly",
+            Share::Viewer => "sendonly",
+        }
+    }
 }
 
-/// Whether the MCU's answer takes the screen video in the role's direction: the sharer's
-/// offer is received (`a=recvonly`), the viewer's sent to (`a=sendonly`).
+/// Whether an offer's screen video goes in its role's direction: the media takes the role
+/// from that direction, the focus from `a=x-applicationsharing-role`, and the two must agree.
+fn screen_offer_fits(offer: &str, role: Share) -> bool {
+    screen_video_is(offer, &format!("a={}", role.offer_direction()))
+}
+
+/// Whether the MCU's answer takes the screen video in the role's direction (the reverse).
 fn screen_answer_fits(answer: &str, role: Share) -> bool {
-    screen_video_is(
-        answer,
-        match role {
-            Share::Sharer => "a=recvonly",
-            Share::Viewer => "a=sendonly",
-        },
-    )
+    screen_video_is(answer, &format!("a={}", role.answer_direction()))
 }
 
 /// The media source IDs of a leg's audio and video ([MS-SDPEXT] 20250520 §3.1.5.32, p. 46:

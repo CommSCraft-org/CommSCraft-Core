@@ -2758,10 +2758,11 @@ fn full_roster(c: &Conference) -> String {
         String::new()
     };
     // [MS-CONFAS] §3.2.5.1.1 (p. 15): the client finds the MCU by the purpose.
-    if c.share {
+    let as_uri = c.share.then(|| c.as_uri());
+    if let Some(u) = &as_uri {
         av_entry.push_str(&format!(
             "<entry><uri>{}</uri><display-text>{}</display-text><purpose>{}</purpose></entry>",
-            escape(&c.as_uri()),
+            escape(u),
             av::APPSHARING,
             av::APPSHARING
         ));
@@ -2782,7 +2783,7 @@ fn full_roster(c: &Conference) -> String {
         c.locked,
         escape(&chat),
         if c.av { av::av_view_xml(&c.av_uri(), &c.av_rules) } else { String::new() }
-            + &if c.share { av::as_view_xml(&c.as_uri()) } else { String::new() }
+            + &as_uri.as_deref().map(av::as_view_xml).unwrap_or_default()
     ));
     doc
 }

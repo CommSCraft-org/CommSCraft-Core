@@ -437,16 +437,7 @@ impl Av {
         }
         .map_err(|_| 503u16)?;
         drop(relay);
-        if self.sfu {
-            media.serve_forwarding();
-        }
-        if self.gcm {
-            media.enable_gcm();
-        }
-        // Without a certificate the leg keeps SDES (the answer then simply has no fingerprint).
-        if self.dtls {
-            let _ = media.enable_dtls();
-        }
+        self.harden(&mut media);
         // Video only when offered; without sockets for it the leg gets audio alone.
         let mut video = if sdp::video::offered_video(offer) {
             let relay = relay_for("-v");
@@ -458,15 +449,9 @@ impl Av {
         } else {
             None
         };
-        // The forwarding unit's terms on the video line too: further sources in slots.
-        if let (true, Some((v, _))) = (self.sfu, video.as_mut()) {
-            v.serve_forwarding();
-        }
-        if let (true, Some((v, _))) = (self.gcm, video.as_mut()) {
-            v.enable_gcm();
-        }
-        if let (true, Some((v, _))) = (self.dtls, video.as_mut()) {
-            let _ = v.enable_dtls();
+        // The same terms on the video line (with the unit: further sources in slots).
+        if let Some((v, _)) = video.as_mut() {
+            self.harden(v);
         }
         let video_first = video.as_mut().map(|(_, f)| std::mem::take(f));
         let gathers = !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty());
@@ -484,6 +469,21 @@ impl Av {
             waits: gathers,
             screen: false,
         })
+    }
+
+    /// The terms of every stream of a leg: the forwarding unit's side, AES-GCM (SRV-SR-50) and
+    /// DTLS-SRTP (SRV-SR-51). Without a certificate the stream keeps SDES (the answer then
+    /// simply has no fingerprint).
+    fn harden(&self, m: &mut CallMedia) {
+        if self.sfu {
+            m.serve_forwarding();
+        }
+        if self.gcm {
+            m.enable_gcm();
+        }
+        if self.dtls {
+            let _ = m.enable_dtls();
+        }
     }
 
     /// The relay identity of one stream of a leg (the relay's per-user limit counts them
@@ -525,16 +525,8 @@ impl Av {
         }
         .map_err(|_| 503u16)?;
         drop(relay);
-        // SRV-SR-57: the unit's side, so SFrame frames are forwarded without keys.
-        if self.sfu {
-            media.serve_forwarding();
-        }
-        if self.gcm {
-            media.enable_gcm();
-        }
-        if self.dtls {
-            let _ = media.enable_dtls();
-        }
+        // SRV-SR-57: the unit's side too, so SFrame frames are forwarded without keys.
+        self.harden(&mut media);
         let waits = !first.is_empty();
         if waits {
             media.send_initial(first);
@@ -561,14 +553,7 @@ impl Av {
             ..
         } = p;
         let range = ssrc_range();
-        let mut local = sdp::video::VideoLocal {
-            codecs: Vec::new(),
-            media: sdp::Local {
-                key: Some(media.key().clone()),
-                ..media.local_description()
-            },
-            ssrc_range: range,
-        };
+        let mut local = video_local(&media, range);
         local.media.sframe = self.sfu;
         let key = local.media.key.clone().ok_or(503u16)?;
         let (body, n) = sdp::screen::answer(&offer, &local, key, sdp::Encryption::Required)
@@ -630,15 +615,8 @@ impl Av {
         local.sframe = self.sfu;
         let key = local.key.clone().ok_or(503u16)?;
         let range = ssrc_range();
-        let mut vlocal = video.as_ref().map(|(v, _)| sdp::video::VideoLocal {
-            // H.264 UC only until the MCU chooses the conference's common codec.
-            codecs: Vec::new(),
-            media: sdp::Local {
-                key: Some(v.key().clone()),
-                ..v.local_description()
-            },
-            ssrc_range: range,
-        });
+        // H.264 UC only until the MCU chooses the conference's common codec.
+        let mut vlocal = video.as_ref().map(|(v, _)| video_local(v, range));
         // SRV-SR-55: SFrame video too, with the forwarding unit only.
         if let Some(v) = vlocal.as_mut() {
             v.media.sframe = self.sfu;
@@ -775,6 +753,18 @@ impl Av {
     }
 }
 
+/// A video stream's line: its key and candidates, H.264 UC (no further codecs), `range`.
+fn video_local(v: &CallMedia, range: (u32, u32)) -> sdp::video::VideoLocal {
+    sdp::video::VideoLocal {
+        codecs: Vec::new(),
+        media: sdp::Local {
+            key: Some(v.key().clone()),
+            ..v.local_description()
+        },
+        ssrc_range: range,
+    }
+}
+
 /// An application sharing leg as answered: our line, the role, the peer's terms.
 struct Screen {
     local: sdp::video::VideoLocal,
@@ -844,51 +834,64 @@ struct ScreenLeg {
     synced: bool,
 }
 
-/// The sharer of a forwarding group (the conferencing keeps one; the latest if two overlap).
-fn sharer_of<'a>(
-    screens: &'a mut HashMap<u64, ScreenLeg>,
-    group: &str,
-) -> Option<&'a mut ScreenLeg> {
+/// The sharer shown in a forwarding group (the conferencing keeps one; the latest if two
+/// overlap).
+fn current_sharer(screens: &HashMap<u64, ScreenLeg>, group: &str) -> Option<u64> {
     screens
-        .iter_mut()
+        .iter()
         .filter(|(_, s)| s.sharer && s.group == group)
-        .max_by_key(|(id, _)| **id)
-        .map(|(_, s)| s)
+        .map(|(id, _)| *id)
+        .max()
 }
 
-/// One pass over the application sharing legs: the sharer's access units to the viewers of
-/// its group (from a key frame on), the viewers' key frame requests to the sharer; legs whose
-/// media failed are returned.
+/// The group's viewers wait for a key frame of the sharer shown now, and it is asked for one
+/// (a sharer joined or left).
+fn resync(screens: &mut HashMap<u64, ScreenLeg>, group: &str, now: u64) {
+    for v in screens
+        .values_mut()
+        .filter(|v| !v.sharer && v.group == group)
+    {
+        v.synced = false;
+    }
+    let current = current_sharer(screens, group);
+    if let Some(s) = current.and_then(|id| screens.get_mut(&id)) {
+        s.video.request_key_frame(now);
+    }
+}
+
+/// One pass over the application sharing legs: the shown sharers' access units to the
+/// viewers of their group (from a key frame on), the viewers' key frame requests to the
+/// sharer; legs whose media failed are returned.
 fn screen_pass(screens: &mut HashMap<u64, ScreenLeg>, now: u64) -> Vec<u64> {
     let mut gone = Vec::new();
-    let mut units: Vec<(u64, String, Vec<u8>, bool)> = Vec::new();
-    let mut asks: Vec<String> = Vec::new();
+    // The shown sharer of each group, once per pass.
+    let mut shown: HashMap<String, u64> = HashMap::new();
+    for (&id, s) in screens.iter().filter(|(_, s)| s.sharer) {
+        let e = shown.entry(s.group.clone()).or_insert(id);
+        *e = (*e).max(id);
+    }
+    let mut units: Vec<(u64, Vec<u8>, bool)> = Vec::new();
+    let mut asks: Vec<u64> = Vec::new();
     for (&id, s) in screens.iter_mut() {
+        let current = shown.get(&s.group).copied();
         for e in s.video.poll(now) {
             match e {
-                // SRV-SR-57: an SFrame leg's unit is ciphertext with the sender's I bit.
-                Event::Video(VideoEvent::AccessUnit { data, idr }) if s.sharer => {
-                    units.push((id, s.group.clone(), data, idr))
+                // SRV-SR-57: an SFrame leg's unit is ciphertext with the sender's I bit; only
+                // the shown sharer's units go on.
+                Event::Video(VideoEvent::AccessUnit { data, idr }) if current == Some(id) => {
+                    units.push((id, data, idr))
                 }
-                Event::Video(VideoEvent::KeyFrameRequested) if !s.sharer => {
-                    asks.push(s.group.clone())
-                }
+                Event::Video(VideoEvent::KeyFrameRequested) if !s.sharer => asks.extend(current),
                 Event::Failed(_) | Event::PeerBye | Event::Video(VideoEvent::Bye) => gone.push(id),
                 _ => {}
             }
         }
     }
     let ts = video_clock(now);
-    for (from, group, data, idr) in units {
-        // Only the group's current sharer is shown.
-        let current = screens
-            .iter()
-            .filter(|(_, s)| s.sharer && s.group == group)
-            .map(|(id, _)| *id)
-            .max();
-        if current != Some(from) {
+    for (from, data, idr) in units {
+        let Some(group) = screens.get(&from).map(|s| s.group.clone()) else {
             continue;
-        }
+        };
         for v in screens
             .values_mut()
             .filter(|v| !v.sharer && v.group == group)
@@ -906,18 +909,18 @@ fn screen_pass(screens: &mut HashMap<u64, ScreenLeg>, now: u64) -> Vec<u64> {
             }
         }
     }
-    asks.sort();
+    asks.sort_unstable();
     asks.dedup();
-    for g in asks {
-        if let Some(s) = sharer_of(screens, &g) {
+    for id in asks {
+        if let Some(s) = screens.get_mut(&id) {
             s.video.request_key_frame(now);
         }
     }
     gone
 }
 
-/// A new application sharing leg on the media thread: a sharer is asked for its screen and a
-/// key frame, and its viewers wait for that key frame; a viewer's key frame is asked for.
+/// A new application sharing leg on the media thread: a sharer is asked for its screen and
+/// its group resynchronised to it; a viewer's key frame is asked for.
 fn screen_join(
     screens: &mut HashMap<u64, ScreenLeg>,
     leg: u64,
@@ -930,47 +933,34 @@ fn screen_join(
     let group = forwarding_group(conference, sframe);
     if sharer {
         video.request_video(feedback::SOURCE_ANY, wanted_screen(), now);
-        video.request_key_frame(now);
-        for v in screens
-            .values_mut()
-            .filter(|v| !v.sharer && v.group == group)
-        {
-            v.synced = false;
-        }
-    } else if let Some(s) = sharer_of(screens, &group) {
-        s.video.request_key_frame(now);
     }
     screens.insert(
         leg,
         ScreenLeg {
             video,
-            group,
+            group: group.clone(),
             sharer,
             sframe,
             synced: false,
         },
     );
+    if sharer {
+        resync(screens, &group, now);
+    } else if let Some(s) = current_sharer(screens, &group).and_then(|id| screens.get_mut(&id)) {
+        s.video.request_key_frame(now);
+    }
 }
 
-/// An application sharing leg leaves the media thread. When a sharer goes, its group's
-/// viewers wait for a key frame of the sharer that is shown now (if one still overlaps), and
-/// that sharer is asked for one: else they would get its pictures without a key frame.
+/// An application sharing leg leaves the media thread. When a sharer goes, its group waits
+/// for a key frame of the sharer shown now (if one still overlaps): else the viewers would
+/// get its pictures without one.
 fn screen_leave(screens: &mut HashMap<u64, ScreenLeg>, leg: u64, now: u64) {
     let Some(mut s) = screens.remove(&leg) else {
         return;
     };
     s.video.stop(now);
-    if !s.sharer {
-        return;
-    }
-    for v in screens
-        .values_mut()
-        .filter(|v| !v.sharer && v.group == s.group)
-    {
-        v.synced = false;
-    }
-    if let Some(next) = sharer_of(screens, &s.group) {
-        next.video.request_key_frame(now);
+    if s.sharer {
+        resync(screens, &s.group, now);
     }
 }
 
@@ -1895,14 +1885,7 @@ mod tests {
         }
         let local = a.local_description();
         let range = ssrc_range();
-        let vlocal = sdp::video::VideoLocal {
-            codecs: Vec::new(),
-            media: sdp::Local {
-                key: Some(v.key().clone()),
-                ..v.local_description()
-            },
-            ssrc_range: range,
-        };
+        let vlocal = video_local(&v, range);
         let offer =
             sdp::video::offer_with_video(&local, &vlocal, sdp::Encryption::Required).unwrap();
         let answer = av.join_now(leg, "conf", offer.as_bytes()).unwrap();
@@ -1938,12 +1921,7 @@ mod tests {
         // Audio only: no video line in the answer.
         let mut c = client(&mut av, 3, ip);
         // An IDR access unit (SPS, PPS, IDR slice; Annex B) and an ordinary one.
-        let idr: Vec<u8> = [
-            &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
-            &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
-            &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0][..],
-        ]
-        .concat();
+        let idr = test_idr(0);
         let (mut got_idr, mut asked) = (false, false);
         let deadline = now_ms() + 15_000;
         let mut next = Instant::now();
@@ -2018,14 +1996,7 @@ mod tests {
         }
         let local = a.local_description();
         let range = ssrc_range();
-        let vlocal = sdp::video::VideoLocal {
-            codecs: Vec::new(),
-            media: sdp::Local {
-                key: Some(v.key().clone()),
-                ..v.local_description()
-            },
-            ssrc_range: range,
-        };
+        let vlocal = video_local(&v, range);
         let offer =
             sdp::video::offer_with_video(&local, &vlocal, sdp::Encryption::Required).unwrap();
         let answer = av.join_now(leg, "conf", offer.as_bytes())?;
@@ -2064,13 +2035,7 @@ mod tests {
         let (mut aa, mut va) = e2ee_video_client(&mut av, 1, ip, 0, true).unwrap();
         let (mut ab, mut vb) = e2ee_video_client(&mut av, 2, ip, 1, true).unwrap();
         let (mut ac, mut vc) = video_client_on(&mut av, 3, ip, true);
-        let idr: Vec<u8> = [
-            &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
-            &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
-            &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0][..],
-            &vec![0x5a; 2500][..],
-        ]
-        .concat();
+        let idr = test_idr(2500);
         let (mut at_b, mut at_c) = (0, 0);
         let deadline = now_ms() + 15_000;
         let mut next = Instant::now();
@@ -2115,6 +2080,17 @@ mod tests {
     /// A client of the application sharing MCU as the CommSCraft client offers (CS-02, CS-03):
     /// the sharer's or a viewer's screen video line beside the disabled RDP line; `member`: an
     /// end-to-end meeting's member with this leaf index (SFrame).
+    /// An H.264 key frame (SPS, PPS, IDR slice) with `pad` more bytes of slice data.
+    fn test_idr(pad: usize) -> Vec<u8> {
+        [
+            &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
+            &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
+            &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0][..],
+            &vec![0x5a; pad][..],
+        ]
+        .concat()
+    }
+
     fn screen_client(
         av: &mut Av,
         leg: u64,
@@ -2134,14 +2110,7 @@ mod tests {
             });
         }
         let range = ssrc_range();
-        let local = sdp::video::VideoLocal {
-            codecs: Vec::new(),
-            media: sdp::Local {
-                key: Some(v.key().clone()),
-                ..v.local_description()
-            },
-            ssrc_range: range,
-        };
+        let local = video_local(&v, range);
         let offer = if sharer {
             sdp::screen::sharer_offer(&local, sdp::Encryption::Required)
         } else {
@@ -2207,10 +2176,7 @@ mod tests {
         );
         screen_leave(&mut screens, 2, now_ms());
         assert!(!screens[&3].synced);
-        assert_eq!(
-            sharer_of(&mut screens, "conf").map(|s| s.sharer),
-            Some(true)
-        );
+        assert_eq!(current_sharer(&screens, "conf"), Some(1));
         assert!(screens.contains_key(&1));
     }
 
@@ -2226,12 +2192,7 @@ mod tests {
             av.join_screen(4, "conf", camera.as_bytes()).err(),
             Some(488)
         );
-        let idr: Vec<u8> = [
-            &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
-            &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
-            &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0][..],
-        ]
-        .concat();
+        let idr = test_idr(0);
         let (mut at1, mut at2, mut asked) = (0, 0, false);
         let deadline = now_ms() + 15_000;
         let mut next = Instant::now();
@@ -2265,14 +2226,7 @@ mod tests {
         );
         // A re-offer of the same viewer in the same role is answered; the other role, or new
         // terms (another key and ICE credentials, which the media would not take), refused.
-        let line = |c: &CallMedia| sdp::video::VideoLocal {
-            codecs: Vec::new(),
-            media: sdp::Local {
-                key: Some(c.key().clone()),
-                ..c.local_description()
-            },
-            ssrc_range: ssrc_range(),
-        };
+        let line = |c: &CallMedia| video_local(c, ssrc_range());
         let same = line(&v1);
         let again = sdp::screen::viewer_offer(&same, sdp::Encryption::Required).unwrap();
         assert!(av.reoffer_now(2, again.as_bytes()).is_ok());
@@ -2299,13 +2253,7 @@ mod tests {
         let mut sharer = screen_client(&mut av, 1, ip, true, Some(0)).unwrap();
         let mut member = screen_client(&mut av, 2, ip, false, Some(1)).unwrap();
         let mut plain = screen_client(&mut av, 3, ip, false, None).unwrap();
-        let idr: Vec<u8> = [
-            &[0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1e, 0xd9][..],
-            &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80][..],
-            &[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xa0][..],
-            &vec![0x5a; 2500][..],
-        ]
-        .concat();
+        let idr = test_idr(2500);
         let (mut at_member, mut at_plain) = (0, 0);
         let deadline = now_ms() + 15_000;
         let mut next = Instant::now();
@@ -2347,14 +2295,7 @@ mod tests {
         let now = now_ms();
         let (a, _) = CallMedia::prepare(ip, None, now).unwrap();
         let (v, _) = CallMedia::prepare_video(ip, None, now).unwrap();
-        let vlocal = sdp::video::VideoLocal {
-            codecs: Vec::new(),
-            media: sdp::Local {
-                key: Some(v.key().clone()),
-                ..v.local_description()
-            },
-            ssrc_range: ssrc_range(),
-        };
+        let vlocal = video_local(&v, ssrc_range());
         let offer = sdp::video::offer_with_video(
             &a.local_description(),
             &vlocal,
