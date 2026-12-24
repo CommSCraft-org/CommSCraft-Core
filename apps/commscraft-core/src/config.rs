@@ -2013,7 +2013,7 @@ impl Cluster {
             return Err("cluster: node ids must be unique".into());
         }
         if !unique.contains(self.node.as_str()) {
-            return Err("cluster.node must be one of cluster.nodes".into());
+            return Err("cluster.node must be one of cluster.nodes or cluster.media".into());
         }
         if !(1..=100_000).contains(&self.media_legs) {
             return Err("cluster: media_legs 1 … 100000".into());
@@ -2079,7 +2079,6 @@ impl Cluster {
             .collect()
     }
 
-    /// The membership configuration.
     /// The membership configuration (front ends only: media nodes hold no partitions).
     pub fn membership(&self) -> commscraft_core_cluster::membership::Config {
         commscraft_core_cluster::membership::Config {

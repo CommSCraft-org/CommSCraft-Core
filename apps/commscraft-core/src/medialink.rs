@@ -13,19 +13,22 @@
 //!   with 503 (the client dials in again, to another node), the media node releases them.
 
 use crate::audit;
-use crate::avmcu::{Av, Report};
-use crate::cluster::{certificate_names, read_msg, send, tls_with, HANDSHAKE, MAX_BACKOFF};
+use crate::avmcu::Report;
+use crate::cluster::{
+    accept, back_off, dial, hello, keep_identity, next_frame, read_msg, send, tls_with,
+    write_frame, HANDSHAKE,
+};
 use crate::config::{Cluster, Config};
 use crate::server::ToCore;
 use commscraft_core_cluster::proto::{self, Decoder, Msg, Sdp, MAX_SDP};
 use commscraft_core_conf::{Answer, AvMedia};
 use rustls::pki_types::ServerName;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::AsyncWriteExt;
-use tokio::net::{TcpListener, TcpStream};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 /// The protocol version that brought the A/V messages: a link below it is refused.
@@ -38,6 +41,7 @@ const WORK_QUEUE: usize = 16_384;
 // ---------------------------------------------------------------------------------------
 // The front end's side.
 
+#[derive(Default)]
 struct NodeLink {
     /// Frames to the media node while the link is up.
     tx: Option<mpsc::Sender<Msg>>,
@@ -45,71 +49,60 @@ struct NodeLink {
     reported: u32,
 }
 
-/// Where the front end's legs are.
+/// A leg on a media node.
+struct Placed {
+    node: usize,
+    conference: String,
+    /// Its dial-in is not answered yet.
+    joining: bool,
+}
+
+/// Where the front end's legs are (a conference is where its legs are).
 #[derive(Default)]
 struct Placement {
     nodes: Vec<NodeLink>,
-    /// Conference → media node.
-    conferences: HashMap<String, usize>,
-    /// Leg → (media node, conference).
-    legs: HashMap<u64, (usize, String)>,
-    /// Legs whose dial-in is not answered yet.
-    joining: HashSet<u64>,
+    legs: HashMap<u64, Placed>,
 }
 
 impl Placement {
-    fn placed(&self, node: usize) -> usize {
-        self.legs.values().filter(|(n, _)| *n == node).count()
-    }
-
-    /// The media node for a leg of `conference`: where the conference is, else the connected
-    /// node with the fewest legs (ours or as it reports them).
-    fn pick(&self, conference: &str) -> Option<usize> {
-        if let Some(&n) = self.conferences.get(conference) {
-            return self.nodes.get(n).and_then(|l| l.tx.as_ref()).map(|_| n);
+    /// The media node for a leg of `conference` and its link: where the conference is, else
+    /// the connected node with the fewest legs (ours or as it reports them).
+    fn pick(&self, conference: &str) -> Option<(usize, mpsc::Sender<Msg>)> {
+        let link = |n: usize| Some((n, self.nodes.get(n)?.tx.clone()?));
+        if let Some(p) = self.legs.values().find(|p| p.conference == conference) {
+            return link(p.node);
         }
-        (0..self.nodes.len())
-            .filter(|&n| self.nodes.get(n).is_some_and(|l| l.tx.is_some()))
-            .min_by_key(|&n| {
-                let reported = self
-                    .nodes
-                    .get(n)
-                    .map_or(0, |l| usize::try_from(l.reported).unwrap_or(usize::MAX));
-                (self.placed(n).max(reported), n)
-            })
-    }
-
-    /// Leg `leg` is gone: its conference leaves the node with its last leg.
-    fn forget(&mut self, leg: u64) -> Option<usize> {
-        self.joining.remove(&leg);
-        let (node, conference) = self.legs.remove(&leg)?;
-        if !self.legs.values().any(|(_, c)| *c == conference) {
-            self.conferences.remove(&conference);
-        }
-        Some(node)
+        let n = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.tx.is_some())
+            .min_by_key(|(n, l)| {
+                let placed = self.legs.values().filter(|p| p.node == *n).count();
+                let reported = usize::try_from(l.reported).unwrap_or(usize::MAX);
+                (placed.max(reported), *n)
+            })?
+            .0;
+        link(n)
     }
 
     /// The link to `node` went: its legs, which the core ends.
     fn lost(&mut self, node: usize) -> Vec<u64> {
         if let Some(l) = self.nodes.get_mut(node) {
-            l.tx = None;
-            l.reported = 0;
+            *l = NodeLink::default();
         }
         let legs: Vec<u64> = self
             .legs
             .iter()
-            .filter(|(_, (n, _))| *n == node)
+            .filter(|(_, p)| p.node == node)
             .map(|(l, _)| *l)
             .collect();
-        for l in &legs {
-            self.forget(*l);
-        }
+        self.legs.retain(|_, p| p.node != node);
         legs
     }
 
     fn tx_of_leg(&self, leg: u64) -> Option<mpsc::Sender<Msg>> {
-        let (n, _) = self.legs.get(&leg)?;
-        self.nodes.get(*n)?.tx.clone()
+        self.nodes.get(self.legs.get(&leg)?.node)?.tx.clone()
     }
 }
 
@@ -124,17 +117,21 @@ impl AvMedia for RemoteAv {
             return Err(488);
         }
         let mut p = self.placement.lock().map_err(|_| 503u16)?;
-        let node = p.pick(conference).ok_or(503u16)?;
-        let tx = p.nodes.get(node).and_then(|l| l.tx.clone()).ok_or(503u16)?;
+        let (node, tx) = p.pick(conference).ok_or(503u16)?;
         tx.try_send(Msg::AvJoin {
             leg,
             conference: conference.to_string(),
             offer: Sdp(offer.to_vec()),
         })
         .map_err(|_| 503u16)?;
-        p.conferences.insert(conference.to_string(), node);
-        p.legs.insert(leg, (node, conference.to_string()));
-        p.joining.insert(leg);
+        p.legs.insert(
+            leg,
+            Placed {
+                node,
+                conference: conference.to_string(),
+                joining: true,
+            },
+        );
         Ok(Answer::Later)
     }
 
@@ -161,7 +158,7 @@ impl AvMedia for RemoteAv {
             // its media stops (consent).
             let _ = tx.try_send(Msg::AvLeave { leg });
         }
-        p.forget(leg);
+        p.legs.remove(&leg);
     }
 
     fn set_heard(&mut self, leg: u64, heard: bool) {
@@ -171,28 +168,18 @@ impl AvMedia for RemoteAv {
     }
 }
 
-fn jitter_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| u64::from(d.subsec_millis()))
-        .unwrap_or(0)
-}
-
 /// Dials every media node of `cfg` and keeps the links up; answers and reports go to `core`.
 pub fn start_front_end(cfg: Arc<Cluster>, core: mpsc::Sender<ToCore>) -> Result<RemoteAv, String> {
-    let (_, client, _) = tls_with(&cfg)?;
+    let (_, client, id) = tls_with(&cfg)?;
+    keep_identity(cfg.clone(), id);
     let placement = Arc::new(Mutex::new(Placement {
-        nodes: cfg
-            .media
-            .iter()
-            .map(|_| NodeLink {
-                tx: None,
-                reported: 0,
-            })
-            .collect(),
+        nodes: cfg.media.iter().map(|_| NodeLink::default()).collect(),
         ..Placement::default()
     }));
     for (node, m) in cfg.media.iter().enumerate() {
+        let Ok(name) = ServerName::try_from(m.id.clone()) else {
+            return Err(format!("media node id {} is no TLS server name", m.id));
+        };
         let (cfg, client, core, placement) =
             (cfg.clone(), client.clone(), core.clone(), placement.clone());
         let (id, address) = (m.id.clone(), m.address.clone());
@@ -200,44 +187,79 @@ pub fn start_front_end(cfg: Arc<Cluster>, core: mpsc::Sender<ToCore>) -> Result<
             let connector = tokio_rustls::TlsConnector::from(client);
             let mut backoff = 1u64;
             loop {
-                if let Ok(name) = ServerName::try_from(id.clone()) {
-                    let attempt = async {
-                        let tcp = TcpStream::connect(address.as_str()).await.ok()?;
-                        let _ = tcp.set_nodelay(true);
-                        connector.connect(name, tcp).await.ok()
-                    };
-                    if let Ok(Some(tls)) = tokio::time::timeout(HANDSHAKE, attempt).await {
-                        backoff = 1;
-                        // The TLS server name already proved the id.
-                        let reason = to_media_node(tls, node, &id, &cfg, &core, &placement).await;
-                        if let Some(reason) = reason {
-                            let legs = placement
-                                .lock()
-                                .map(|mut p| p.lost(node))
-                                .unwrap_or_default();
-                            audit::warn(&format!(
-                                "media node {id} lost ({reason}), {} leg(s) ended",
-                                legs.len()
-                            ));
-                            for leg in legs {
-                                if core.send(ToCore::AvLost(leg)).await.is_err() {
-                                    return;
-                                }
-                            }
+                if let Some((tls, _)) = dial(&connector, &name, &address).await {
+                    backoff = 1;
+                    // The TLS server name already proved the id.
+                    if let Some(reason) =
+                        to_media_node(tls, node, &id, &cfg, &core, &placement).await
+                    {
+                        if !lost(node, &id, &reason, &core, &placement).await {
+                            return;
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(backoff * 1000 + jitter_ms())).await;
-                backoff = (backoff * 2).min(MAX_BACKOFF);
+                back_off(&mut backoff).await;
             }
         });
     }
     Ok(RemoteAv { placement })
 }
 
+/// The link to media node `node` went: the core ends its legs. `false`: the core is gone.
+async fn lost(
+    node: usize,
+    id: &str,
+    reason: &str,
+    core: &mpsc::Sender<ToCore>,
+    placement: &Mutex<Placement>,
+) -> bool {
+    let legs = placement
+        .lock()
+        .map(|mut p| p.lost(node))
+        .unwrap_or_default();
+    audit::warn(&format!(
+        "media node {id} lost ({reason}), {} leg(s) ended",
+        legs.len()
+    ));
+    for leg in legs {
+        if core.send(ToCore::AvLost(leg)).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes the link's frames and a heartbeat every `cfg.heartbeat` (`endpoints`: the legs it
+/// reports) until the link ends; why.
+async fn pump<W: AsyncWrite + Unpin>(
+    wr: &mut W,
+    rx: &mut mpsc::Receiver<Msg>,
+    cfg: &Cluster,
+    endpoints: impl Fn() -> u32,
+) -> String {
+    let silence = Duration::from_secs(cfg.down_after);
+    let mut tick = tokio::time::interval(Duration::from_secs(cfg.heartbeat));
+    let mut seq = 0u64;
+    loop {
+        let m = tokio::select! {
+            _ = tick.tick() => {
+                seq = seq.wrapping_add(1);
+                Msg::Heartbeat { seq, draining: false, endpoints: endpoints() }
+            }
+            m = rx.recv() => match m {
+                Some(m) => m,
+                None => return "queue closed".to_string(),
+            },
+        };
+        if let Err(e) = write_frame(wr, &proto::encode(&m), silence).await {
+            return e;
+        }
+    }
+}
+
 /// One link to media node `node` after TLS: `Hello`, then frames until it ends. `None`: the
 /// link never came up (nothing to end), else why it ended.
-async fn to_media_node<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn to_media_node<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     node: usize,
     id: &str,
@@ -248,13 +270,8 @@ async fn to_media_node<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     let (mut rd, mut wr) = tokio::io::split(stream);
     let mut dec = Decoder::default();
     let mut buf = vec![0u8; 16 * 1024];
-    let hello = Msg::Hello {
-        node: cfg.node.clone(),
-        min: AV_VERSION,
-        max: proto::VERSION_MAX,
-    };
     let greeting = async {
-        send(&mut wr, &hello).await?;
+        send(&mut wr, &hello(cfg, AV_VERSION)).await?;
         read_msg(&mut rd, &mut dec, &mut buf).await
     };
     let version = match tokio::time::timeout(HANDSHAKE, greeting).await {
@@ -281,45 +298,19 @@ async fn to_media_node<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     }
     audit::info(&format!("media node {id} connected (protocol {version})"));
     let silence = Duration::from_secs(cfg.down_after);
-    let mut tick = tokio::time::interval(Duration::from_secs(cfg.heartbeat));
-    let writer = async {
-        let mut seq = 0u64;
-        loop {
-            let m = tokio::select! {
-                _ = tick.tick() => {
-                    seq = seq.wrapping_add(1);
-                    Msg::Heartbeat { seq, draining: false, endpoints: 0 }
-                }
-                m = rx.recv() => match m {
-                    Some(m) => m,
-                    None => return "queue closed".to_string(),
-                },
-            };
-            match tokio::time::timeout(silence, wr.write_all(&proto::encode(&m))).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return e.to_string(),
-                Err(_) => return "write timed out".to_string(),
-            }
-            let _ = wr.flush().await;
-        }
-    };
+    let writer = pump(&mut wr, &mut rx, cfg, || 0);
     let reader = async {
         loop {
-            let m = match tokio::time::timeout(silence, read_msg(&mut rd, &mut dec, &mut buf)).await
-            {
-                Ok(Ok(m)) => m,
-                Ok(Err(e)) => return e,
-                Err(_) => return "silent".to_string(),
+            let m = match next_frame(&mut rd, &mut dec, &mut buf, silence, version).await {
+                Ok(m) => m,
+                Err(e) => return e,
             };
-            if proto::version_of(&m) > version {
-                return "frame above the negotiated version".to_string();
-            }
             // Only legs this front end placed on this node count (a media node cannot touch
             // another node's legs).
             let ours = |leg: u64| {
                 placement
                     .lock()
-                    .is_ok_and(|p| p.legs.get(&leg).is_some_and(|(n, _)| *n == node))
+                    .is_ok_and(|p| p.legs.get(&leg).is_some_and(|l| l.node == node))
             };
             let to_core = match m {
                 Msg::Heartbeat { endpoints, .. } => {
@@ -337,9 +328,13 @@ async fn to_media_node<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         Err(status)
                     };
                     if let Ok(mut p) = placement.lock() {
+                        let joining = p
+                            .legs
+                            .get_mut(&leg)
+                            .is_some_and(|l| std::mem::replace(&mut l.joining, false));
                         // A refused dial-in holds no leg on the node.
-                        if p.joining.remove(&leg) && answer.is_err() {
-                            p.forget(leg);
+                        if joining && answer.is_err() {
+                            p.legs.remove(&leg);
                         }
                     }
                     Some(ToCore::AvAnswered(leg, answer))
@@ -376,76 +371,50 @@ enum Work {
 }
 
 /// The MCU of a media node with the legs of every front end.
-struct Worker<M: Media> {
+struct Worker<M: AvMedia> {
     av: M,
     max_legs: usize,
     /// Link → (front end, its frames).
     links: HashMap<u64, (String, mpsc::Sender<Msg>)>,
-    /// (link, the front end's leg) → our leg, and back.
+    /// (link, the front end's leg) → our leg.
     ours: HashMap<(u64, u64), u64>,
-    theirs: HashMap<u64, (u64, u64)>,
     next: u64,
     legs: Arc<AtomicU64>,
 }
 
-/// What the worker needs of the MCU (the real one, or a recording one in tests).
-trait Media {
-    fn join_now(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16>;
-    fn reoffer_now(&mut self, leg: u64, offer: &[u8]) -> Result<String, u16>;
-    fn leave(&mut self, leg: u64);
-    fn set_heard(&mut self, leg: u64, heard: bool);
-}
-
-impl Media for Av {
-    fn join_now(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
-        Av::join_now(self, leg, conference, offer)
-    }
-    fn reoffer_now(&mut self, leg: u64, offer: &[u8]) -> Result<String, u16> {
-        Av::reoffer_now(self, leg, offer)
-    }
-    fn leave(&mut self, leg: u64) {
-        AvMedia::leave(self, leg);
-    }
-    fn set_heard(&mut self, leg: u64, heard: bool) {
-        AvMedia::set_heard(self, leg, heard);
+/// The answer frame: 200 with the SDP, else the MCU's status (500 for what a status cannot
+/// be, and for an answer that comes later: the MCU here answers at once).
+fn answer(leg: u64, r: Result<Answer, u16>) -> Msg {
+    let (status, sdp) = match r {
+        Ok(Answer::Now(sdp)) if !sdp.is_empty() && sdp.len() <= MAX_SDP => (200, sdp.into_bytes()),
+        Err(code) if (300..700).contains(&code) => (code, Vec::new()),
+        _ => (500, Vec::new()),
+    };
+    Msg::AvAnswer {
+        leg,
+        status,
+        sdp: Sdp(sdp),
     }
 }
 
-fn answer(leg: u64, r: Result<String, u16>) -> Msg {
-    match r {
-        Ok(sdp) if !sdp.is_empty() && sdp.len() <= MAX_SDP => Msg::AvAnswer {
-            leg,
-            status: 200,
-            sdp: Sdp(sdp.into_bytes()),
-        },
-        Ok(_) => Msg::AvAnswer {
-            leg,
-            status: 500,
-            sdp: Sdp::default(),
-        },
-        Err(code) => Msg::AvAnswer {
-            leg,
-            status: if (300..700).contains(&code) {
-                code
-            } else {
-                500
-            },
-            sdp: Sdp::default(),
-        },
-    }
-}
-
-impl<M: Media> Worker<M> {
+impl<M: AvMedia> Worker<M> {
     fn new(av: M, max_legs: usize, legs: Arc<AtomicU64>) -> Self {
         Self {
             av,
             max_legs,
             links: HashMap::new(),
             ours: HashMap::new(),
-            theirs: HashMap::new(),
             next: 1,
             legs,
         }
+    }
+
+    /// The front end's link and leg of our leg `local`.
+    fn theirs(&self, local: u64) -> Option<(u64, u64)> {
+        self.ours
+            .iter()
+            .find(|(_, l)| **l == local)
+            .map(|(k, _)| *k)
     }
 
     fn to_link(&self, link: u64, m: Msg) {
@@ -457,14 +426,13 @@ impl<M: Media> Worker<M> {
 
     fn release(&mut self, link: u64, leg: u64) {
         if let Some(local) = self.ours.remove(&(link, leg)) {
-            self.theirs.remove(&local);
             self.av.leave(local);
         }
     }
 
     fn count(&self) {
         self.legs.store(
-            u64::try_from(self.theirs.len()).unwrap_or(u64::MAX),
+            u64::try_from(self.ours.len()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
     }
@@ -488,13 +456,13 @@ impl<M: Media> Worker<M> {
             }
             Work::Frame(link, m) => self.frame(link, m),
             Work::Report(Report::Failed(local)) => {
-                if let Some((link, leg)) = self.theirs.get(&local).copied() {
+                if let Some((link, leg)) = self.theirs(local) {
                     self.release(link, leg);
                     self.to_link(link, Msg::AvFailed { leg });
                 }
             }
             Work::Report(Report::Source(local, ssrc)) => {
-                if let Some((link, leg)) = self.theirs.get(&local).copied() {
+                if let Some((link, leg)) = self.theirs(local) {
                     self.to_link(link, Msg::AvSource { leg, ssrc });
                 }
             }
@@ -503,9 +471,9 @@ impl<M: Media> Worker<M> {
     }
 
     fn frame(&mut self, link: u64, m: Msg) {
-        let Some(front_end) = self.links.get(&link).map(|(f, _)| f.clone()) else {
+        if !self.links.contains_key(&link) {
             return;
-        };
+        }
         match m {
             Msg::AvJoin {
                 leg,
@@ -514,24 +482,26 @@ impl<M: Media> Worker<M> {
             } => {
                 // The same leg again replaces the old one.
                 self.release(link, leg);
-                if self.theirs.len() >= self.max_legs {
+                if self.ours.len() >= self.max_legs {
                     self.to_link(link, answer(leg, Err(503)));
                     return;
                 }
                 let local = self.next;
                 self.next = self.next.wrapping_add(1).max(1);
                 // Conferences of different front ends never meet.
+                let front_end = self.links.get(&link).map_or("", |(f, _)| f.as_str());
                 let key = format!("{front_end}/{conference}");
-                let r = self.av.join_now(local, &key, &offer.0);
-                if r.is_ok() {
+                let r = self.av.join(local, &key, &offer.0);
+                if matches!(r, Ok(Answer::Now(_))) {
                     self.ours.insert((link, leg), local);
-                    self.theirs.insert(local, (link, leg));
+                } else if r.is_ok() {
+                    self.av.leave(local);
                 }
                 self.to_link(link, answer(leg, r));
             }
             Msg::AvReoffer { leg, offer } => {
                 let r = match self.ours.get(&(link, leg)).copied() {
-                    Some(local) => self.av.reoffer_now(local, &offer.0),
+                    Some(local) => self.av.reoffer(local, &offer.0),
                     None => Err(481),
                 };
                 self.to_link(link, answer(leg, r));
@@ -564,7 +534,7 @@ pub async fn serve(cfg: Arc<Config>) -> Result<(), String> {
 }
 
 /// The listener of a media node with its MCU `worker`.
-async fn listen<M: Media + Send + 'static>(
+async fn listen<M: AvMedia + Send + 'static>(
     cluster: Arc<Cluster>,
     mut worker: Worker<M>,
     work_tx: mpsc::Sender<Work>,
@@ -578,7 +548,8 @@ async fn listen<M: Media + Send + 'static>(
             worker.on(w);
         }
     });
-    let (server, _, _) = tls_with(&cluster)?;
+    let (server, _, id) = tls_with(&cluster)?;
+    keep_identity(cluster.clone(), id);
     let acceptor = tokio_rustls::TlsAcceptor::from(server);
     let listener = TcpListener::bind(cluster.listen)
         .await
@@ -603,19 +574,9 @@ async fn listen<M: Media + Send + 'static>(
         let link = next_link.fetch_add(1, Ordering::Relaxed);
         while tasks.try_join_next().is_some() {}
         tasks.spawn(async move {
-            let _ = tcp.set_nodelay(true);
-            let Ok(Ok(tls)) = tokio::time::timeout(HANDSHAKE, acceptor.accept(tcp)).await else {
-                audit::warn(&format!("media node: TLS with {peer} failed"));
+            let Some((tls, names)) = accept(&acceptor, tcp, peer, "media node").await else {
                 return;
             };
-            let cert = tls
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|c| c.first())
-                .cloned();
-            let names =
-                move |claimed: &str| cert.as_ref().is_some_and(|c| certificate_names(c, claimed));
             from_front_end(tls, link, &names, &cluster, &work_tx, &legs).await;
             let _ = work_tx.send(Work::Closed(link)).await;
         });
@@ -624,7 +585,7 @@ async fn listen<M: Media + Send + 'static>(
 
 /// One link from a front end after TLS: its `Hello` (an id of `[cluster].nodes` that its
 /// certificate names), then the A/V frames to the MCU until it ends.
-async fn from_front_end<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+async fn from_front_end<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     link: u64,
     names: &(dyn Fn(&str) -> bool + Sync),
@@ -656,12 +617,7 @@ async fn from_front_end<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
             return;
         }
     };
-    let hello = Msg::Hello {
-        node: cfg.node.clone(),
-        min: AV_VERSION,
-        max: proto::VERSION_MAX,
-    };
-    if send(&mut wr, &hello).await.is_err() {
+    if send(&mut wr, &hello(cfg, AV_VERSION)).await.is_err() {
         return;
     }
     let (tx, mut rx) = mpsc::channel::<Msg>(LINK_QUEUE);
@@ -676,43 +632,15 @@ async fn from_front_end<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
         "media node: front end {front_end} connected (protocol {version})"
     ));
     let silence = Duration::from_secs(cfg.down_after);
-    let mut tick = tokio::time::interval(Duration::from_secs(cfg.heartbeat));
-    let writer = async {
-        let mut seq = 0u64;
-        loop {
-            let m = tokio::select! {
-                _ = tick.tick() => {
-                    seq = seq.wrapping_add(1);
-                    Msg::Heartbeat {
-                        seq,
-                        draining: false,
-                        endpoints: u32::try_from(legs.load(Ordering::Relaxed)).unwrap_or(u32::MAX),
-                    }
-                }
-                m = rx.recv() => match m {
-                    Some(m) => m,
-                    None => return "queue closed".to_string(),
-                },
-            };
-            match tokio::time::timeout(silence, wr.write_all(&proto::encode(&m))).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return e.to_string(),
-                Err(_) => return "write timed out".to_string(),
-            }
-            let _ = wr.flush().await;
-        }
-    };
+    let writer = pump(&mut wr, &mut rx, cfg, || {
+        u32::try_from(legs.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
+    });
     let reader = async {
         loop {
-            let m = match tokio::time::timeout(silence, read_msg(&mut rd, &mut dec, &mut buf)).await
-            {
-                Ok(Ok(m)) => m,
-                Ok(Err(e)) => return e,
-                Err(_) => return "silent".to_string(),
+            let m = match next_frame(&mut rd, &mut dec, &mut buf, silence, version).await {
+                Ok(m) => m,
+                Err(e) => return e,
             };
-            if proto::version_of(&m) > version {
-                return "frame above the negotiated version".to_string();
-            }
             match m {
                 Msg::Heartbeat { .. } => {}
                 m @ (Msg::AvJoin { .. }
@@ -749,8 +677,8 @@ mod tests {
     #[derive(Default, Clone)]
     struct Fake(Arc<Mutex<Vec<String>>>);
 
-    impl Media for Fake {
-        fn join_now(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
+    impl AvMedia for Fake {
+        fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
             self.0
                 .lock()
                 .unwrap()
@@ -758,11 +686,11 @@ mod tests {
             if offer.starts_with(b"bad") {
                 return Err(488);
             }
-            Ok(format!("v=0\r\na=x-leg:{leg}\r\n"))
+            Ok(Answer::Now(format!("v=0\r\na=x-leg:{leg}\r\n")))
         }
-        fn reoffer_now(&mut self, leg: u64, _: &[u8]) -> Result<String, u16> {
+        fn reoffer(&mut self, leg: u64, _: &[u8]) -> Result<Answer, u16> {
             self.0.lock().unwrap().push(format!("reoffer {leg}"));
-            Ok("v=0\r\na=x-again\r\n".into())
+            Ok(Answer::Now("v=0\r\na=x-again\r\n".into()))
         }
         fn leave(&mut self, leg: u64) {
             self.0.lock().unwrap().push(format!("leave {leg}"));
@@ -875,11 +803,19 @@ mod tests {
             ..Placement::default()
         };
         let place = |p: &mut Placement, leg: u64, conference: &str| {
-            let n = p.pick(conference).unwrap();
-            p.conferences.insert(conference.into(), n);
-            p.legs.insert(leg, (n, conference.into()));
-            n
+            let (node, _) = p.pick(conference).unwrap();
+            let conference = conference.into();
+            p.legs.insert(
+                leg,
+                Placed {
+                    node,
+                    conference,
+                    joining: false,
+                },
+            );
+            node
         };
+        let node_of = |p: &Placement, c: &str| p.pick(c).map(|(n, _)| n);
         // The least loaded node, then the conference's node.
         assert_eq!(place(&mut p, 1, "a"), 0);
         assert_eq!(place(&mut p, 2, "b"), 1);
@@ -887,16 +823,25 @@ mod tests {
         // What a node reports counts too (legs of other front ends).
         p.nodes[1].reported = 9;
         assert_eq!(place(&mut p, 4, "c"), 0);
-        // Its last leg takes the conference off the node.
-        p.forget(2);
-        assert!(!p.conferences.contains_key("b"));
+        // Its last leg takes the conference off the node: "b" may go elsewhere now.
+        p.legs.remove(&2);
+        p.nodes[1].reported = 0;
+        p.legs.insert(
+            5,
+            Placed {
+                node: 0,
+                conference: "d".into(),
+                joining: false,
+            },
+        );
+        assert_eq!(node_of(&p, "b"), Some(1));
         // A lost node: its legs, and its conferences go elsewhere next time.
         let mut lost = p.lost(0);
         lost.sort_unstable();
-        assert_eq!(lost, vec![1, 3, 4]);
-        assert_eq!(p.pick("a"), Some(1));
+        assert_eq!(lost, vec![1, 3, 4, 5]);
+        assert_eq!(node_of(&p, "a"), Some(1));
         p.nodes[1].tx = None;
-        assert_eq!(p.pick("a"), None);
+        assert_eq!(node_of(&p, "a"), None);
     }
 
     fn data(name: &str) -> PathBuf {
@@ -1001,8 +946,23 @@ mod tests {
         let port = free_port();
         let mut node_cfg = cluster("fe02", port);
         node_cfg.nodes.clear();
-        let (work_tx, work_rx) = mpsc::channel(64);
         let fake = Fake::default();
+        // The listener's work goes through a tap: a refused link never opens.
+        let (work_tx, mut tap) = mpsc::channel(64);
+        let (seen_tx, work_rx) = mpsc::channel(64);
+        let opened = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (o, closed) = (opened.clone(), Arc::new(tokio::sync::Notify::new()));
+        let c = closed.clone();
+        tokio::spawn(async move {
+            while let Some(w) = tap.recv().await {
+                match &w {
+                    Work::Open(..) => o.store(true, Ordering::SeqCst),
+                    Work::Closed(_) => c.notify_one(),
+                    _ => {}
+                }
+                let _ = seen_tx.send(w).await;
+            }
+        });
         let _node = tokio::spawn(listen(
             Arc::new(node_cfg),
             Worker::new(fake.clone(), 10, Arc::new(AtomicU64::new(0))),
@@ -1011,7 +971,11 @@ mod tests {
         ));
         let (core_tx, _core) = mpsc::channel(64);
         let mut av = start_front_end(Arc::new(cluster("fe01", port)), core_tx).unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The front end's first link ends on the media node without opening.
+        tokio::time::timeout(Duration::from_secs(10), closed.notified())
+            .await
+            .expect("a link came and went");
+        assert!(!opened.load(Ordering::SeqCst));
         assert_eq!(av.join(1, "c", b"v=0"), Err(503));
         assert!(fake.0.lock().unwrap().is_empty());
     }

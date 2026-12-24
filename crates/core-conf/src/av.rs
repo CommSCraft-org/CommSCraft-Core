@@ -95,21 +95,66 @@ pub(crate) struct AvEp {
     pub(crate) expires_at: u64,
 }
 
+/// A dial-in: who joins with it, and its dialog (the local tag comes with the 200).
+#[derive(Debug, Clone)]
+pub(crate) struct DialIn {
+    k: Key,
+    aor: String,
+    epid: String,
+    /// The endpoint URI for the roster.
+    gruu: String,
+    /// The GRUU the INVITE came from (the endpoint is mapped by it, else by EPID).
+    via: Option<String>,
+    dlg: Dlg,
+}
+
 /// An offer waiting for a media node's answer.
 #[derive(Debug, Clone)]
+pub(crate) enum Waiting {
+    DialIn(Box<DialIn>),
+    /// A re-INVITE in the leg's dialog (the leg stays where it is).
+    Reoffer,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct PendingAv {
-    pub(crate) k: Key,
-    pub(crate) aor: String,
-    pub(crate) epid: String,
-    /// The endpoint URI for the roster.
-    pub(crate) gruu: String,
-    /// The GRUU the INVITE came from (the endpoint is mapped by it, else by EPID).
-    pub(crate) via: Option<String>,
-    /// The INVITE (the answer and its dialog come from it).
+    pub(crate) what: Waiting,
+    /// The INVITE (the final response goes to it).
     pub(crate) msg: Message,
-    /// A re-INVITE in the leg's dialog, else a dial-in.
-    pub(crate) reoffer: bool,
     pub(crate) since: u64,
+}
+
+impl PendingAv {
+    fn dial_in(&self) -> Option<&DialIn> {
+        match &self.what {
+            Waiting::DialIn(d) => Some(d),
+            Waiting::Reoffer => None,
+        }
+    }
+}
+
+/// The dialog an INVITE opens: Call-ID, From tag and URI, Contact ([RFC 3261] §12.1.1).
+///
+/// [RFC 3261]: https://www.rfc-editor.org/rfc/rfc3261
+fn dialog_of(msg: &Message) -> Option<Dlg> {
+    let from = msg.from().ok().flatten()?;
+    Some(Dlg {
+        call_id: msg.call_id().ok().flatten()?.to_string(),
+        remote_tag: from.param("tag")?.to_string(),
+        local_tag: String::new(),
+        target: contact_of(msg)?,
+        remote: from.uri,
+        cseq: 0,
+    })
+}
+
+/// A refusal by the media: 503 stays 503 (the node is full or gone), else 488.
+fn refused(msg: &Message, code: u16) -> Out {
+    Out::Reply(if code == 503 {
+        reply(msg, 503, "Service Unavailable", None)
+    } else {
+        reply(msg, 488, "Not Acceptable Here", None)
+    })
 }
 
 /// [MS-CONFAV] §3.2.7.1.2 steps 1–2: the dial-in maps to a focus endpoint by GRUU, else by
@@ -197,8 +242,16 @@ impl Conferencing {
             ("INVITE", true) => self.reinvite_av(k, msg, who, now),
             ("UPDATE", true) => self.refresh_av(k, msg, who, now),
             ("BYE", true) => self.bye_av(k, msg, who, now, rng),
-            ("CANCEL", false) if self.pending_of(msg, who).is_some() => self.cancel_av(msg, who),
-            ("CANCEL", _) | (_, true) => vec![Out::Reply(reply(
+            ("CANCEL", false) => match self.pending_of(msg, who) {
+                Some(leg) => self.cancel_av(leg, msg),
+                None => vec![Out::Reply(reply(
+                    msg,
+                    481,
+                    "Call/Transaction Does Not Exist",
+                    None,
+                ))],
+            },
+            ("CANCEL", true) | (_, true) => vec![Out::Reply(reply(
                 msg,
                 481,
                 "Call/Transaction Does Not Exist",
@@ -219,23 +272,23 @@ impl Conferencing {
         now: u64,
         rng: &mut dyn Random,
     ) -> Vec<Out> {
-        // The dialog's parts must be there (they are taken when the media answered).
-        let complete = msg.call_id().ok().flatten().is_some()
-            && msg
-                .from()
-                .ok()
-                .flatten()
-                .is_some_and(|f| f.param("tag").is_some())
-            && contact_of(msg).is_some();
-        if !complete {
+        let Some(dlg) = dialog_of(msg) else {
             return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
-        }
+        };
         let Some(offer) = sdp_offer(msg) else {
             return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))];
         };
         let (max_ep, max_legs) = (self.cfg.max_endpoints, self.cfg.max_av_legs);
-        // Legs waiting for a media node's answer count too.
-        let legs = self.av_legs() + self.av_pending.values().filter(|p| !p.reoffer).count();
+        // Dial-ins waiting for a media node's answer count too: all against the legs, the
+        // member's against its endpoints. RFC 3261 §14.2 by analogy: one offer of an
+        // endpoint at a time; a second dial-in while the first waits gets 491.
+        let dial_ins = || self.av_pending.values().filter_map(PendingAv::dial_in);
+        let legs = self.av_legs() + dial_ins().count();
+        let member_waits = || dial_ins().filter(|d| d.k == *k && d.aor == who.aor);
+        if member_waits().any(|d| d.epid == who.epid) {
+            return vec![Out::Reply(reply(msg, 491, "Request Pending", None))];
+        }
+        let waiting = member_waits().count();
         let Some(conf) = self.conferences.get_mut(k) else {
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
         };
@@ -263,25 +316,6 @@ impl Conferencing {
                 "Not Found",
             );
         }
-        // RFC 3261 §14.2 by analogy: one offer of an endpoint at a time; a second dial-in
-        // while the first waits for the media node gets 491 (the client may try again).
-        let waiting = self
-            .av_pending
-            .values()
-            .filter(|p| !p.reoffer && p.k == *k && p.aor == who.aor)
-            .map(|p| p.epid.as_str())
-            .collect::<Vec<_>>();
-        if waiting.contains(&who.epid) {
-            return vec![Out::Reply(reply(msg, 491, "Request Pending", None))];
-        }
-        let waiting = waiting.len();
-        let Some(member) = self
-            .conferences
-            .get_mut(k)
-            .and_then(|c| c.members.get_mut(who.aor))
-        else {
-            return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
-        };
         // Joining again from the same endpoint replaces the old leg.
         let mut out = Vec::new();
         let old: Vec<u64> = member
@@ -307,56 +341,54 @@ impl Conferencing {
         }
         let leg = self.next_leg;
         self.next_leg = self.next_leg.wrapping_add(1).max(1);
-        let p = PendingAv {
+        let d = DialIn {
             k: k.clone(),
             aor: who.aor.to_string(),
             epid: who.epid.to_string(),
             gruu: crate::endpoint_uri(who),
             via: who.gruu.map(str::to_string),
-            msg: msg.clone(),
-            reoffer: false,
-            since: now,
+            dlg,
         };
         match self.av_media.join(leg, &conference, &offer) {
-            Ok(Answer::Now(a)) => out.extend(self.joined_av(&p, leg, a, now, rng)),
+            Ok(Answer::Now(a)) => out.extend(self.joined_av(d, msg, leg, a, now, rng)),
             Ok(Answer::Later) => {
-                self.av_pending.insert(leg, p);
+                self.av_pending.insert(
+                    leg,
+                    PendingAv {
+                        what: Waiting::DialIn(Box::new(d)),
+                        msg: msg.clone(),
+                        since: now,
+                    },
+                );
                 // RFC 3261 §17.2.1: a provisional response while the answer is on its way.
                 out.push(Out::Reply(reply(msg, 100, "Trying", None)));
                 out.push(Out::AvPending(leg));
             }
-            Err(503) => out.push(Out::Reply(reply(msg, 503, "Service Unavailable", None))),
-            Err(_) => out.push(Out::Reply(reply(msg, 488, "Not Acceptable Here", None))),
+            Err(code) => out.push(refused(msg, code)),
         }
         out
     }
 
-    /// The media took leg `leg` of dial-in `p` with `answer`: the endpoint joins, 200 OK, the
-    /// roster.
+    /// The media took leg `leg` of dial-in `d` (INVITE `msg`) with `answer`: the endpoint
+    /// joins, 200 OK, the roster.
     fn joined_av(
         &mut self,
-        p: &PendingAv,
+        d: DialIn,
+        msg: &Message,
         leg: u64,
         answer: String,
         now: u64,
         rng: &mut dyn Random,
     ) -> Vec<Out> {
-        let (k, msg, aor, epid) = (&p.k, &p.msg, p.aor.as_str(), p.epid.as_str());
-        let Some(call_id) = msg.call_id().ok().flatten().map(str::to_string) else {
-            self.av_media.leave(leg);
-            return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
-        };
-        let (Some(remote_tag), Some(from), Some(contact)) = (
-            msg.from()
-                .ok()
-                .flatten()
-                .and_then(|f| f.param("tag").map(str::to_string)),
-            msg.from().ok().flatten().map(|f| f.uri),
-            contact_of(msg),
-        ) else {
-            self.av_media.leave(leg);
-            return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
-        };
+        let DialIn {
+            k,
+            aor,
+            epid,
+            gruu,
+            via,
+            mut dlg,
+        } = d;
+        let (k, aor) = (&k, aor.as_str());
         let Some(conf) = self.conferences.get_mut(k) else {
             self.av_media.leave(leg);
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
@@ -369,7 +401,7 @@ impl Conferencing {
         };
         // While the answer was on its way the endpoint may have left the focus or gone to the
         // lobby: then the leg is not taken (as at the dial-in).
-        if member.lobby || !maps_to(&member.focus, p.via.as_deref(), epid) {
+        if member.lobby || !maps_to(&member.focus, via.as_deref(), &epid) {
             self.av_media.leave(leg);
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
         }
@@ -380,18 +412,12 @@ impl Conferencing {
         }
         let tag = random_hex(rng);
         let interval = session_interval(msg);
+        dlg.local_tag.clone_from(&tag);
         member.av.push(AvEp {
             entity: guid(rng),
-            epid: epid.to_string(),
-            gruu: p.gruu.clone(),
-            dlg: Dlg {
-                call_id,
-                remote_tag,
-                local_tag: tag.clone(),
-                target: contact,
-                remote: from,
-                cseq: 0,
-            },
+            epid,
+            gruu,
+            dlg,
             leg,
             blocked,
             video: answer_has_video(&answer),
@@ -438,25 +464,23 @@ impl Conferencing {
             }
             return Vec::new();
         };
-        if p.reoffer {
-            let interval = self.leg_interval(leg);
-            return match (answer, interval) {
-                (Ok(a), Some(i)) => vec![Out::Reply(reoffer_ok(&p.msg, i, a))],
+        match (p.what, answer) {
+            (Waiting::DialIn(d), Ok(a)) => self.joined_av(*d, &p.msg, leg, a, now, rng),
+            (Waiting::DialIn(_), Err(code)) => vec![refused(&p.msg, code)],
+            (Waiting::Reoffer, Ok(a)) => match self.leg_interval(leg) {
+                Some(i) => vec![Out::Reply(reoffer_ok(&p.msg, i, a))],
                 // The leg ended meanwhile.
-                (Ok(_), None) => vec![Out::Reply(reply(
+                None => vec![Out::Reply(reply(
                     &p.msg,
                     481,
                     "Call/Transaction Does Not Exist",
                     None,
                 ))],
-                // RFC 3261 §14.2: a refused re-INVITE leaves the session as it was.
-                (Err(_), _) => vec![Out::Reply(reply(&p.msg, 488, "Not Acceptable Here", None))],
-            };
-        }
-        match answer {
-            Ok(a) => self.joined_av(&p, leg, a, now, rng),
-            Err(503) => vec![Out::Reply(reply(&p.msg, 503, "Service Unavailable", None))],
-            Err(_) => vec![Out::Reply(reply(&p.msg, 488, "Not Acceptable Here", None))],
+            },
+            // RFC 3261 §14.2: a refused re-INVITE leaves the session as it was.
+            (Waiting::Reoffer, Err(_)) => {
+                vec![Out::Reply(reply(&p.msg, 488, "Not Acceptable Here", None))]
+            }
         }
     }
 
@@ -471,21 +495,34 @@ impl Conferencing {
             .filter(|(_, p)| now >= p.since + AV_ANSWER_WITHIN)
             .map(|(l, _)| *l)
             .collect();
+        late.into_iter()
+            .flat_map(|leg| {
+                self.abandon(leg, now, rng)
+                    .into_iter()
+                    .map(move |o| (leg, o))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// The offer of leg `leg` gets no answer (late, node lost): 503 to its INVITE. A dial-in's
+    /// leg is released; a re-offer's leg ends with a BYE with `Reason: SIP;cause=503` (the
+    /// media node may hold the offer the client drops). Nothing waits: the leg's end alone.
+    fn abandon(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
         let mut out = Vec::new();
-        for leg in late {
-            if let Some(p) = self.av_pending.remove(&leg) {
-                out.push((
-                    leg,
-                    Out::Reply(reply(&p.msg, 503, "Service Unavailable", None)),
-                ));
-                if p.reoffer {
-                    let ended = self.av_ended(leg, Some(LOST), now, rng);
-                    out.extend(ended.into_iter().map(|o| (leg, o)));
-                } else {
-                    self.av_media.leave(leg);
-                }
+        match self.av_pending.remove(&leg) {
+            Some(PendingAv {
+                what: Waiting::DialIn(_),
+                msg,
+                ..
+            }) => {
+                self.av_media.leave(leg);
+                return vec![Out::Reply(reply(&msg, 503, "Service Unavailable", None))];
             }
+            Some(p) => out.push(Out::Reply(reply(&p.msg, 503, "Service Unavailable", None))),
+            None => {}
         }
+        out.extend(self.av_ended(leg, Some(LOST), now, rng));
         out
     }
 
@@ -498,19 +535,15 @@ impl Conferencing {
     /// INVITE), from the same user and endpoint.
     fn pending_of(&self, cancel: &Message, who: &Requester<'_>) -> Option<u64> {
         let call_id = cancel.call_id().ok().flatten()?;
-        let tag = cancel.from().ok().flatten()?.param("tag")?.to_string();
+        let from = cancel.from().ok().flatten()?;
+        let tag = from.param("tag")?;
         let seq = cancel.cseq().ok().flatten()?.number;
         self.av_pending.iter().find_map(|(leg, p)| {
-            let same = !p.reoffer
-                && p.aor == who.aor
-                && p.epid == who.epid
-                && p.msg.call_id().ok().flatten() == Some(call_id)
-                && p.msg
-                    .from()
-                    .ok()
-                    .flatten()
-                    .and_then(|f| f.param("tag").map(str::to_string))
-                    == Some(tag.clone())
+            let d = p.dial_in()?;
+            let same = d.aor == who.aor
+                && d.epid == who.epid
+                && d.dlg.call_id == call_id
+                && d.dlg.remote_tag == tag
                 && p.msg.cseq().ok().flatten().map(|c| c.number) == Some(seq);
             same.then_some(*leg)
         })
@@ -518,10 +551,7 @@ impl Conferencing {
 
     /// CANCEL of a dial-in still waiting for the media node: 200 to the CANCEL, 487 to the
     /// INVITE (RFC 3261 §9.2), the leg released.
-    fn cancel_av(&mut self, msg: &Message, who: &Requester<'_>) -> Vec<Out> {
-        let Some(leg) = self.pending_of(msg, who) else {
-            return Vec::new();
-        };
+    fn cancel_av(&mut self, leg: u64, msg: &Message) -> Vec<Out> {
         let Some(p) = self.av_pending.remove(&leg) else {
             return Vec::new();
         };
@@ -585,13 +615,8 @@ impl Conferencing {
                 self.av_pending.insert(
                     leg,
                     PendingAv {
-                        k: k.clone(),
-                        aor: who.aor.to_string(),
-                        epid: who.epid.to_string(),
-                        gruu: String::new(),
-                        via: None,
+                        what: Waiting::Reoffer,
                         msg: msg.clone(),
-                        reoffer: true,
                         since: now,
                     },
                 );
@@ -683,16 +708,7 @@ impl Conferencing {
     /// `Reason: SIP;cause=503` (RFC 3326 §2), so that the client can dial in again (the next
     /// dial-in goes to another media node); a dial-in still waiting gets 503.
     pub fn av_lost(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
-        let mut out = Vec::new();
-        if let Some(p) = self.av_pending.remove(&leg) {
-            out.push(Out::Reply(reply(&p.msg, 503, "Service Unavailable", None)));
-            if !p.reoffer {
-                self.av_media.leave(leg);
-                return out;
-            }
-        }
-        out.extend(self.av_ended(leg, Some(LOST), now, rng));
-        out
+        self.abandon(leg, now, rng)
     }
 
     fn av_ended(
@@ -714,14 +730,10 @@ impl Conferencing {
             return Vec::new();
         };
         self.av_media.leave(leg);
-        let bye = bye_msg(&self.cfg, &av_uri, &aor, &e.epid, &mut e.dlg, rng);
-        let bye = match (reason, bye) {
-            (Some(r), Out::Send { aor, epid, mut msg }) => {
-                msg.push_header("Reason", r);
-                Out::Send { aor, epid, msg }
-            }
-            (_, b) => b,
-        };
+        let mut bye = bye_msg(&self.cfg, &av_uri, &aor, &e.epid, &mut e.dlg, rng);
+        if let (Some(r), Out::Send { msg, .. }) = (reason, &mut bye) {
+            msg.push_header("Reason", r);
+        }
         let mut out = vec![
             bye,
             Out::Audit(Audit::Av {

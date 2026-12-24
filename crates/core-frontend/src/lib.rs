@@ -587,7 +587,7 @@ impl Core {
         now: u64,
         rng: &mut dyn Random,
     ) -> Vec<Output> {
-        let to = self.av_waiting.remove(&leg).unwrap_or(ReplyTo::Nobody);
+        let to = self.waiter(leg);
         let outs = self.conferencing.av_answered(leg, answer, now, rng);
         self.conf_out(outs, to, now, rng)
     }
@@ -597,7 +597,7 @@ impl Core {
     fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
         let mut out = Vec::new();
         for (leg, o) in self.conferencing.av_late(now, rng) {
-            let to = self.av_waiting.remove(&leg).unwrap_or(ReplyTo::Nobody);
+            let to = self.waiter(leg);
             out.extend(self.conf_out_now(vec![o], to, now, rng));
         }
         let conferencing = &self.conferencing;
@@ -605,10 +605,15 @@ impl Core {
         out
     }
 
+    /// Where the response to the INVITE of A/V leg `leg` goes (nowhere once it went).
+    fn waiter(&mut self, leg: u64) -> ReplyTo {
+        self.av_waiting.remove(&leg).unwrap_or(ReplyTo::Nobody)
+    }
+
     /// The media node of A/V leg `leg` is lost: its dialog ends with 503 (the client dials in
     /// again), a dial-in still waiting gets 503.
     pub fn av_lost(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Output> {
-        let to = self.av_waiting.remove(&leg).unwrap_or(ReplyTo::Nobody);
+        let to = self.waiter(leg);
         let outs = self.conferencing.av_lost(leg, now, rng);
         self.conf_out(outs, to, now, rng)
     }
