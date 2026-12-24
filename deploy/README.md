@@ -389,8 +389,7 @@ carries `app.kubernetes.io/name: commscraft-core`, and a StatefulSet's selector 
 changed: `helm upgrade` from the former chart fails. Uninstall the release and install it
 again with the same name. The state volumes (`state-<release>-N`) stay and are taken again,
 and the persistent data lives in the database anyway. Mount paths moved from
-`/etc/commscraft-server` to `/etc/commscraft-core`: change them in `config` (and
-`mediaNodes.config`).
+`/etc/commscraft-server` to `/etc/commscraft-core`: change them in `config`.
 
 **Media nodes in Kubernetes** (`mediaNodes.enabled`, SRV-SR-56). The A/V MCU runs in a
 StatefulSet of its own, `<release>-media-0 …` (release name cut to 22 characters), with the
@@ -403,13 +402,12 @@ conference stays on one media node, and its first leg goes to the least loaded o
   `portsPerNode` ports as relay addresses. The range must fit the NodePort range and not
   overlap the front ends' (`relay.nodePortBase …`); it does not move when front ends are added.
   `maxLegs × 2` must fit the relay addresses of one pod.
-- The media relays' TURN ports are not published (no Service port, no ingress rule): only the
-  MCU allocates there, over loopback. Clients' relay tokens are never taken on a media node,
-  which gets no revocations.
-- `mediaNodes.config` holds `[server]` (for the health probes only: their certificate is the
-  pod's own node certificate, SIP is not served) and the same `[media]` settings as the front
-  ends'. No SIP key, database, keytab or admin CA reaches these pods. The heartbeat and
-  `downAfter` are the front ends'.
+- A media node's TURN port listens on loopback only (the server does so on every media node,
+  not only in Kubernetes) and is not published: only its MCU allocates there. Clients' relay
+  tokens are never taken on a media node, which gets no revocations.
+- `[server]` (fqdn, domains; for the health probes, with the pod's node certificate) and
+  `[media]` are taken from `config`; heartbeat and `downAfter` are the front ends'. No SIP key,
+  database, keytab or admin CA reaches these pods.
 - Each StatefulSet restarts only when its own configuration changes (`checksum/config`).
 - Network policies of their own: in only the cluster port from the front ends, the relay
   ports and the health probes; out only DNS and media.

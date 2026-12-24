@@ -53,6 +53,8 @@ impl Random for OsRandom {
 /// ports; NAT or a Kubernetes NodePort in between keeps the port).
 pub struct At {
     pub bind: IpAddr,
+    /// Where the TURN port listens (`Relay::turn_ip`: loopback on a media node).
+    pub turn_bind: IpAddr,
     pub announce: IpAddr,
     /// The IPv6 relay address (bound as is).
     pub announce6: Option<IpAddr>,
@@ -268,7 +270,7 @@ pub async fn run(
     status: Arc<Mutex<Status>>,
     mut revocations: mpsc::Receiver<crate::directory::Revocation>,
 ) -> Result<(), String> {
-    let local = SocketAddr::new(at.bind, at.udp_port);
+    let local = SocketAddr::new(at.turn_bind, at.udp_port);
     let listen = SocketAddr::new(at.announce, at.udp_port);
     let sock = Arc::new(
         UdpSocket::bind(local)
@@ -653,6 +655,7 @@ mod tests {
         let base = free_port().clamp(20_000, 60_000);
         let at = At {
             bind: "127.0.0.1".parse().unwrap(),
+            turn_bind: "127.0.0.1".parse().unwrap(),
             announce: "127.0.0.1".parse().unwrap(),
             announce6: None,
             udp_port: udp,

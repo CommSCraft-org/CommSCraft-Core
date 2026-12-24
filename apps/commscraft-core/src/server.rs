@@ -371,8 +371,13 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
         _ => None,
     };
     let turn = commscraft_core_relay::turn::Turn::new(turn_cfg, r.keys()?, nonce_key);
+    let media_node = cfg
+        .cluster
+        .as_ref()
+        .is_some_and(crate::config::Cluster::is_media_node);
     let at = crate::relay::At {
         bind: r.bind_ip(),
+        turn_bind: r.turn_ip(media_node),
         announce: r.ip(),
         announce6: r.address6,
         udp_port: r.udp_port,
@@ -386,7 +391,7 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
         at.tls
             .as_ref()
             .map_or_else(String::new, |(p, _, _)| format!(" and {p}/tls")),
-        at.bind,
+        at.turn_bind,
         at.ports.0,
         at.ports.1,
         at.announce6
@@ -1581,7 +1586,11 @@ pub(crate) fn start_av(
     // Relayed candidates on this node's relay (checked: [relay] serves here).
     let own = match (&cfg.relay, a.relay) {
         (Some(r), true) => {
-            let bind = r.bind_ip();
+            let media_node = cfg
+                .cluster
+                .as_ref()
+                .is_some_and(crate::config::Cluster::is_media_node);
+            let bind = r.turn_ip(media_node);
             let at = if bind.is_unspecified() {
                 std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
             } else {

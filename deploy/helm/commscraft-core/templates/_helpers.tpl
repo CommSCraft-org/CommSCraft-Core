@@ -33,12 +33,6 @@ app.kubernetes.io/name: commscraft-core-media
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-
-{{/* The TURN port of media node j; its relay addresses are the next relay.portsPerNode ports. */}}
-{{- define "cs.mediaPort" -}}
-{{- add (int .root.Values.mediaNodes.nodePortBase) (mul .j (add (int .root.Values.relay.portsPerNode) 1)) -}}
-{{- end -}}
-
 {{/* SRV-SR-37: the node identity volume (one key per pod, or the shared secret). */}}
 {{- define "cs.clusterTls" -}}
 - name: cluster-tls
@@ -109,4 +103,113 @@ sip = "{{ $n.sip }}:5061"
 id = "{{ $media }}-{{ $j }}"
 address = "{{ $media }}-{{ $j }}.{{ $media }}.{{ $.Release.Namespace }}.svc:{{ $.Values.cluster.port }}"
 {{- end }}
+{{- end -}}
+
+{{/* The TURN port of relay slot j from base (the relay addresses are the next portsPerNode). */}}
+{{- define "cs.relayPort" -}}
+{{- add (int .base) (mul (int .j) (add (int .root.Values.relay.portsPerNode) 1)) -}}
+{{- end -}}
+
+{{/* [relay] as TOML: the pods <prefix>-0 … <prefix>-(count-1) from base, their ports by --node. */}}
+{{- define "cs.relayConfig" -}}
+{{- $base := int .base }}{{ $per := int .root.Values.relay.portsPerNode -}}
+[relay]
+secret_file = "/etc/commscraft-core/relay/relay.key"
+address_env = "HOST_IP"
+bind = "0.0.0.0"
+udp_port = {{ $base }}
+ports = [{{ add $base 1 }}, {{ add $base $per }}]
+deny = [{{- range $j, $d := .root.Values.relay.deny }}{{ if $j }}, {{ end }}"{{ $d }}"{{ end }}]
+{{ .root.Values.relay.settings }}
+{{- range $j := until (int .count) }}
+{{- $p := int (include "cs.relayPort" (dict "root" $.root "base" $base "j" $j)) }}
+[[relay.nodes]]
+id = "{{ $.prefix }}-{{ $j }}"
+udp_port = {{ $p }}
+ports = [{{ add $p 1 }}, {{ add $p $per }}]
+{{- end }}
+{{- end -}}
+
+{{/* NodePort Services of the relays <prefix>-0 …: UDP from the TURN port (from = 0) or only
+     the relay addresses (from = 1), on the IP of the Kubernetes node that runs the pod. */}}
+{{- define "cs.relayServices" -}}
+{{- $per := int .root.Values.relay.portsPerNode }}
+{{- range $j := until (int .count) }}
+{{- $p := int (include "cs.relayPort" (dict "root" $.root "base" $.base "j" $j)) }}
+---
+# Relay of {{ $.prefix }}-{{ $j }}: relay addresses {{ add $p 1 }} … {{ add $p $per }}, {{ if $.from }}TURN port {{ $p }} not published{{ else }}TURN on {{ $p }}{{ end }} (UDP),
+# on the IP of the Kubernetes node that runs the pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $.name }}-{{ $j }}
+  labels: {{- include "cs.labels" $.root | nindent 4 }}
+spec:
+  type: NodePort
+  externalTrafficPolicy: Local
+  selector:
+    statefulset.kubernetes.io/pod-name: {{ $.prefix }}-{{ $j }}
+  ports:
+    {{- range $k := untilStep (int $.from) (int (add $per 1)) 1 }}
+    - {name: u{{ add $p $k }}, protocol: UDP, port: {{ add $p $k }}, targetPort: {{ add $p $k }}, nodePort: {{ add $p $k }}}
+    {{- end }}
+{{- end }}
+{{- end -}}
+
+{{/* Pod hardening shared by front ends and media nodes (restricted-v2, SRV-SR-48). */}}
+{{- define "cs.podSecurity" -}}
+runAsNonRoot: true
+seccompProfile:
+  type: RuntimeDefault
+{{- with .Values.podSecurityContext }}
+{{ toYaml . }}
+{{- end }}
+{{- end -}}
+
+{{- define "cs.containerSecurity" -}}
+allowPrivilegeEscalation: false
+readOnlyRootFilesystem: true
+capabilities:
+  drop: [ALL]
+{{- end -}}
+
+{{/* HTTPS probes (the kubelet does not check the certificate); the answers say only live or
+     ready. Not ready while starting or draining. */}}
+{{- define "cs.probes" -}}
+startupProbe:
+  httpGet: {path: /livez, port: health, scheme: HTTPS}
+  periodSeconds: 2
+  failureThreshold: 60
+livenessProbe:
+  httpGet: {path: /livez, port: health, scheme: HTTPS}
+  periodSeconds: 10
+  failureThreshold: 3
+readinessProbe:
+  httpGet: {path: /readyz, port: health, scheme: HTTPS}
+  periodSeconds: 5
+  failureThreshold: 1
+{{- end -}}
+
+{{/* Spread over Kubernetes nodes and zones: selector (a define name) and whenUnsatisfiable. */}}
+{{- define "cs.spread" -}}
+- maxSkew: 1
+  topologyKey: kubernetes.io/hostname
+  whenUnsatisfiable: {{ .when }}
+  labelSelector:
+    matchLabels: {{- include .selector .root | nindent 6 }}
+- maxSkew: 1
+  topologyKey: topology.kubernetes.io/zone
+  whenUnsatisfiable: ScheduleAnyway
+  labelSelector:
+    matchLabels: {{- include .selector .root | nindent 6 }}
+{{- end -}}
+
+{{/* SRV-SR-48: DNS (CoreDNS) as egress rule. */}}
+{{- define "cs.dnsEgress" -}}
+- to:
+    - namespaceSelector: {{- toYaml .Values.networkPolicy.egress.dns.namespaceSelector | nindent 8 }}
+      podSelector: {{- toYaml .Values.networkPolicy.egress.dns.podSelector | nindent 8 }}
+  ports:
+    - {port: 53, protocol: UDP}
+    - {port: 53, protocol: TCP}
 {{- end -}}

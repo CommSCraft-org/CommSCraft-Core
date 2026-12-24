@@ -51,12 +51,7 @@ spec:
     matchLabels: {{- include "cs.selector" . | nindent 6 }}
   policyTypes: [Egress]
   egress:
-    - to:
-        - namespaceSelector: {{- toYaml .Values.networkPolicy.egress.dns.namespaceSelector | nindent 12 }}
-          podSelector: {{- toYaml .Values.networkPolicy.egress.dns.podSelector | nindent 12 }}
-      ports:
-        - {port: 53, protocol: UDP}
-        - {port: 53, protocol: TCP}
+    {{- include "cs.dnsEgress" . | nindent 4 }}
     # The cluster link to the other front ends and the media nodes.
     - to:
         - podSelector:

@@ -46,15 +46,18 @@ doc NetworkPolicy t-egress < "$OUT/extra.yaml" | grep -q 'cidr: 192.0.2.10/32' |
 helm template t "$CHART" --set networkPolicy.egress.enabled=false > "$OUT/off.yaml"
 [ -z "$(doc NetworkPolicy t-egress < "$OUT/off.yaml")" ] || fail "egress policy despite enabled=false"
 # Media nodes (SRV-SR-56): their own policies – in only the cluster port from the front ends,
-# the relay and the health probes; out only DNS and media; the front ends may reach them.
-helm template t "$CHART" --set relay.enabled=true --set mediaNodes.enabled=true > "$OUT/media.yaml"
+# the relay addresses and the health probes; out only DNS and media; the front ends may reach
+# them.
+MEDIA="--set relay.enabled=true --set mediaNodes.enabled=true"
+# shellcheck disable=SC2086
+helm template t "$CHART" $MEDIA --set cluster.heartbeat=3 > "$OUT/media.yaml"
 MI=$(doc NetworkPolicy t-media-ingress < "$OUT/media.yaml")
 [ -n "$MI" ] || fail "media: no ingress policy"
 echo "$MI" | grep -q '^              app.kubernetes.io/name: commscraft-core$' || fail "media: cluster port not limited to the front ends"
 echo "$MI" | grep -qE 'port: (5061|8443),' && fail "media: SIP or web open on a media node"
 echo "$MI" | grep -q 'port: 31001, endPort: 31099, protocol: UDP' || fail "media: relay addresses of node 0 missing"
 echo "$MI" | grep -q 'port: 31101, endPort: 31199, protocol: UDP' || fail "media: relay addresses of node 1 missing"
-# The media relays' TURN ports stay unpublished: only the MCU allocates there (no revocations).
+# The media relays' TURN ports stay unpublished (the server binds them to loopback too).
 echo "$MI" | grep -qE 'port: 31(0|1)00,' && fail "media: TURN port open"
 doc Service t-media-relay-0 < "$OUT/media.yaml" | grep -q 'port: 31000,' && fail "media: TURN port published"
 ME=$(doc NetworkPolicy t-media-egress < "$OUT/media.yaml")
@@ -64,22 +67,27 @@ echo "$ME" | grep -q 'port: 5070' && fail "media: a media node may open cluster 
 echo "$ME" | grep -qF -- '- "10.42.0.0/16"' || fail "media: denied network not excluded"
 doc NetworkPolicy t-egress < "$OUT/media.yaml" | grep -q '^              app.kubernetes.io/name: commscraft-core-media$' \
   || fail "media: front ends cannot reach the media nodes"
-MS=$(doc StatefulSet t-media < "$OUT/media.yaml")
-echo "$MS" | grep -qE 'kerberos|sip-tls' && fail "media: keytab or SIP key on a media node"
+doc StatefulSet t-media < "$OUT/media.yaml" | grep -qE 'kerberos|sip-tls' && fail "media: keytab or SIP key on a media node"
+MC=$(doc ConfigMap t-media-config < "$OUT/media.yaml")
+echo "$MC" | grep -q 'heartbeat = 3' || fail "media: heartbeat not the front ends'"
+echo "$MC" | grep -q 'fqdn = "sip.example.org"' || fail "media: [server] not taken from config"
 # Each StatefulSet restarts only for its own configuration.
-sum() { helm template t "$CHART" --set relay.enabled=true --set mediaNodes.enabled=true "$@" | awk '/^kind: StatefulSet/{k=1} k&&/^  name:/{n=$2} /checksum\/config/{print n, $2; k=0}'; }
-[ "$(sum | grep t-media)" = "$(sum --set-string 'config=[server]' | grep t-media)" ] || fail "media: a front-end change restarts the media nodes"
-[ "$(sum | grep -v t-media)" = "$(sum --set mediaNodes.maxLegs=30 | grep -v t-media)" ] || fail "media: a media change restarts the front ends"
-helm template t "$CHART" --set relay.enabled=true --set mediaNodes.enabled=true --set cluster.heartbeat=3 \
-  -s templates/media-config.yaml | grep -q 'heartbeat = 3' || fail "media: heartbeat not the front ends'"
+sums() { awk '/^kind: StatefulSet/{k=1} k&&/^  name:/{n=$2} /checksum\/config/{print n, $2; k=0}'; }
+BASE=$(sums < "$OUT/media.yaml")
+# shellcheck disable=SC2086
+FE=$(helm template t "$CHART" $MEDIA --set cluster.heartbeat=3 --set cluster.handOverPerSecond=7 | sums)
+# shellcheck disable=SC2086
+MN=$(helm template t "$CHART" $MEDIA --set cluster.heartbeat=3 --set mediaNodes.maxLegs=30 | sums)
+[ "$(echo "$BASE" | grep t-media)" = "$(echo "$MN" | grep t-media)" ] && fail "media: its own change does not restart it"
+[ "$(echo "$BASE" | grep -v t-media)" = "$(echo "$MN" | grep -v t-media)" ] || fail "media: a media change restarts the front ends"
+[ "$(echo "$BASE" | grep t-media)" = "$(echo "$FE" | grep t-media)" ] || fail "media: a front-end change restarts the media nodes"
+[ "$(echo "$BASE" | grep -v t-media)" = "$(echo "$FE" | grep -v t-media)" ] && fail "front ends: their own change does not restart them"
 # Combinations the chart refuses.
-for bad in "--set mediaNodes.enabled=true" \
-  "--set relay.enabled=true --set av.enabled=true --set mediaNodes.enabled=true" \
-  "--set relay.enabled=true --set mediaNodes.enabled=true --set cluster.identity=sharedSecret --set cluster.allowSharedKeys=true" \
-  "--set relay.enabled=true --set mediaNodes.enabled=true --set mediaNodes.replicas=30" \
-  "--set relay.enabled=true --set mediaNodes.enabled=true --set mediaNodes.nodePortBase=30200" \
-  "--set relay.enabled=true --set relay.portsPerNode=10 --set mediaNodes.enabled=true --set mediaNodes.maxLegs=5 --set mediaNodes.replicas=62"; do
+for bad in "--set relay.enabled=false" "--set av.enabled=true" \
+  "--set cluster.identity=sharedSecret --set cluster.allowSharedKeys=true" \
+  "--set mediaNodes.replicas=30" "--set mediaNodes.nodePortBase=30200" \
+  "--set relay.portsPerNode=10 --set mediaNodes.maxLegs=5 --set mediaNodes.replicas=62"; do
   # shellcheck disable=SC2086
-  helm template t "$CHART" $bad > /dev/null 2>&1 && fail "accepted: $bad"
+  helm template t "$CHART" $MEDIA $bad > /dev/null 2>&1 && fail "accepted: $bad"
 done
 echo "chart network boundaries ok"

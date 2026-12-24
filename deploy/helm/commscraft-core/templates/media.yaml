@@ -25,23 +25,8 @@ spec:
       enableServiceLinks: false
       # Media nodes apart: a Kubernetes node failure ends as few conferences' media as possible.
       topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: {{ .Values.mediaNodes.spread.whenUnsatisfiable }}
-          labelSelector:
-            matchLabels: {{- include "cs.mediaSelector" . | nindent 14 }}
-        - maxSkew: 1
-          topologyKey: topology.kubernetes.io/zone
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels: {{- include "cs.mediaSelector" . | nindent 14 }}
-      securityContext:
-        runAsNonRoot: true
-        seccompProfile:
-          type: RuntimeDefault
-        {{- with .Values.podSecurityContext }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+        {{- include "cs.spread" (dict "root" . "selector" "cs.mediaSelector" "when" .Values.mediaNodes.spread.whenUnsatisfiable) | nindent 8 }}
+      securityContext: {{- include "cs.podSecurity" . | nindent 8 }}
       containers:
         - name: media
           image: {{ include "cs.image" . }}
@@ -65,23 +50,8 @@ spec:
           ports:
             - {name: cluster, containerPort: {{ .Values.cluster.port }}}
             - {name: health, containerPort: {{ .Values.health.port }}}
-          startupProbe:
-            httpGet: {path: /livez, port: health, scheme: HTTPS}
-            periodSeconds: 2
-            failureThreshold: 60
-          livenessProbe:
-            httpGet: {path: /livez, port: health, scheme: HTTPS}
-            periodSeconds: 10
-            failureThreshold: 3
-          readinessProbe:
-            httpGet: {path: /readyz, port: health, scheme: HTTPS}
-            periodSeconds: 5
-            failureThreshold: 1
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
+          {{- include "cs.probes" . | nindent 10 }}
+          securityContext: {{- include "cs.containerSecurity" . | nindent 12 }}
           resources: {{- toYaml .Values.mediaNodes.resources | nindent 12 }}
           volumeMounts:
             - {name: config, mountPath: /etc/commscraft-core/config.toml, subPath: config.toml, readOnly: true}
@@ -113,27 +83,7 @@ spec:
   selector: {{- include "cs.mediaSelector" . | nindent 4 }}
   ports:
     - {name: cluster, port: {{ .Values.cluster.port }}, targetPort: cluster}
-{{- $per := int .Values.relay.portsPerNode }}
-{{- range $j := until (int .Values.mediaNodes.replicas) }}
-{{- $p := int (include "cs.mediaPort" (dict "root" $ "j" $j)) }}
----
-# Relay addresses of media node {{ $j }}: {{ add $p 1 }} … {{ add $p $per }} (UDP), on the IP of
-# the Kubernetes node that runs the pod. Its TURN port {{ $p }} is not published.
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $media }}-relay-{{ $j }}
-  labels: {{- include "cs.labels" $ | nindent 4 }}
-spec:
-  type: NodePort
-  externalTrafficPolicy: Local
-  selector:
-    statefulset.kubernetes.io/pod-name: {{ $media }}-{{ $j }}
-  ports:
-    {{- range $k := untilStep 1 (int (add $per 1)) 1 }}
-    - {name: u{{ add $p $k }}, protocol: UDP, port: {{ add $p $k }}, targetPort: {{ add $p $k }}, nodePort: {{ add $p $k }}}
-    {{- end }}
-{{- end }}
+{{- include "cs.relayServices" (dict "root" . "name" (printf "%s-relay" $media) "prefix" $media "base" .Values.mediaNodes.nodePortBase "count" .Values.mediaNodes.replicas "from" 1) }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
@@ -166,7 +116,7 @@ spec:
     - ports:
         - {port: {{ .Values.health.port }}, protocol: TCP}
         {{- range $j := until (int .Values.mediaNodes.replicas) }}
-        {{- $p := int (include "cs.mediaPort" (dict "root" $ "j" $j)) }}
+        {{- $p := int (include "cs.relayPort" (dict "root" $ "base" $.Values.mediaNodes.nodePortBase "j" $j)) }}
         - {port: {{ add $p 1 }}, endPort: {{ add $p (int $.Values.relay.portsPerNode) }}, protocol: UDP}
         {{- end }}
 {{- if .Values.networkPolicy.egress.enabled }}
@@ -182,12 +132,7 @@ spec:
     matchLabels: {{- include "cs.mediaSelector" . | nindent 6 }}
   policyTypes: [Egress]
   egress:
-    - to:
-        - namespaceSelector: {{- toYaml .Values.networkPolicy.egress.dns.namespaceSelector | nindent 12 }}
-          podSelector: {{- toYaml .Values.networkPolicy.egress.dns.podSelector | nindent 12 }}
-      ports:
-        - {port: 53, protocol: UDP}
-        - {port: 53, protocol: TCP}
+    {{- include "cs.dnsEgress" . | nindent 4 }}
     {{- include "cs.mediaEgress" . | nindent 4 }}
 {{- end }}
 {{- end }}

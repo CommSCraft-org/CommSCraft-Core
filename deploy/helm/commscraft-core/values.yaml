@@ -184,16 +184,10 @@ av:
   enabled: false
   maxLegs: 40
 
-# Media nodes of their own (SRV-SR-56): the A/V MCU in pods without SIP, store or keytab; the
-# front ends place the legs of their conferences there (a conference stays on one node) and run
-# no MCU themselves (av.enabled false). A lost media node ends its legs with a BYE carrying
-# Reason cause 503; the clients join the meeting's media again on another node. Needs the relay
-# (relay.enabled, the same key and portsPerNode): each media node runs a relay of its own for
-# its legs. Pod j uses nodePortBase + j × (portsPerNode + 1) as its TURN port, which is not
-# published (only the MCU allocates there, over loopback), and the next portsPerNode ports as
-# relay addresses. The range must not overlap the front ends' (relay.nodePortBase …), and stays
-# put when front ends are added. Front ends plus media nodes: at most 64.
-# Pods: <name>-media-0 … (name cut to 22).
+# Media nodes of their own (SRV-SR-56, deploy/README.md): the A/V MCU in pods <name>-media-N
+# without SIP, store or keytab; the front ends then run no MCU (av.enabled false). Needs the
+# relay; [server] and [media] come from config. Relay ports from nodePortBase, apart from the
+# front ends'.
 mediaNodes:
   enabled: false
   replicas: 2
@@ -202,17 +196,6 @@ mediaNodes:
   maxLegs: 40
   # Legs all front ends together place on the media nodes, at most.
   legs: 500
-  # [server] for the health probes: their certificate is the pod's own node certificate (no SIP
-  # is served, the SIP certificate and its key never reach a media node); and the same [media]
-  # settings as the front ends' (sfu, srtp_gcm, dtls_srtp, turn_rfc8656). No [store],
-  # [autodiscover], [admin] or keytab here.
-  config: |
-    [server]
-    fqdn = "sip.example.org"
-    listen = "127.0.0.1:5061"
-    certificate = "/etc/commscraft-core/cluster/tls.crt"
-    private_key = "/etc/commscraft-core/cluster/tls.key"
-    domains = ["example.org"]
   resources:
     requests: {cpu: "1", memory: 256Mi}
     limits: {memory: 1Gi}

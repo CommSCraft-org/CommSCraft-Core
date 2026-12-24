@@ -1255,6 +1255,8 @@ mod tests {
         let relay_ports = (base + 100, base + 199);
         let at = crate::relay::At {
             bind: "0.0.0.0".parse().unwrap(),
+            // As on a media node: the TURN port on loopback, the relay addresses on all.
+            turn_bind: "127.0.0.1".parse().unwrap(),
             announce: "192.0.2.61".parse().unwrap(),
             announce6: None,
             udp_port: udp,
