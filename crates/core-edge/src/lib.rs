@@ -404,8 +404,9 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
             if !rest.is_empty() || fingerprints.len() > MAX_CORE_KEYS {
                 return Err(Error::Body);
             }
-            let fingerprints = fingerprints.to_vec();
-            none(Frame::CoreKeys { fingerprints })
+            none(Frame::CoreKeys {
+                fingerprints: fingerprints.to_vec(),
+            })
         }
         k => Err(Error::Kind(k)),
     }

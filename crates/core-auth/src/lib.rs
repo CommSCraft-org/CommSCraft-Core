@@ -393,14 +393,15 @@ fn hex_lower(data: &[u8]) -> String {
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) || s.len() > 1024 {
+    let (pairs, rest) = s.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() || s.len() > 1024 {
         return None;
     }
-    s.as_bytes()
-        .chunks(2)
-        .map(|p| {
-            let hi = char::from(*p.first()?).to_digit(16)?;
-            let lo = char::from(*p.get(1)?).to_digit(16)?;
+    pairs
+        .iter()
+        .map(|[h, l]| {
+            let hi = char::from(*h).to_digit(16)?;
+            let lo = char::from(*l).to_digit(16)?;
             u8::try_from(hi * 16 + lo).ok()
         })
         .collect()

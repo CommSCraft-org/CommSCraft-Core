@@ -26,6 +26,13 @@ static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 /// could not be written (the node then reports not ready).
 static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
 static STATE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a failure; `true` for the first and then every 1000th (reported, not every one).
+fn once_in_1000(failures: &AtomicU64) -> bool {
+    failures
+        .fetch_add(1, Ordering::Relaxed)
+        .is_multiple_of(1000)
+}
 static FAILING: AtomicBool = AtomicBool::new(false);
 
 /// SRV-SR-45: the audit output's health.
@@ -93,10 +100,7 @@ fn emit(line: &str, w: &Writer) -> bool {
     } else {
         FAILING.store(true, Ordering::Relaxed);
         // Standard output is gone: tell standard error, once in 1000.
-        if WRITE_FAILURES
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(1000)
-        {
+        if once_in_1000(&WRITE_FAILURES) {
             let _ = writeln!(
                 std::io::stderr(),
                 "commscraft-core: audit lines cannot be written; the node reports not ready"
@@ -104,9 +108,7 @@ fn emit(line: &str, w: &Writer) -> bool {
         }
     }
     match &w.state {
-        Some(p) if !save(p, &w.chain.last()) => STATE_FAILURES
-            .fetch_add(1, Ordering::Relaxed)
-            .is_multiple_of(1000),
+        Some(p) if !save(p, &w.chain.last()) => once_in_1000(&STATE_FAILURES),
         _ => false,
     }
 }

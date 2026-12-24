@@ -15,9 +15,8 @@ Server either way.
 
 ## Building
 
-Rust 1.97 or newer: `rust-version` in `Cargo.toml` follows the Rust that Red Hat ships in UBI 10,
-which builds the container image. CI builds with exactly that version and with the current
-stable.
+The minimum Rust is `rust-version` in `Cargo.toml`: the Rust that Red Hat ships in UBI 10, which
+builds the container image. CI builds with that compiler and with the current stable.
 
 `cargo build --release` takes the client's crates from GitHub (pinned by tag in `Cargo.toml`, by
 commit in `Cargo.lock`). `tools/image.sh` builds the container image from `HEAD` with every Rust
