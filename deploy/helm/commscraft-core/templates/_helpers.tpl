@@ -34,14 +34,9 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 
-{{/* Relay ports of pod slot i (front ends 0 … n-1, then the media nodes): TURN, first, last. */}}
-{{- define "cs.relayPort" -}}
-{{- add (int .root.Values.relay.nodePortBase) (mul .slot (add (int .root.Values.relay.portsPerNode) 1)) -}}
-{{- end -}}
-
-{{/* How many pods take relay ports. */}}
-{{- define "cs.slots" -}}
-{{- add (len .Values.nodes) (ternary (int .Values.mediaNodes.replicas) 0 .Values.mediaNodes.enabled) -}}
+{{/* The TURN port of media node j; its relay addresses are the next relay.portsPerNode ports. */}}
+{{- define "cs.mediaPort" -}}
+{{- add (int .root.Values.mediaNodes.nodePortBase) (mul .j (add (int .root.Values.relay.portsPerNode) 1)) -}}
 {{- end -}}
 
 {{/* SRV-SR-37: the node identity volume (one key per pod, or the shared secret). */}}

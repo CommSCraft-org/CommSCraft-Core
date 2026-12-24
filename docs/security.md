@@ -539,16 +539,18 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - Answers to incoming connections are not affected.
     - Ingress, as before: the cluster port only from the pods.
     - Media nodes (`mediaNodes`) get policies of their own, narrower than the front ends':
-      in only the cluster port from the front ends, their relay ports (UDP) and the health
-      probes, never SIP or the web services; out only DNS and media (UDP) to clients under the
+      in only the cluster port from the front ends, their relay addresses (UDP, not the TURN
+      port) and the health probes, never SIP or the web services; out only DNS and media (UDP) to clients under the
       same denied networks. A media node opens no cluster link of its own.
     - `tools/check-chart.sh` checks the rendered chart in CI. It finds a missing egress
       policy, a default rule that names networks, media into denied networks, a lost operator
       rule, and a policy that is still there when switched off. For media nodes it finds a
-      cluster port open to more than the front ends, SIP or web open, relay ports overlapping
-      the front ends', egress beyond DNS and media, front ends that cannot reach them, and a
-      keytab mounted there; it also checks that the chart refuses media nodes without the
-      relay, beside a front end's own MCU, with shared node keys, or past the NodePort range.
+      cluster port open to more than the front ends, SIP or web open, a published TURN port,
+      missing relay addresses, egress beyond DNS and media, front ends that cannot reach them,
+      a keytab or the SIP key mounted there, a configuration change that restarts the other
+      StatefulSet, and a heartbeat other than the front ends'; it also checks that the chart
+      refuses media nodes without the relay, beside a front end's own MCU, with shared node
+      keys, past the NodePort range, overlapping the front ends' ports, or past 64 nodes.
   - **Scans** (`supply-chain` workflow: pull requests that touch the lock files, the
     deployment or the image build, every push to `main`, and weekly):
     - the image is built from the committed sources (`tools/image.sh`, vendored, offline,
@@ -748,10 +750,13 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     re-INVITE gets 503 and its dialog the BYE. The media node
     releases the legs of a front end whose link went.
   - Kubernetes (Helm `mediaNodes`): a StatefulSet of its own with roles `media` and `relay`
-    only – no SIP listener, no store, no keytab, nothing kept across restarts. Each pod has
-    its own node key (`cluster.identity csi`, SRV-SR-37; shared keys are refused) and its own
-    relay for its legs, on NodePorts after the front ends'. The front ends then run no MCU
-    themselves. Network policies as in SRV-SR-48.
+    only – no SIP listener and no SIP key (the health probes use the pod's node certificate),
+    no store, no keytab, nothing kept across restarts. Each pod has its own node key
+    (`cluster.identity csi`, SRV-SR-37; shared keys are refused) and its own relay for its
+    legs, on a NodePort range of its own that does not overlap the front ends'. The relay's
+    TURN port is not published: only the MCU allocates there over loopback, so no client
+    token is taken where no revocations arrive (SRV-SR-34). The front ends then run no MCU
+    themselves; heartbeat and `down_after` are theirs. Network policies as in SRV-SR-48.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only

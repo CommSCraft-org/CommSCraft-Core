@@ -18,7 +18,8 @@ spec:
     metadata:
       labels: {{- include "cs.mediaSelector" . | nindent 8 }}
       annotations:
-        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        # Only the media nodes' own configuration: a front-end change does not restart them.
+        checksum/config: {{ include (print $.Template.BasePath "/media-config.yaml") . | sha256sum }}
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -84,8 +85,6 @@ spec:
           resources: {{- toYaml .Values.mediaNodes.resources | nindent 12 }}
           volumeMounts:
             - {name: config, mountPath: /etc/commscraft-core/config.toml, subPath: config.toml, readOnly: true}
-            # Only for the health probes' TLS; the media node serves no SIP.
-            - {name: sip-tls, mountPath: /etc/commscraft-core/tls, readOnly: true}
             - {name: cluster-tls, mountPath: /etc/commscraft-core/cluster, readOnly: true}
             - {name: relay-key, mountPath: /etc/commscraft-core/relay, readOnly: true}
             - {name: state, mountPath: /var/lib/commscraft-core}
@@ -93,8 +92,6 @@ spec:
       volumes:
         - name: config
           configMap: {name: {{ $media }}-config}
-        - name: sip-tls
-          secret: {secretName: {{ .Values.secrets.sipTls }}, defaultMode: 0440}
         {{- include "cs.clusterTls" . | nindent 8 }}
         - name: relay-key
           secret: {secretName: {{ .Values.relay.secret }}, defaultMode: 0440}
@@ -118,10 +115,10 @@ spec:
     - {name: cluster, port: {{ .Values.cluster.port }}, targetPort: cluster}
 {{- $per := int .Values.relay.portsPerNode }}
 {{- range $j := until (int .Values.mediaNodes.replicas) }}
-{{- $p := int (include "cs.relayPort" (dict "root" $ "slot" (add (len $.Values.nodes) $j))) }}
+{{- $p := int (include "cs.mediaPort" (dict "root" $ "j" $j)) }}
 ---
-# Relay of media node {{ $j }}: TURN on {{ $p }}, relay addresses {{ add $p 1 }} … {{ add $p $per }}
-# (UDP), on the IP of the Kubernetes node that runs the pod.
+# Relay addresses of media node {{ $j }}: {{ add $p 1 }} … {{ add $p $per }} (UDP), on the IP of
+# the Kubernetes node that runs the pod. Its TURN port {{ $p }} is not published.
 apiVersion: v1
 kind: Service
 metadata:
@@ -133,7 +130,7 @@ spec:
   selector:
     statefulset.kubernetes.io/pod-name: {{ $media }}-{{ $j }}
   ports:
-    {{- range $k := until (int (add $per 1)) }}
+    {{- range $k := untilStep 1 (int (add $per 1)) 1 }}
     - {name: u{{ add $p $k }}, protocol: UDP, port: {{ add $p $k }}, targetPort: {{ add $p $k }}, nodePort: {{ add $p $k }}}
     {{- end }}
 {{- end }}
@@ -149,8 +146,8 @@ spec:
     matchLabels: {{- include "cs.mediaSelector" . | nindent 6 }}
 {{- if .Values.networkPolicy.enabled }}
 ---
-# Into a media node: the cluster port from the front ends only, the relay (UDP) and the health
-# probes. No SIP, no web.
+# Into a media node: the cluster port from the front ends only, the relay addresses (UDP, not
+# the TURN port) and the health probes. No SIP, no web.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -168,8 +165,10 @@ spec:
         - {port: {{ .Values.cluster.port }}, protocol: TCP}
     - ports:
         - {port: {{ .Values.health.port }}, protocol: TCP}
-        {{- $first := int (include "cs.relayPort" (dict "root" . "slot" (len .Values.nodes))) }}
-        - {port: {{ $first }}, endPort: {{ add (int (include "cs.relayPort" (dict "root" . "slot" (int (include "cs.slots" .))))) -1 }}, protocol: UDP}
+        {{- range $j := until (int .Values.mediaNodes.replicas) }}
+        {{- $p := int (include "cs.mediaPort" (dict "root" $ "j" $j)) }}
+        - {port: {{ add $p 1 }}, endPort: {{ add $p (int $.Values.relay.portsPerNode) }}, protocol: UDP}
+        {{- end }}
 {{- if .Values.networkPolicy.egress.enabled }}
 ---
 # SRV-SR-48: a media node opens no connections but DNS and media (UDP) to clients.

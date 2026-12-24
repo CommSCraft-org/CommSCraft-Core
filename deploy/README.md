@@ -234,6 +234,9 @@ iptables -t nat -I POSTROUTING 1 -s <pod CIDR> ! -d <pod CIDR> -p udp \
   --sport <nodePortBase>:<last relay NodePort> -j SNAT --to-source <node IP>
 ```
 
+With media nodes, add the same rule for their range (`mediaNodes.nodePortBase` to its last
+relay address).
+
 The relay pods have no host network: this rule is the only node change, the network policy
 still applies to them.
 
@@ -393,13 +396,21 @@ and the persistent data lives in the database anyway. Mount paths moved from
 StatefulSet of its own, `<release>-media-0 …` (release name cut to 22 characters), with the
 roles `media` and `relay` only. The front ends place their conferences' legs there; a
 conference stays on one media node, and its first leg goes to the least loaded one.
-- Needs `relay.enabled` and `cluster.identity: csi`; `av.enabled` stays off.
-- Each media node has a relay of its own for its legs, on the NodePorts after the front
-  ends' (slot `len(nodes) + j`). `nodePortBase + (nodes + replicas) × (portsPerNode + 1)` must
-  fit the NodePort range, and `maxLegs × 2` the relay ports of one pod.
-- `mediaNodes.config` holds `[server]` (only for the health probes' certificate; the SIP
-  certificate is mounted, SIP is not served) and the same `[media]` settings as the front
-  ends'. No database, keytab or admin CA reaches these pods.
+- Needs `relay.enabled` and `cluster.identity: csi`; `av.enabled` stays off. Front ends and
+  media nodes together: at most 64.
+- Each media node has a relay of its own for its legs. Media node j uses
+  `mediaNodes.nodePortBase + j × (relay.portsPerNode + 1)` as its TURN port and the next
+  `portsPerNode` ports as relay addresses. The range must fit the NodePort range and not
+  overlap the front ends' (`relay.nodePortBase …`); it does not move when front ends are added.
+  `maxLegs × 2` must fit the relay addresses of one pod.
+- The media relays' TURN ports are not published (no Service port, no ingress rule): only the
+  MCU allocates there, over loopback. Clients' relay tokens are never taken on a media node,
+  which gets no revocations.
+- `mediaNodes.config` holds `[server]` (for the health probes only: their certificate is the
+  pod's own node certificate, SIP is not served) and the same `[media]` settings as the front
+  ends'. No SIP key, database, keytab or admin CA reaches these pods. The heartbeat and
+  `downAfter` are the front ends'.
+- Each StatefulSet restarts only when its own configuration changes (`checksum/config`).
 - Network policies of their own: in only the cluster port from the front ends, the relay
   ports and the health probes; out only DNS and media.
 - When a media node is lost, the front ends end its legs with a BYE carrying
