@@ -400,14 +400,13 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
             some(Frame::Refuse { conn, error })
         }
         12 => {
-            if body.len() % 48 != 0 || body.len() > 48 * MAX_CORE_KEYS {
+            let (fingerprints, rest) = body.as_chunks::<48>();
+            if !rest.is_empty() || fingerprints.len() > MAX_CORE_KEYS {
                 return Err(Error::Body);
             }
-            let fingerprints = body
-                .chunks_exact(48)
-                .filter_map(|k| <[u8; 48]>::try_from(k).ok())
-                .collect();
-            none(Frame::CoreKeys { fingerprints })
+            none(Frame::CoreKeys {
+                fingerprints: fingerprints.to_vec(),
+            })
         }
         k => Err(Error::Kind(k)),
     }

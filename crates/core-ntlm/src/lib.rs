@@ -101,31 +101,21 @@ fn utf16le(s: &str) -> Vec<u8> {
 }
 
 fn from_utf16le(b: &[u8]) -> Option<String> {
-    if b.len() % 2 != 0 {
+    let (units, rest) = b.as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    let units: Vec<u16> = b
-        .chunks_exact(2)
-        .map(|c| {
-            u16::from_le_bytes([
-                c.first().copied().unwrap_or(0),
-                c.get(1).copied().unwrap_or(0),
-            ])
-        })
-        .collect();
-    String::from_utf16(&units).ok()
+    char::decode_utf16(units.iter().map(|c| u16::from_le_bytes(*c)))
+        .collect::<Result<String, _>>()
+        .ok()
 }
 
 fn u16_at(b: &[u8], at: usize) -> Option<u16> {
-    let s = b.get(at..at.checked_add(2)?)?;
-    Some(u16::from_le_bytes([*s.first()?, *s.get(1)?]))
+    Some(u16::from_le_bytes(*b.get(at..)?.first_chunk::<2>()?))
 }
 
 fn u32_at(b: &[u8], at: usize) -> Option<u32> {
-    let s = b.get(at..at.checked_add(4)?)?;
-    let mut a = [0u8; 4];
-    a.copy_from_slice(s);
-    Some(u32::from_le_bytes(a))
+    Some(u32::from_le_bytes(*b.get(at..)?.first_chunk::<4>()?))
 }
 
 /// A `Len, MaxLen, Offset` field; the bytes and the offset (for the payload-start check).
