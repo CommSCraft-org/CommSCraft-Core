@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-56 media nodes of their own, focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-56 media nodes of their own, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -529,7 +529,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 - **SRV-SR-48** Deployment network boundaries and the supply chain.
   - **Egress** (Helm chart, `networkPolicy.egress`, on by default): the pods may connect only to:
     - DNS (CoreDNS);
-    - the cluster port of the other pods;
+    - the cluster port of the other pods and of the media nodes (SRV-SR-56);
     - with the relay or the A/V MCU: UDP to clients, never into `relay.deny`,
       `networkPolicy.egress.mediaDeny` (link-local and cloud metadata addresses by default);
     - what the operator lists: the database, LDAP and the Kerberos KDC, the identity
@@ -538,9 +538,14 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     Anything else is refused.
     - Answers to incoming connections are not affected.
     - Ingress, as before: the cluster port only from the pods.
+    - Media nodes (`mediaNodes`) get policies of their own, narrower than the front ends':
+      in only the cluster port from the front ends, their relay addresses (UDP) and the health
+      probes, never SIP or the web services; out only DNS and media (UDP) under the same
+      denied networks. A media node opens no cluster link of its own.
     - `tools/check-chart.sh` checks the rendered chart in CI. It finds a missing egress
       policy, a default rule that names networks, media into denied networks, a lost operator
-      rule, and a policy that is still there when switched off.
+      rule, and a policy that is still there when switched off; for media nodes see
+      `security-tests.md` (SRV-SR-48).
   - **Scans** (`supply-chain` workflow: pull requests that touch the lock files, the
     deployment or the image build, every push to `main`, and weekly):
     - the image is built from the committed sources (`tools/image.sh`, vendored, offline,
@@ -739,6 +744,17 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     in again and lands on another node. A dial-in still waiting gets 503; a waiting
     re-INVITE gets 503 and its dialog the BYE. The media node
     releases the legs of a front end whose link went.
+  - Kubernetes (Helm `mediaNodes`): a StatefulSet of its own with roles `media` and `relay`
+    only – no SIP listener and no SIP key (the health probes use the pod's node certificate),
+    no store, no keytab, nothing kept across restarts. Each pod has its own node key
+    (`cluster.identity csi`, SRV-SR-37; shared keys are refused) and its own relay for its
+    legs, on a NodePort range of its own that does not overlap the front ends'. The front
+    ends then run no MCU themselves; heartbeat and `down_after` are theirs. Network policies
+    as in SRV-SR-48.
+  - On every media node the relay's TURN port listens on loopback only: just its MCU
+    allocates there, so no client token is taken where no revocations arrive (SRV-SR-34).
+    The relay addresses stay reachable. A relayed MCU needs two relay ports per leg
+    (`av.max_legs`), checked at start.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only

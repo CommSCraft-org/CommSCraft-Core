@@ -25,24 +25,9 @@ spec:
       # Front ends evenly across Kubernetes nodes (and zones, where labelled): a node failure
       # takes down as few front ends as possible.
       topologySpreadConstraints:
-        - maxSkew: 1
-          topologyKey: kubernetes.io/hostname
-          whenUnsatisfiable: {{ .Values.spread.whenUnsatisfiable }}
-          labelSelector:
-            matchLabels: {{- include "cs.selector" . | nindent 14 }}
-        - maxSkew: 1
-          topologyKey: topology.kubernetes.io/zone
-          whenUnsatisfiable: ScheduleAnyway
-          labelSelector:
-            matchLabels: {{- include "cs.selector" . | nindent 14 }}
+        {{- include "cs.spread" (dict "root" . "selector" "cs.selector" "when" .Values.spread.whenUnsatisfiable) | nindent 8 }}
       terminationGracePeriodSeconds: {{ add .Values.cluster.drainSeconds 30 }}
-      securityContext:
-        runAsNonRoot: true
-        seccompProfile:
-          type: RuntimeDefault
-        {{- with .Values.podSecurityContext }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
+      securityContext: {{- include "cs.podSecurity" . | nindent 8 }}
       containers:
         - name: server
           image: {{ include "cs.image" . }}
@@ -76,25 +61,8 @@ spec:
             - {name: cluster, containerPort: {{ .Values.cluster.port }}}
             - {name: web, containerPort: {{ .Values.webService.targetPort }}}
             - {name: health, containerPort: {{ .Values.health.port }}}
-          # HTTPS probes (the kubelet does not check the certificate); the answers say only
-          # live or ready. Not ready while starting or draining.
-          startupProbe:
-            httpGet: {path: /livez, port: health, scheme: HTTPS}
-            periodSeconds: 2
-            failureThreshold: 60
-          livenessProbe:
-            httpGet: {path: /livez, port: health, scheme: HTTPS}
-            periodSeconds: 10
-            failureThreshold: 3
-          readinessProbe:
-            httpGet: {path: /readyz, port: health, scheme: HTTPS}
-            periodSeconds: 5
-            failureThreshold: 1
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
+          {{- include "cs.probes" . | nindent 10 }}
+          securityContext: {{- include "cs.containerSecurity" . | nindent 12 }}
           resources: {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
             - {name: config, mountPath: /etc/commscraft-core/config.toml, subPath: config.toml, readOnly: true}
@@ -123,31 +91,7 @@ spec:
           configMap: {name: {{ $name }}-config}
         - name: sip-tls
           secret: {secretName: {{ .Values.secrets.sipTls }}, defaultMode: 0440}
-        - name: cluster-tls
-          {{- if eq .Values.cluster.identity "csi" }}
-          # SRV-SR-37: a key of this pod only, made on its Kubernetes node and kept in memory;
-          # the certificate names the pod (the node id) for server and client use.
-          csi:
-            driver: csi.cert-manager.io
-            readOnly: true
-            volumeAttributes:
-              csi.cert-manager.io/issuer-name: {{ .Values.cluster.csi.issuerName | quote }}
-              csi.cert-manager.io/issuer-kind: {{ .Values.cluster.csi.issuerKind | quote }}
-              csi.cert-manager.io/issuer-group: {{ .Values.cluster.csi.issuerGroup | quote }}
-              csi.cert-manager.io/common-name: "${POD_NAME}"
-              csi.cert-manager.io/dns-names: "${POD_NAME}"
-              csi.cert-manager.io/key-algorithm: ECDSA
-              csi.cert-manager.io/key-size: "384"
-              csi.cert-manager.io/key-encoding: PKCS8
-              csi.cert-manager.io/key-usages: "digital signature,server auth,client auth"
-              csi.cert-manager.io/duration: {{ .Values.cluster.csi.duration | quote }}
-              csi.cert-manager.io/renew-before: {{ .Values.cluster.csi.renewBefore | quote }}
-              {{- with .Values.podSecurityContext.runAsGroup }}
-              csi.cert-manager.io/fs-group: {{ . | quote }}
-              {{- end }}
-          {{- else }}
-          secret: {secretName: {{ .Values.secrets.clusterTls }}, defaultMode: 0440}
-          {{- end }}
+        {{- include "cs.clusterTls" . | nindent 8 }}
         - name: kerberos
           secret: {secretName: {{ .Values.secrets.kerberos }}, defaultMode: 0440}
         {{- if .Values.secrets.dbCa }}

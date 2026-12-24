@@ -183,3 +183,24 @@ relay:
 av:
   enabled: false
   maxLegs: 40
+
+# Media nodes of their own (SRV-SR-56, deploy/README.md): the A/V MCU in pods <name>-media-N
+# without SIP, store or keytab; the front ends then run no MCU (av.enabled false). Needs the
+# relay; [server] and [media] come from config. Relay ports from nodePortBase, apart from the
+# front ends'.
+mediaNodes:
+  enabled: false
+  replicas: 2
+  nodePortBase: 31000
+  # Legs per media node, at most (two relay ports each: maxLegs × 2 ≤ relay.portsPerNode).
+  maxLegs: 40
+  # Legs all front ends together place on the media nodes, at most.
+  legs: 500
+  resources:
+    requests: {cpu: "1", memory: 256Mi}
+    limits: {memory: 1Gi}
+  podDisruptionBudget:
+    maxUnavailable: 1
+  # Spread like the front ends; ScheduleAnyway, as media nodes may outnumber Kubernetes nodes.
+  spread:
+    whenUnsatisfiable: ScheduleAnyway

@@ -460,6 +460,17 @@ impl Relay {
         self.bind.unwrap_or_else(|| self.ip())
     }
 
+    /// Where the TURN port listens. On a media node only its own A/V MCU allocates there,
+    /// so it listens on loopback: clients' relay tokens are never taken where no revocations
+    /// arrive (SRV-SR-34, SRV-SR-56). The relay addresses stay on `bind_ip`.
+    pub fn turn_ip(&self, media_node: bool) -> std::net::IpAddr {
+        if media_node {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        } else {
+            self.bind_ip()
+        }
+    }
+
     /// This node's values and the address from the environment.
     fn resolve(
         &mut self,
@@ -1608,6 +1619,15 @@ impl Config {
             a.check()?;
             if a.relay && !self.relay.as_ref().is_some_and(|r| r.serve) {
                 return Err("av.relay needs [relay] with serve = true on this node".into());
+            }
+            // Every relayed leg takes two relay ports of this node's relay.
+            if let Some(r) = self.relay.as_ref().filter(|_| a.relay) {
+                let (lo, hi) = r.ports;
+                if usize::from(hi.saturating_sub(lo)) + 1 < a.max_legs.saturating_mul(2) {
+                    return Err(
+                        "av.relay: relay.ports needs two ports per leg (av.max_legs)".into(),
+                    );
+                }
             }
             if let (Some((lo, hi)), Some(r)) = (a.ports, &self.relay) {
                 if lo <= r.ports.1 && r.ports.0 <= hi {
@@ -2884,6 +2904,26 @@ sdes = false
             "{GOOD}\n{r}[av]\naddress = \"192.0.2.50\"\nrelay = true\n"
         ))
         .is_ok());
+        // Relayed legs take two relay ports each: 10 ports carry 5 legs, not 6.
+        let small = "[relay]\nsecret_file = \"/etc/c/relay.key\"\naddress = \"192.0.2.50\"\nports = [50000, 50009]\n";
+        let legs = |n: usize| {
+            Config::parse(&format!(
+                "{GOOD}\n{small}[av]\naddress = \"192.0.2.50\"\nrelay = true\nmax_legs = {n}\n"
+            ))
+        };
+        assert!(legs(5).is_ok());
+        assert!(legs(6).is_err());
+        // On a media node the TURN port listens on loopback only (its MCU allocates there),
+        // the relay addresses stay where they were; elsewhere TURN and relay addresses agree.
+        let relay = Config::parse(&format!("{GOOD}\n{r}"))
+            .unwrap()
+            .relay
+            .unwrap();
+        assert_eq!(relay.turn_ip(false), relay.bind_ip());
+        assert_eq!(
+            relay.turn_ip(true),
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
         assert!(Config::parse(&format!(
             "{GOOD}\n{r}[av]\naddress = \"192.0.2.50\"\nports = [50500, 51500]\n"
         ))

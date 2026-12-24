@@ -217,7 +217,8 @@ The A/V MCU (SRV-SR-26) mixes the audio of a conference on the organizer's node.
 the node's media address turns it on; open the UDP port range of `[av].ports` (two ports per
 leg) or set `relay = true` so clients reach it through the node's relay (`[relay]` with
 `serve`). In Kubernetes the chart does the latter (`av.enabled`, needs `relay.enabled`):
-pod IPs are not reachable from outside, every leg takes two relay ports of its pod.
+pod IPs are not reachable from outside, every leg takes two relay ports of its pod. With
+media nodes of their own (below, `mediaNodes`) the front ends run no MCU themselves.
 Audit `conference-audio`; metrics `commscraft_av_legs`, `commscraft_av_joined`,
 `commscraft_av_ended`, `commscraft_av_media_failed`.
 
@@ -232,6 +233,9 @@ relay ports' source port and the node's address:
 iptables -t nat -I POSTROUTING 1 -s <pod CIDR> ! -d <pod CIDR> -p udp \
   --sport <nodePortBase>:<last relay NodePort> -j SNAT --to-source <node IP>
 ```
+
+With media nodes, add the same rule for their range (`mediaNodes.nodePortBase` to its last
+relay address).
 
 The relay pods have no host network: this rule is the only node change, the network policy
 still applies to them.
@@ -379,6 +383,38 @@ per entry of `nodes`, the pod name is the node id (`--node $(POD_NAME)` picks it
 configuration the chart generates). Each node gets its own SIP service (LoadBalancer or
 NodePort) for the address in its redirects; Autodiscover and the web services sit behind one
 service (OpenShift: passthrough route).
+
+**Upgrading a release from before the rename to CommSCraft Core.** The pods' selector now
+carries `app.kubernetes.io/name: commscraft-core`, and a StatefulSet's selector cannot be
+changed: `helm upgrade` from the former chart fails. Uninstall the release and install it
+again with the same name. The state volumes (`state-<release>-N`) stay and are taken again,
+and the persistent data lives in the database anyway. Mount paths moved from
+`/etc/commscraft-server` to `/etc/commscraft-core`: change them in `config`.
+
+**Media nodes in Kubernetes** (`mediaNodes.enabled`, SRV-SR-56). The A/V MCU runs in a
+StatefulSet of its own, `<release>-media-0 …` (release name cut to 22 characters), with the
+roles `media` and `relay` only. The front ends place their conferences' legs there; a
+conference stays on one media node, and its first leg goes to the least loaded one.
+- Needs `relay.enabled` and `cluster.identity: csi`; `av.enabled` stays off. Front ends and
+  media nodes together: at most 64.
+- Each media node has a relay of its own for its legs. Media node j uses
+  `mediaNodes.nodePortBase + j × (relay.portsPerNode + 1)` as its TURN port and the next
+  `portsPerNode` ports as relay addresses. The range must fit the NodePort range and not
+  overlap the front ends' (`relay.nodePortBase …`); it does not move when front ends are added.
+  `maxLegs × 2` must fit the relay addresses of one pod.
+- A media node's TURN port listens on loopback only (the server does so on every media node,
+  not only in Kubernetes) and is not published: only its MCU allocates there. Clients' relay
+  tokens are never taken on a media node, which gets no revocations.
+- `[server]` (fqdn, domains; for the health probes, with the pod's node certificate) and
+  `[media]` are taken from `config`; heartbeat and `downAfter` are the front ends'. No SIP key,
+  database, keytab or admin CA reaches these pods.
+- Each StatefulSet restarts only when its own configuration changes (`checksum/config`).
+- Network policies of their own: in only the cluster port from the front ends, the relay
+  ports and the health probes; out only DNS and media.
+- When a media node is lost, the front ends end its legs with a BYE carrying
+  `Reason: SIP;cause=503`, and the clients join again on another node. Draining a
+  Kubernetes node therefore drops the media of its conferences for a moment; keep
+  `mediaNodes.podDisruptionBudget.maxUnavailable` at 1.
 
 **Node identities in Kubernetes** (`cluster.identity`):
 - **`csi`** (default) gives every pod a private key of its own through the

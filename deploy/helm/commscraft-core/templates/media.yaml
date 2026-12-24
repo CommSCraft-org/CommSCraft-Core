@@ -1,0 +1,139 @@
+{{- if .Values.mediaNodes.enabled }}
+{{- $media := include "cs.media" . -}}
+# Media nodes of their own (SRV-SR-56): the A/V MCU and its relay, no SIP, store or keytab.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $media }}
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ $media }}
+  replicas: {{ int .Values.mediaNodes.replicas }}
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels: {{- include "cs.mediaSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "cs.mediaSelector" . | nindent 8 }}
+      annotations:
+        # Only the media nodes' own configuration: a front-end change does not restart them.
+        checksum/config: {{ include (print $.Template.BasePath "/media-config.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Media nodes apart: a Kubernetes node failure ends as few conferences' media as possible.
+      topologySpreadConstraints:
+        {{- include "cs.spread" (dict "root" . "selector" "cs.mediaSelector" "when" .Values.mediaNodes.spread.whenUnsatisfiable) | nindent 8 }}
+      securityContext: {{- include "cs.podSecurity" . | nindent 8 }}
+      containers:
+        - name: media
+          image: {{ include "cs.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["/etc/commscraft-core/config.toml", "--node", "$(POD_NAME)"]
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            # The relay announces the Kubernetes node's IP (its NodePorts answer there).
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            # The MCU's host candidates (reachable inside the cluster only).
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+          ports:
+            - {name: cluster, containerPort: {{ .Values.cluster.port }}}
+            - {name: health, containerPort: {{ .Values.health.port }}}
+          {{- include "cs.probes" . | nindent 10 }}
+          securityContext: {{- include "cs.containerSecurity" . | nindent 12 }}
+          resources: {{- toYaml .Values.mediaNodes.resources | nindent 12 }}
+          volumeMounts:
+            - {name: config, mountPath: /etc/commscraft-core/config.toml, subPath: config.toml, readOnly: true}
+            - {name: cluster-tls, mountPath: /etc/commscraft-core/cluster, readOnly: true}
+            - {name: relay-key, mountPath: /etc/commscraft-core/relay, readOnly: true}
+            - {name: state, mountPath: /var/lib/commscraft-core}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: config
+          configMap: {name: {{ $media }}-config}
+        {{- include "cs.clusterTls" . | nindent 8 }}
+        - name: relay-key
+          secret: {secretName: {{ .Values.relay.secret }}, defaultMode: 0440}
+        # A media node keeps nothing across restarts.
+        - name: state
+          emptyDir: {sizeLimit: 64Mi}
+        - name: tmp
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+---
+# Stable names for the front ends' links; not-ready pods stay listed.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $media }}
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {{- include "cs.mediaSelector" . | nindent 4 }}
+  ports:
+    - {name: cluster, port: {{ .Values.cluster.port }}, targetPort: cluster}
+{{- include "cs.relayServices" (dict "root" . "name" (printf "%s-relay" $media) "prefix" $media "base" .Values.mediaNodes.nodePortBase "count" .Values.mediaNodes.replicas "from" 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $media }}
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: {{ .Values.mediaNodes.podDisruptionBudget.maxUnavailable }}
+  selector:
+    matchLabels: {{- include "cs.mediaSelector" . | nindent 6 }}
+{{- if .Values.networkPolicy.enabled }}
+---
+# Into a media node: the cluster port from the front ends only, the relay addresses (UDP, not
+# the TURN port) and the health probes. No SIP, no web.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $media }}-ingress
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "cs.mediaSelector" . | nindent 6 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {{- include "cs.selector" . | nindent 14 }}
+      ports:
+        - {port: {{ .Values.cluster.port }}, protocol: TCP}
+    - ports:
+        - {port: {{ .Values.health.port }}, protocol: TCP}
+        {{- range $j := until (int .Values.mediaNodes.replicas) }}
+        {{- $p := int (include "cs.relayPort" (dict "root" $ "base" $.Values.mediaNodes.nodePortBase "j" $j)) }}
+        - {port: {{ add $p 1 }}, endPort: {{ add $p (int $.Values.relay.portsPerNode) }}, protocol: UDP}
+        {{- end }}
+{{- if .Values.networkPolicy.egress.enabled }}
+---
+# SRV-SR-48: a media node opens no connections but DNS and media (UDP) to clients.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $media }}-egress
+  labels: {{- include "cs.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels: {{- include "cs.mediaSelector" . | nindent 6 }}
+  policyTypes: [Egress]
+  egress:
+    {{- include "cs.dnsEgress" . | nindent 4 }}
+    {{- include "cs.mediaEgress" . | nindent 4 }}
+{{- end }}
+{{- end }}
+{{- end }}
