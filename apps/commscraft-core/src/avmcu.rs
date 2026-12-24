@@ -18,7 +18,7 @@ use commscraft_rtp::feedback;
 use commscraft_sdp as sdp;
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The CNAME of our RTCP (RFC 3550 §6.5.1: unique per source; the MCU is one).
@@ -41,6 +41,82 @@ pub enum Report {
     /// The SSRC a forwarding unit's leg sends its audio under (from its first authenticated
     /// packet; again when it changes): the roster's `src-id`.
     Source(u64, u32),
+    /// A join answered with [`Answer::Later`] has its relayed candidates (or gave up waiting):
+    /// its answer is ready ([`AvMedia::complete`]).
+    Gathered(u64),
+}
+
+/// A leg whose answer waits for its relayed candidates.
+struct Prepared {
+    media: CallMedia,
+    video: Option<(CallMedia, commscraft_call_media::InitialAllocates)>,
+    /// Allocations on the own relay are under way: the answer waits for their candidates.
+    waits: bool,
+}
+
+impl Prepared {
+    fn waits(&self) -> bool {
+        self.waits
+    }
+
+    /// Whether the candidates are in; moves the allocations on while not.
+    fn gathered(&mut self, now: u64) -> bool {
+        let audio = self.media.gathered(now);
+        let video = self.video.as_ref().is_none_or(|(v, _)| v.gathered(now));
+        if !(audio && video) {
+            self.media.poll(now);
+            if let Some((v, _)) = self.video.as_mut() {
+                v.poll(now);
+            }
+        }
+        audio && video
+    }
+}
+
+/// The gather thread: polls the legs waiting for their relayed candidates, each until it has
+/// them or `GATHER_WAIT` is over, and hands them back. No join waits on anyone's thread: the
+/// relay may run on the same runtime with a single worker (a pod's CPU limit).
+fn gather_thread(
+    rx: mpsc::Receiver<(u64, Prepared)>,
+    done: mpsc::Sender<(u64, Prepared)>,
+    report: Arc<dyn Fn(Report) + Send + Sync>,
+) {
+    let mut waiting: Vec<(u64, Prepared, Instant)> = Vec::new();
+    loop {
+        let next = if waiting.is_empty() {
+            rx.recv().ok()
+        } else {
+            match rx.try_recv() {
+                Ok(p) => Some(p),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        };
+        match next {
+            Some((leg, p)) => waiting.push((leg, p, Instant::now() + GATHER_WAIT)),
+            None if waiting.is_empty() => return,
+            None => {}
+        }
+        let now = now_ms();
+        let mut i = 0;
+        while i < waiting.len() {
+            let ready = waiting
+                .get_mut(i)
+                .is_some_and(|(_, p, until)| p.gathered(now) || Instant::now() >= *until);
+            if ready {
+                let (leg, p, _) = waiting.swap_remove(i);
+                if done.send((leg, p)).is_err() {
+                    return;
+                }
+                report(Report::Gathered(leg));
+            } else {
+                i += 1;
+            }
+        }
+        if !waiting.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 enum Cmd {
@@ -92,6 +168,12 @@ pub struct Av {
     gcm: bool,
     /// DTLS-SRTP on the legs (SRV-SR-51).
     dtls: bool,
+    /// Joins waiting for their relayed candidates: the conference and the offer.
+    gathering: HashMap<u64, (String, Vec<u8>)>,
+    to_gather: mpsc::Sender<(u64, Prepared)>,
+    gathered: mpsc::Receiver<(u64, Prepared)>,
+    /// Gathered legs not yet completed.
+    ready: HashMap<u64, Prepared>,
 }
 
 /// What the MCU sends: VGA at 30 fps, one base layer (what the CommSCraft client sends; the
@@ -165,13 +247,21 @@ impl Av {
         ports: Option<(u16, u16)>,
         relay: Option<OwnRelay>,
         sfu: bool,
-        report: impl Fn(Report) + Send + 'static,
+        report: impl Fn(Report) + Send + Sync + 'static,
     ) -> Result<Self, String> {
+        let report: Arc<dyn Fn(Report) + Send + Sync> = Arc::new(report);
         let (tx, rx) = mpsc::channel();
+        let media_report = report.clone();
         std::thread::Builder::new()
             .name("avmcu".into())
-            .spawn(move || media_thread(rx, report))
+            .spawn(move || media_thread(rx, |r| media_report(r)))
             .map_err(|e| format!("avmcu: thread: {e}"))?;
+        let (to_gather, gather_rx) = mpsc::channel();
+        let (done_tx, gathered) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("avmcu-gather".into())
+            .spawn(move || gather_thread(gather_rx, done_tx, report))
+            .map_err(|e| format!("avmcu: gather thread: {e}"))?;
         Ok(Self {
             address,
             ports,
@@ -182,6 +272,10 @@ impl Av {
             sfu,
             gcm: false,
             dtls: false,
+            gathering: HashMap::new(),
+            to_gather,
+            gathered,
+            ready: HashMap::new(),
         })
     }
 
@@ -204,7 +298,29 @@ impl Av {
 
 impl AvMedia for Av {
     fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
-        self.join_now(leg, conference, offer).map(Answer::Now)
+        let now = now_ms();
+        let p = self.prepare(leg, offer, now)?;
+        if !p.waits() {
+            return self.finish(leg, conference, offer, p, now).map(Answer::Now);
+        }
+        // The relayed candidates belong in the answer: gathered on the gather thread, the
+        // answer follows with Report::Gathered.
+        self.to_gather.send((leg, p)).map_err(|_| 503u16)?;
+        self.gathering
+            .insert(leg, (conference.to_string(), offer.to_vec()));
+        Ok(Answer::Later)
+    }
+
+    fn complete(&mut self, leg: u64) -> Option<Result<String, u16>> {
+        while let Ok((l, p)) = self.gathered.try_recv() {
+            // Legs that left meanwhile are dropped with their sockets.
+            if self.gathering.contains_key(&l) {
+                self.ready.insert(l, p);
+            }
+        }
+        let p = self.ready.remove(&leg)?;
+        let (conference, offer) = self.gathering.remove(&leg)?;
+        Some(self.finish(leg, &conference, &offer, p, now_ms()))
     }
 
     fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<Answer, u16> {
@@ -212,6 +328,8 @@ impl AvMedia for Av {
     }
 
     fn leave(&mut self, leg: u64) {
+        self.gathering.remove(&leg);
+        self.ready.remove(&leg);
         self.locals.remove(&leg);
         self.videos.remove(&leg);
         let _ = self.tx.send(Cmd::Leave(leg));
@@ -223,9 +341,16 @@ impl AvMedia for Av {
 }
 
 impl Av {
-    /// A new leg: the SDP answer at once, or the status to refuse with.
+    /// A new leg without relayed candidates (tests): the SDP answer at once.
+    #[cfg(test)]
     pub fn join_now(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<String, u16> {
         let now = now_ms();
+        let p = self.prepare(leg, offer, now)?;
+        self.finish(leg, conference, offer, p, now)
+    }
+
+    /// A new leg's media: sockets, keys and the first allocations on the own relay.
+    fn prepare(&mut self, leg: u64, offer: &[u8], now: u64) -> Result<Prepared, u16> {
         // One relay identity per stream (the relay's per-user limit counts them apart).
         let relay_for = |stream: &str| {
             self.relay.as_ref().and_then(|r| {
@@ -283,38 +408,32 @@ impl Av {
             let _ = v.enable_dtls();
         }
         let video_first = video.as_mut().map(|(_, f)| std::mem::take(f));
-        if !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty()) {
-            // The relayed candidates belong in the answer: wait (bounded) for the local relay.
-            // The relay runs on the same tokio runtime, possibly with one worker (a pod's CPU
-            // limit): the wait must not hold that worker, or the relay never answers in time.
+        let gathers = !first.is_empty() || video_first.as_ref().is_some_and(|f| !f.is_empty());
+        if gathers {
             media.send_initial(first);
             if let (Some((v, _)), Some(f)) = (video.as_mut(), video_first) {
                 v.send_initial(f);
             }
-            let mut wait = || {
-                let until = Instant::now() + GATHER_WAIT;
-                loop {
-                    let now = now_ms();
-                    let audio_done = media.gathered(now);
-                    let video_done = video.as_mut().is_none_or(|(v, _)| v.gathered(now));
-                    if (audio_done && video_done) || Instant::now() >= until {
-                        break;
-                    }
-                    media.poll(now);
-                    if let Some((v, _)) = video.as_mut() {
-                        v.poll(now);
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            };
-            let multi = tokio::runtime::Handle::try_current()
-                .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-            if multi {
-                tokio::task::block_in_place(wait);
-            } else {
-                wait();
-            }
         }
+        Ok(Prepared {
+            media,
+            video,
+            waits: gathers,
+        })
+    }
+
+    /// The answer for a prepared leg; the leg joins its conference.
+    fn finish(
+        &mut self,
+        leg: u64,
+        conference: &str,
+        offer: &[u8],
+        p: Prepared,
+        now: u64,
+    ) -> Result<String, u16> {
+        let Prepared {
+            mut media, video, ..
+        } = p;
         let mut local = media.local_description();
         // SRV-SR-55: SFrame (draft-ietf-avtcore-rtp-sframe-03 §6) only with the forwarding
         // unit: the MCU cannot mix what it cannot decrypt.
@@ -1156,7 +1275,7 @@ mod tests {
             .iter()
             .filter_map(|r| match r {
                 Report::Source(leg, _) => Some(*leg),
-                Report::Failed(_) => None,
+                Report::Failed(_) | Report::Gathered(_) => None,
             })
             .collect();
         assert!(sources.contains(&1) && sources.contains(&2) && !sources.contains(&3));
@@ -1274,13 +1393,28 @@ mod tests {
             rfc8656: true,
         };
         let range = (base + 10, base + 19);
-        // On the only worker, as the core task does (no spawn_blocking): the relay task needs
-        // that worker to answer.
+        // On the only worker, as the core task does: the join must not hold it, or the relay
+        // task never answers. The join answers later; the gather thread reports when.
         let answer = tokio::spawn(async move {
-            let mut av = Av::start(ip, Some(range), Some(own), false, |_| {}).unwrap();
+            let (gathered_tx, mut gathered) = tokio::sync::mpsc::unbounded_channel();
+            let mut av = Av::start(ip, Some(range), Some(own), false, move |r| {
+                if let Report::Gathered(leg) = r {
+                    let _ = gathered_tx.send(leg);
+                }
+            })
+            .unwrap();
             let (c, _) = CallMedia::prepare(ip, None, now_ms()).unwrap();
             let offer = sdp::offer(&c.local_description(), sdp::Encryption::Required);
-            let answer = av.join_now(1, "conf", offer.as_bytes()).unwrap();
+            assert_eq!(av.join(1, "conf", offer.as_bytes()), Ok(Answer::Later));
+            // Nothing before the report.
+            assert_eq!(av.complete(1), None);
+            let leg = tokio::time::timeout(Duration::from_secs(5), gathered.recv())
+                .await
+                .unwrap();
+            assert_eq!(leg, Some(1));
+            let answer = av.complete(1).unwrap().unwrap();
+            // Taken once.
+            assert_eq!(av.complete(1), None);
             av.leave(1);
             answer
         })

@@ -221,12 +221,8 @@ async fn lost(
         "media node {id} lost ({reason}), {} leg(s) ended",
         legs.len()
     ));
-    for leg in legs {
-        if core.send(ToCore::AvLost(leg)).await.is_err() {
-            return false;
-        }
-    }
-    true
+    // All at once: the core sends one roster per conference, not one per leg.
+    legs.is_empty() || core.send(ToCore::AvLost(legs)).await.is_ok()
 }
 
 /// Writes the link's frames and a heartbeat every `cfg.heartbeat` (`endpoints`: the legs it
@@ -383,10 +379,10 @@ struct Worker<M: AvMedia> {
 }
 
 /// The answer frame: 200 with the SDP, else the MCU's status (500 for what a status cannot
-/// be, and for an answer that comes later: the MCU here answers at once).
-fn answer(leg: u64, r: Result<Answer, u16>) -> Msg {
+/// be).
+fn answer(leg: u64, r: Result<String, u16>) -> Msg {
     let (status, sdp) = match r {
-        Ok(Answer::Now(sdp)) if !sdp.is_empty() && sdp.len() <= MAX_SDP => (200, sdp.into_bytes()),
+        Ok(sdp) if !sdp.is_empty() && sdp.len() <= MAX_SDP => (200, sdp.into_bytes()),
         Err(code) if (300..700).contains(&code) => (code, Vec::new()),
         _ => (500, Vec::new()),
     };
@@ -466,6 +462,16 @@ impl<M: AvMedia> Worker<M> {
                     self.to_link(link, Msg::AvSource { leg, ssrc });
                 }
             }
+            // A join's relayed candidates are in: its answer goes to the front end now.
+            Work::Report(Report::Gathered(local)) => {
+                if let (Some((link, leg)), Some(r)) = (self.theirs(local), self.av.complete(local))
+                {
+                    if r.is_err() {
+                        self.release(link, leg);
+                    }
+                    self.to_link(link, answer(leg, r));
+                }
+            }
         }
         self.count();
     }
@@ -491,17 +497,26 @@ impl<M: AvMedia> Worker<M> {
                 // Conferences of different front ends never meet.
                 let front_end = self.links.get(&link).map_or("", |(f, _)| f.as_str());
                 let key = format!("{front_end}/{conference}");
-                let r = self.av.join(local, &key, &offer.0);
-                if matches!(r, Ok(Answer::Now(_))) {
-                    self.ours.insert((link, leg), local);
-                } else if r.is_ok() {
-                    self.av.leave(local);
+                match self.av.join(local, &key, &offer.0) {
+                    Ok(Answer::Now(sdp)) => {
+                        self.ours.insert((link, leg), local);
+                        self.to_link(link, answer(leg, Ok(sdp)));
+                    }
+                    // The answer follows with Report::Gathered; the leg counts already.
+                    Ok(Answer::Later) => {
+                        self.ours.insert((link, leg), local);
+                    }
+                    Err(code) => self.to_link(link, answer(leg, Err(code))),
                 }
-                self.to_link(link, answer(leg, r));
             }
             Msg::AvReoffer { leg, offer } => {
                 let r = match self.ours.get(&(link, leg)).copied() {
-                    Some(local) => self.av.reoffer(local, &offer.0),
+                    // This MCU answers re-offers at once (same key, same candidates).
+                    Some(local) => match self.av.reoffer(local, &offer.0) {
+                        Ok(Answer::Now(sdp)) => Ok(sdp),
+                        Ok(Answer::Later) => Err(500),
+                        Err(code) => Err(code),
+                    },
                     None => Err(481),
                 };
                 self.to_link(link, answer(leg, r));
@@ -686,7 +701,20 @@ mod tests {
             if offer.starts_with(b"bad") {
                 return Err(488);
             }
+            // As the MCU with its own relay: the answer once the candidates are in.
+            if offer.starts_with(b"later") {
+                return Ok(Answer::Later);
+            }
             Ok(Answer::Now(format!("v=0\r\na=x-leg:{leg}\r\n")))
+        }
+        fn complete(&mut self, leg: u64) -> Option<Result<String, u16>> {
+            self.0.lock().unwrap().push(format!("complete {leg}"));
+            // Even legs fail at the end (their offer could not be answered after all).
+            Some(if leg % 2 == 0 {
+                Err(488)
+            } else {
+                Ok("v=0\r\na=x-late\r\n".into())
+            })
         }
         fn reoffer(&mut self, leg: u64, _: &[u8]) -> Result<Answer, u16> {
             self.0.lock().unwrap().push(format!("reoffer {leg}"));
@@ -788,6 +816,44 @@ mod tests {
         let log = fake.0.lock().unwrap().clone();
         assert!(log.contains(&"leave 1".to_string()) && log.contains(&"leave 4".to_string()));
         assert_eq!(legs.load(Ordering::Relaxed), 0);
+    }
+
+    /// A join the MCU answers later (its relayed candidates): the leg counts at once, the
+    /// answer goes to the front end with the report; a failed one releases the leg.
+    #[test]
+    fn a_later_answer_follows_the_gathered_report() {
+        let fake = Fake::default();
+        let legs = Arc::new(AtomicU64::new(0));
+        let mut w = Worker::new(fake.clone(), 3, legs.clone());
+        let (a_tx, mut a) = mpsc::channel(16);
+        w.on(Work::Open(1, "fe01".into(), a_tx));
+        w.on(Work::Frame(1, join(7, "c", b"later")));
+        assert!(a.try_recv().is_err(), "no answer before the report");
+        assert_eq!(legs.load(Ordering::Relaxed), 1);
+        w.on(Work::Report(Report::Gathered(1)));
+        let Msg::AvAnswer {
+            leg,
+            status: code,
+            sdp,
+        } = a.try_recv().unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((leg, code), (7, 200));
+        assert!(sdp.0.ends_with(b"a=x-late\r\n"));
+        assert_eq!(legs.load(Ordering::Relaxed), 1);
+        // The second leg (MCU leg 2) fails at the end: 488, released.
+        w.on(Work::Frame(1, join(8, "c", b"later")));
+        w.on(Work::Report(Report::Gathered(2)));
+        assert_eq!(status(a.try_recv().unwrap()), (8, 488));
+        assert_eq!(legs.load(Ordering::Relaxed), 1);
+        assert!(fake.0.lock().unwrap().contains(&"leave 2".to_string()));
+        // A report for a leg that left meanwhile answers nobody.
+        w.on(Work::Frame(1, join(9, "c", b"later")));
+        w.on(Work::Frame(1, Msg::AvLeave { leg: 9 }));
+        w.on(Work::Report(Report::Gathered(3)));
+        assert!(a.try_recv().is_err());
+        assert_eq!(legs.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -934,7 +1000,7 @@ mod tests {
         let _ = node.await;
         // The accepted connection lives in its own task: it ends when the peer goes silent.
         match next(&mut core).await {
-            ToCore::AvLost(1) => {}
+            ToCore::AvLost(legs) if legs == [1] => {}
             _ => panic!("leg 1 not ended"),
         }
         assert_eq!(av.join(3, "c", b"v=0"), Err(503));

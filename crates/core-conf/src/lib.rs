@@ -2347,54 +2347,80 @@ impl Conferencing {
     /// After an endpoint of `aor` went: the user leaves when nothing of it is left; the
     /// others learn it; an empty conference starts its idle time.
     fn after_change(&mut self, k: &Key, aor: &str, now: u64, rng: &mut dyn Random) -> Vec<Out> {
+        self.after_changes(k, &[aor], now, rng)
+    }
+
+    /// [`Self::after_change`] for several users of one conference at once: members left with
+    /// nothing are removed, then one partial roster carries them all.
+    pub(crate) fn after_changes(
+        &mut self,
+        k: &Key,
+        aors: &[&str],
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Out> {
         let Some(c) = self.conferences.get_mut(k) else {
             return Vec::new();
         };
-        let gone = c.members.get(aor).is_some_and(Member::is_empty);
-        if gone {
-            c.members.remove(aor);
-            if c.members.is_empty() {
-                c.empty_since = Some(now);
+        for aor in aors {
+            if c.members.get(*aor).is_some_and(Member::is_empty) {
+                c.members.remove(*aor);
+                if c.members.is_empty() {
+                    c.empty_since = Some(now);
+                }
             }
         }
-        self.user_changed(k, aor, rng)
+        self.users_changed(k, aors, rng)
     }
 
     /// A partial roster with user `aor` (full, or deleted when gone) to every subscriber
     /// (RFC 4575 §3.7; [MS-CONFIM] §4.1.1 steps 5–6, pp. 31–33).
     fn user_changed(&mut self, k: &Key, aor: &str, rng: &mut dyn Random) -> Vec<Out> {
+        self.users_changed(k, &[aor], rng)
+    }
+
+    /// [`Self::user_changed`] for several users: one partial roster with all of them (RFC 4575
+    /// §3.7 lets a partial notification carry any number of `user` elements).
+    fn users_changed(&mut self, k: &Key, aors: &[&str], rng: &mut dyn Random) -> Vec<Out> {
         let mut out = self.ds_sync(k, rng);
-        out.extend(self.roster_changed(k, aor, rng));
+        out.extend(self.roster_changed(k, aors, rng));
         out
     }
 
-    fn roster_changed(&mut self, k: &Key, aor: &str, rng: &mut dyn Random) -> Vec<Out> {
+    fn roster_changed(&mut self, k: &Key, aors: &[&str], rng: &mut dyn Random) -> Vec<Out> {
         let Some(c) = self.conferences.get_mut(k) else {
             return Vec::new();
         };
         c.version = c.version.saturating_add(1);
-        let user = match c.members.get(aor) {
-            Some(m) => user_xml(aor, m),
-            None => format!("<user entity=\"{}\" state=\"deleted\"/>", escape(aor)),
-        };
+        let users: String = aors
+            .iter()
+            .map(|aor| match c.members.get(*aor) {
+                Some(m) => user_xml(aor, m),
+                None => format!("<user entity=\"{}\" state=\"deleted\"/>", escape(aor)),
+            })
+            .collect();
         let doc = format!(
-            "{}state=\"partial\" version=\"{}\"><users state=\"partial\">{user}</users></conference-info>",
+            "{}state=\"partial\" version=\"{}\"><users state=\"partial\">{users}</users></conference-info>",
             roster_root(&c.focus_uri()),
             c.version
         );
         let focus = c.focus_uri();
-        // A user in the lobby sees only itself ([MS-CONFBAS] §3.4.4.2, p. 95).
-        let own = c
-            .members
-            .get(aor)
-            .filter(|m| m.lobby)
-            .map(|_| lobby_roster(c, aor));
+        // A user in the lobby sees only itself ([MS-CONFBAS] §3.4.4.2, p. 95), and only when
+        // it is one of the changed users.
+        let own: HashMap<&str, String> = aors
+            .iter()
+            .filter(|aor| c.members.get(**aor).is_some_and(|m| m.lobby))
+            .map(|aor| (*aor, lobby_roster(c, aor)))
+            .collect();
         let mut out = Vec::new();
         for (subscriber, m) in c.members.iter_mut() {
-            let d = match (&own, m.lobby) {
-                (_, false) => doc.clone(),
-                (Some(own), true) if subscriber == aor => own.clone(),
-                _ => continue,
+            let d = if m.lobby {
+                match own.get(subscriber.as_str()) {
+                    Some(own) => own.clone(),
+                    None => continue,
+                }
+            } else {
+                doc.clone()
             };
             for s in &mut m.subs {
                 out.push(notify(
