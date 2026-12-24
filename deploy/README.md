@@ -381,6 +381,14 @@ configuration the chart generates). Each node gets its own SIP service (LoadBala
 NodePort) for the address in its redirects; Autodiscover and the web services sit behind one
 service (OpenShift: passthrough route).
 
+**Upgrading a release from before the rename to CommSCraft Core.** The pods' selector now
+carries `app.kubernetes.io/name: commscraft-core`, and a StatefulSet's selector cannot be
+changed: `helm upgrade` from the former chart fails. Uninstall the release and install it
+again with the same name. The state volumes (`state-<release>-N`) stay and are taken again,
+and the persistent data lives in the database anyway. Mount paths moved from
+`/etc/commscraft-server` to `/etc/commscraft-core`: change them in `config` (and
+`mediaNodes.config`).
+
 **Media nodes in Kubernetes** (`mediaNodes.enabled`, SRV-SR-56). The A/V MCU runs in a
 StatefulSet of its own, `<release>-media-0 …` (release name cut to 22 characters), with the
 roles `media` and `relay` only. The front ends place their conferences' legs there; a
