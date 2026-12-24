@@ -1,5 +1,6 @@
 //! Media nodes (plan §19, SRV-SR-56): the A/V MCU on nodes of its own, reached by the front
-//! ends over the cluster link (mutual TLS with the cluster CA, protocol version 5).
+//! ends over the cluster link (mutual TLS with the cluster CA, protocol version 5; the application
+//! sharing MCU's legs from version 6).
 //!
 //! - A front end dials every media node of `[[cluster.media]]`; the TLS server name is the
 //!   media node's id. [`RemoteAv`] stands for the MCU in the front end's core: a conference's
@@ -33,6 +34,9 @@ use tokio::sync::mpsc;
 
 /// The protocol version that brought the A/V messages: a link below it is refused.
 const AV_VERSION: u16 = 5;
+/// The protocol version that brought the application sharing MCU's legs: a link below it
+/// gets none (503, fail closed).
+const AS_VERSION: u16 = 6;
 /// Frames queued for one link at most (a full queue refuses the offer with 503).
 const LINK_QUEUE: usize = 4096;
 /// Work queued for a media node's MCU at most.
@@ -47,6 +51,8 @@ struct NodeLink {
     tx: Option<mpsc::Sender<Msg>>,
     /// Legs the node reports in its heartbeat (all front ends).
     reported: u32,
+    /// The link's protocol version.
+    version: u16,
 }
 
 /// A leg on a media node.
@@ -111,19 +117,39 @@ pub struct RemoteAv {
     placement: Arc<Mutex<Placement>>,
 }
 
-impl AvMedia for RemoteAv {
-    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
+impl RemoteAv {
+    /// A dial-in to the media node of `conference`: `screen` to its application sharing MCU
+    /// (only over a link of [`AS_VERSION`]).
+    fn place(
+        &mut self,
+        leg: u64,
+        conference: &str,
+        offer: &[u8],
+        screen: bool,
+    ) -> Result<Answer, u16> {
         if offer.len() > MAX_SDP {
             return Err(488);
         }
         let mut p = self.placement.lock().map_err(|_| 503u16)?;
         let (node, tx) = p.pick(conference).ok_or(503u16)?;
-        tx.try_send(Msg::AvJoin {
-            leg,
-            conference: conference.to_string(),
-            offer: Sdp(offer.to_vec()),
-        })
-        .map_err(|_| 503u16)?;
+        let (conference_s, offer) = (conference.to_string(), Sdp(offer.to_vec()));
+        let m = if screen {
+            if p.nodes.get(node).is_none_or(|l| l.version < AS_VERSION) {
+                return Err(503);
+            }
+            Msg::AsJoin {
+                leg,
+                conference: conference_s,
+                offer,
+            }
+        } else {
+            Msg::AvJoin {
+                leg,
+                conference: conference_s,
+                offer,
+            }
+        };
+        tx.try_send(m).map_err(|_| 503u16)?;
         p.legs.insert(
             leg,
             Placed {
@@ -133,6 +159,16 @@ impl AvMedia for RemoteAv {
             },
         );
         Ok(Answer::Later)
+    }
+}
+
+impl AvMedia for RemoteAv {
+    fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
+        self.place(leg, conference, offer, false)
+    }
+
+    fn join_screen(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16> {
+        self.place(leg, conference, offer, true)
     }
 
     fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<Answer, u16> {
@@ -290,6 +326,7 @@ async fn to_media_node<S: AsyncRead + AsyncWrite + Unpin>(
     if let Ok(mut p) = placement.lock() {
         if let Some(l) = p.nodes.get_mut(node) {
             l.tx = Some(tx);
+            l.version = version;
         }
     }
     audit::info(&format!("media node {id} connected (protocol {version})"));
@@ -478,6 +515,36 @@ impl<M: AvMedia> Worker<M> {
         self.count();
     }
 
+    /// A dial-in from the front end on `link` (`screen`: to the application sharing MCU).
+    fn join(&mut self, link: u64, leg: u64, conference: &str, offer: &[u8], screen: bool) {
+        // The same leg again replaces the old one.
+        self.release(link, leg);
+        if self.ours.len() >= self.max_legs {
+            self.to_link(link, answer(leg, Err(503)));
+            return;
+        }
+        let local = self.next;
+        self.next = self.next.wrapping_add(1).max(1);
+        // Conferences of different front ends never meet.
+        let front_end = self.links.get(&link).map_or("", |(f, _)| f.as_str());
+        let key = format!("{front_end}/{conference}");
+        let joined = if screen {
+            self.av.join_screen(local, &key, offer)
+        } else {
+            self.av.join(local, &key, offer)
+        };
+        match joined {
+            Err(code) => self.to_link(link, answer(leg, Err(code))),
+            // A later answer follows with Work::Gathered; the leg counts already.
+            Ok(a) => {
+                self.ours.insert((link, leg), local);
+                if let Answer::Now(sdp) = a {
+                    self.to_link(link, answer(leg, Ok(sdp)));
+                }
+            }
+        }
+    }
+
     fn frame(&mut self, link: u64, m: Msg) {
         if !self.links.contains_key(&link) {
             return;
@@ -487,29 +554,12 @@ impl<M: AvMedia> Worker<M> {
                 leg,
                 conference,
                 offer,
-            } => {
-                // The same leg again replaces the old one.
-                self.release(link, leg);
-                if self.ours.len() >= self.max_legs {
-                    self.to_link(link, answer(leg, Err(503)));
-                    return;
-                }
-                let local = self.next;
-                self.next = self.next.wrapping_add(1).max(1);
-                // Conferences of different front ends never meet.
-                let front_end = self.links.get(&link).map_or("", |(f, _)| f.as_str());
-                let key = format!("{front_end}/{conference}");
-                match self.av.join(local, &key, &offer.0) {
-                    Err(code) => self.to_link(link, answer(leg, Err(code))),
-                    // A later answer follows with Work::Gathered; the leg counts already.
-                    Ok(a) => {
-                        self.ours.insert((link, leg), local);
-                        if let Answer::Now(sdp) = a {
-                            self.to_link(link, answer(leg, Ok(sdp)));
-                        }
-                    }
-                }
-            }
+            } => self.join(link, leg, &conference, &offer.0, false),
+            Msg::AsJoin {
+                leg,
+                conference,
+                offer,
+            } => self.join(link, leg, &conference, &offer.0, true),
             Msg::AvReoffer { leg, offer } => {
                 let r = match self.ours.get(&(link, leg)).copied() {
                     // This MCU answers re-offers at once (same key, same candidates).
@@ -528,7 +578,7 @@ impl<M: AvMedia> Worker<M> {
                     self.av.set_heard(local, heard);
                 }
             }
-            // The session lets only the four above through.
+            // The session lets only the five above through.
             _ => {}
         }
     }
@@ -665,6 +715,7 @@ async fn from_front_end<S: AsyncRead + AsyncWrite + Unpin>(
             match m {
                 Msg::Heartbeat { .. } => {}
                 m @ (Msg::AvJoin { .. }
+                | Msg::AsJoin { .. }
                 | Msg::AvReoffer { .. }
                 | Msg::AvLeave { .. }
                 | Msg::AvHeard { .. }) => {
@@ -712,6 +763,13 @@ mod tests {
                 return Ok(Answer::Later);
             }
             Ok(Answer::Now(format!("v=0\r\na=x-leg:{leg}\r\n")))
+        }
+        fn join_screen(&mut self, leg: u64, conference: &str, _: &[u8]) -> Result<Answer, u16> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("screen {leg} {conference}"));
+            Ok(Answer::Now(format!("v=0\r\na=x-screen:{leg}\r\n")))
         }
         fn complete(&mut self, leg: u64) -> Option<Result<String, u16>> {
             self.0.lock().unwrap().push(format!("complete {leg}"));
@@ -824,6 +882,46 @@ mod tests {
         assert_eq!(legs.load(Ordering::Relaxed), 0);
     }
 
+    /// A sharing leg goes to the media node's application sharing MCU, apart per front end
+    /// like an A/V leg; the front end sends it only over a link of protocol version 6.
+    #[test]
+    fn sharing_legs_go_to_the_sharing_mcu_of_a_new_enough_node() {
+        let fake = Fake::default();
+        let mut w = Worker::new(fake.clone(), 3, Arc::new(AtomicU64::new(0)));
+        let (a_tx, mut a) = mpsc::channel(16);
+        w.on(Work::Open(1, "fe01".into(), a_tx));
+        w.on(Work::Frame(
+            1,
+            Msg::AsJoin {
+                leg: 5,
+                conference: "c".into(),
+                offer: Sdp(b"v=0".to_vec()),
+            },
+        ));
+        assert_eq!(status(a.try_recv().unwrap()), (5, 200));
+        assert_eq!(*fake.0.lock().unwrap(), vec!["screen 1 fe01/c"]);
+        // The front end's side: a v5 node gets no sharing leg (503), a v6 node does.
+        let (tx, mut rx) = mpsc::channel(16);
+        let placement = Arc::new(Mutex::new(Placement {
+            nodes: vec![NodeLink {
+                tx: Some(tx),
+                reported: 0,
+                version: AV_VERSION,
+            }],
+            ..Placement::default()
+        }));
+        let mut remote = RemoteAv {
+            placement: placement.clone(),
+        };
+        assert_eq!(remote.join_screen(1, "c", b"v=0").err(), Some(503));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(remote.join(2, "c", b"v=0"), Ok(Answer::Later));
+        assert!(matches!(rx.try_recv().unwrap(), Msg::AvJoin { leg: 2, .. }));
+        placement.lock().unwrap().nodes[0].version = AS_VERSION;
+        assert_eq!(remote.join_screen(3, "c", b"v=0"), Ok(Answer::Later));
+        assert!(matches!(rx.try_recv().unwrap(), Msg::AsJoin { leg: 3, .. }));
+    }
+
     /// A join the MCU answers later (its relayed candidates): the leg counts at once, the
     /// answer goes to the front end with the report; a failed one releases the leg.
     #[test]
@@ -870,6 +968,7 @@ mod tests {
                 .map(|_| NodeLink {
                     tx: Some(tx.clone()),
                     reported: 0,
+                    version: proto::VERSION_MAX,
                 })
                 .collect(),
             ..Placement::default()

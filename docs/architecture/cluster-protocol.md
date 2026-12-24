@@ -4,7 +4,7 @@ Status: P0 draft, 2026-12-15 (**inference**: own protocol, not in any public spe
 The sections after "As built" are the original draft; the code (`crates/core-cluster/src/proto.rs`)
 is the reference.
 
-## As built (version 5, 2026-12-24)
+## As built (version 6, 2026-12-24)
 
 Own binary encoding (no Protocol Buffers): `u32` length, one type byte, fields; strings `u16`
 length (at most 4096, no control characters), texts `u32` length. An unknown type, a bad
@@ -29,8 +29,9 @@ field or trailing bytes close the link.
 | 18 | `AvHeard { leg, heard }` | 5 | front end → media node | whether the leg's audio is mixed (mute) |
 | 19 | `AvFailed { leg }` | 5 | media node → front end | the leg's media failed |
 | 20 | `AvSource { leg, ssrc }` | 5 | media node → front end | the SSRC of the leg's audio (roster `src-id`) |
+| 21 | `AsJoin { leg, conference, offer }` | 6 | front end → media node | a new leg of the application sharing MCU (video-based screen sharing, SRV-SR-57); answered, re-offered and ended with the A/V messages |
 
-The A/V messages run only on the link between a front end and a media node, which needs version 5 at least. Front ends do not exchange them: one there closes the link. Legs are numbered by the front end and belong to the link. An SDP is at most 64 KiB of UTF-8 and never logged.
+The A/V messages run only on the link between a front end and a media node, which needs version 5 at least. Front ends do not exchange them: one there closes the link. Legs are numbered by the front end and belong to the link. An SDP is at most 64 KiB of UTF-8 and never logged. A front end sends `AsJoin` only over a link of version 6; a media node of version 5 gets no sharing legs (503 to the client).
 
 Rolling update: a node never sends a frame above the version agreed on the link (a node of
 version 1 would close the link on it) and closes a link on which it receives one. Until every
@@ -63,7 +64,7 @@ for. The receiving core also checks responsibility for every message about a use
 | `ChatPost` / `Chat` | the author's home node / the room owner's node (SRV-SR-36) |
 | `Watch`, `Unwatch` | any node (only the sender's own watch changes; the user must be at home here) |
 | `RoomsChanged`, `UsersChanged` | any node (only a hint: the receiver reads the store) |
-| `AvJoin`, `AvReoffer`, `AvLeave`, `AvHeard` | a front end of the media node's `[cluster].nodes`, by its certificate; only its own legs |
+| `AvJoin`, `AsJoin`, `AvReoffer`, `AvLeave`, `AvHeard` | a front end of the media node's `[cluster].nodes`, by its certificate; only its own legs |
 | `AvAnswer`, `AvFailed`, `AvSource` | the media node the front end placed the leg on |
 
 - Responsibility comes from the receiver's own partition map at the time the message arrives.

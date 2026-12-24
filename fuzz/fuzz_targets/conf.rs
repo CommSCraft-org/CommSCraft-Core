@@ -24,6 +24,13 @@ impl AvMedia for EchoAv {
         }
         Ok(Answer::Now(String::from_utf8_lossy(offer.get(..64).unwrap_or(offer)).into_owned()))
     }
+    /// The sharing MCU's answer is the hostile body itself (its direction check is under test).
+    fn join_screen(&mut self, _: u64, _: &str, offer: &[u8]) -> Result<Answer, u16> {
+        if self.0 {
+            return Ok(Answer::Later);
+        }
+        Ok(Answer::Now(String::from_utf8_lossy(offer).into_owned()))
+    }
     fn reoffer(&mut self, _: u64, offer: &[u8]) -> Result<Answer, u16> {
         if offer.is_empty() { Err(488) } else if self.0 { Ok(Answer::Later) } else { Ok(Answer::Now("v=0\r\n".into())) }
     }
@@ -175,7 +182,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         let _ = c.tick(1_000_000, &mut rng);
         return;
     }
-    let added = c.on_request(&factory, &msg("SERVICE", FACTORY, A, "s", None, "application/cccp+xml", ADD.replace("</ci:conference-description>", "</ci:conference-description><msci:conference-view><msci:entity-view entity=\"chat\"/><msci:entity-view entity=\"audio-video\"/></msci:conference-view>").as_bytes()), &a, 1, &mut rng);
+    let added = c.on_request(&factory, &msg("SERVICE", FACTORY, A, "s", None, "application/cccp+xml", ADD.replace("</ci:conference-description>", "</ci:conference-description><msci:conference-view><msci:entity-view entity=\"chat\"/><msci:entity-view entity=\"audio-video\"/><msci:entity-view entity=\"applicationsharing\"/></msci:conference-view>").as_bytes()), &a, 1, &mut rng);
     if kind & 0x40 != 0 {
         av(&mut c, &added, &ct, body, &mut rng);
         return;
@@ -250,6 +257,17 @@ fn av(c: &mut Conferencing, added: &[Out], ct: &str, body: &[u8], rng: &mut Lcg)
     let a = Requester { aor: A, epid: "e", gruu: None };
     let ja = c.on_request(&focus_t, &msg("INVITE", &focus, A, "fa", None, "application/cccp+xml", join_body(A).as_bytes()), &a, 1, rng);
     let _ = c.on_request(&av_t, &msg("INVITE", &av, A, "h", None, ct, body), &a, 1, rng);
+    // The application sharing MCU: a hostile offer, and a sharer's then a viewer's offer with
+    // the hostile body after the role (the role parser and the answer's direction check).
+    let share = uri_of("applicationsharing", &id);
+    if let Some(as_t) = c.target(&share) {
+        let _ = c.on_request(&as_t, &msg("INVITE", &share, A, "s1", None, ct, body), &a, 1, rng);
+        for role in ["sharer", "viewer"] {
+            let mut offer = format!("v=0\r\nm=applicationsharing 0 TCP/RTP/AVP 127\r\na=x-applicationsharing-role:{role}\r\n").into_bytes();
+            offer.extend_from_slice(body);
+            let _ = c.on_request(&as_t, &msg("INVITE", &share, A, role, None, "application/sdp", &offer), &a, 1, rng);
+        }
+    }
     let invite = msg("INVITE", &av, A, "v", None, "multipart/alternative;boundary=\"b1\"", AV_OFFER);
     let mut ok = c.on_request(&av_t, &invite, &a, 1, rng);
     // A media node's answer: the SDP, a refusal, a CANCEL, too late, or the node is lost.

@@ -171,6 +171,7 @@ impl Conference {
             next_message_id: 1,
             join: Conference::join_xml(&r.organizer, &r.uri_id, join_base),
             av: av && r.views.iter().any(|(t, _)| t == crate::AV),
+            share: av && r.views.iter().any(|(t, _)| t == crate::av::APPSHARING),
             av_rules: crate::av::Rules::default(),
             decided: std::collections::BTreeMap::new(),
             meeting: Some(Box::new(Schedule {

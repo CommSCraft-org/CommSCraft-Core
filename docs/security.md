@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -708,8 +708,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     stream, with no further simulcast stream.
   - The video switch hears an SFrame leg by the RFC 6464 audio level of its packets, on the
     scale of the mixed legs' energy; such legs are switched only among themselves.
-  - Shared screens are not SFrame yet; the client neither shares nor views them in such
-    meetings.
+  - Shared screens of such meetings are SFrame too, at the application sharing MCU
+    (SRV-SR-57).
   - SRTP with Cryptex stays on every leg (SRV-SR-49): SFrame protects the payload only
     (rtp-sframe §9.1); the unit sees headers, sizes and audio levels (§9.4).
 - **SRV-SR-56** Media nodes: the A/V MCU on nodes of its own (role `media` without
@@ -769,6 +769,51 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     join that came meanwhile, so a burst of rejoins keeps the 1 s bound. A leg that leaves
     meanwhile (CANCEL) is dropped at once with its sockets and allocations, so INVITE and
     CANCEL in a loop hold no ports; a report that finds no waiting join changes nothing.
+- **SRV-SR-57** The application sharing MCU ([MS-CONFAS] 20250520): video-based screen
+  sharing only, beside the A/V MCU and on its media (this node's or a media node's).
+  - Technique: the sharer's screen goes as H.264 UC video over SRTP, like a camera, and is
+    forwarded to the viewers unchanged (no decoding, no transcoding). RDP is not served: its
+    `m=applicationsharing` line is answered with port 0 (§3.3.5.2.1, p. 19). Reason:
+    forwarding video needs no RDP state machine on the server, uses the forwarding unit
+    that already exists (SRV-SR-49), and works with SFrame. RDP carries drawing orders that a
+    middlebox would have to parse and could not keep end to end. The CommSCraft Connect client
+    keeps RDP for Skype for Business Server.
+  - Who: only an admitted member (not in the lobby) from its own focus endpoint, as for audio
+    (SRV-SR-26: else 404 or 403). The role is the offer's `a=x-applicationsharing-role` on
+    exactly one `m=applicationsharing` line (§3.3.1.1, p. 18). Several such lines, none, or
+    no known role give 488 (§3.3.5.2.1). The media's answer must take the screen video in
+    the reverse direction (sharer: the MCU receives; viewer: it sends), else the leg is
+    released with 488.
+  - Least privilege: our server mode is 14, so attendees do not share (§3.3.5.7.2, p. 26):
+    an attendee's sharer offer gets 403 with `ms-diagnostics-public: 21002`. A sharer made
+    attendee loses its sharing leg (BYE, the same code). Viewing is open to every member.
+  - One sharer per conference: a new sharer's join ejects the previous one with a BYE and
+    `ms-diagnostics-public: 21000` (§3.3.5.6, p. 24). The media thread forwards only the
+    latest sharer even while two overlap. Viewers get pictures from the sharer's next key
+    frame on. Their key frame requests go to the sharer only, merged per pass.
+  - Encrypted only: SRTP (SDES or DTLS-SRTP with the hybrid post-quantum group, SRV-SR-26,
+    SRV-SR-50, SRV-SR-51); a re-offer keeps the role, the encryption and SFrame, or it is
+    refused (488). Switching roles in the dialog (§3.3.5.2.3) is refused, so the client
+    dials in again in the new role.
+  - End-to-end meetings: with the forwarding unit, a screen video line with `a=sframe`, Frame
+    Marking and Cryptex is answered with SFrame (as SRV-SR-55). The MCU forwards the
+    ciphertext to the viewers with SFrame only, in a forwarding group apart from plain legs:
+    a viewer without the meeting's keys gets nothing of an end-to-end sharer, and a plain
+    sharer reaches no SFrame viewer. The client keys the screen with its own SFrame stream
+    context (the client's SR-104).
+  - Legs: they count against the same limits as A/V legs (per endpoint, per node). An A/V leg
+    and a sharing leg of one endpoint are two legs; joining the same MCU again replaces only
+    that MCU's leg. They end with the conference, the endpoint and failed media like A/V legs;
+    the BYE comes from the sharing MCU's URI.
+  - Media nodes: the sharing leg's dial-in is a frame of its own (protocol version 6). A
+    front end sends it only over a link of version 6; a node of version 5 gets none (503,
+    fail closed), and the rest of its legs as before.
+  - Roster: the endpoint with session type `applicationsharing`, the medium `applicationsharing`
+    in the role's status, media state "connected" and the one sharing session; the sharer's
+    screen video with its media source ID (§3.3.5.4, pp. 20–22). The MCU's entity view
+    announces video-based screen sharing and desktop sharing (§3.3.5.7.3). The permission
+    element `AttendeesCanShare` (§3.3.5.7.2) is not sent: its element syntax lies in
+    [MS-CONFBAS] §2.2.2.2 and is not yet checked (open); the refusal itself is enforced.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1098,6 +1143,7 @@ down. Where a mechanism is still classical, the gap and its deadline are named.
 | A/V MCU legs of clients without DTLS (SRV-SR-50) | SDES `AEAD_AES_256_GCM` where the client offers it, keyed over the TLS above | Post-quantum key transport per TLS hop |
 | A/V MCU legs of Skype for Business clients | SDES `AES_CM_128_HMAC_SHA1_80` | Classical; the only suite those clients take |
 | Calls between CommSCraft Connect clients with DTLS-SRTP (SRV-SR-32, SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first (client 1.9.7 and later) | Hybrid ML-KEM-1024 between the two clients; the server relays only the fingerprints. Older clients negotiate a classical group |
+| Application sharing MCU legs (SRV-SR-57) | As the A/V MCU legs: DTLS 1.3 with SecP384r1MLKEM1024 first, else SDES over the TLS above; SFrame in end-to-end meetings | Hybrid ML-KEM-1024 per leg with CommSCraft Connect; post-quantum end to end among the members in end-to-end meetings |
 | End-to-end meetings (SRV-SR-53 … SRV-SR-55) | MLS with the client's suite: hybrid ML-KEM-1024 + P-384 key exchange, composite ML-DSA-87/ECDSA P-384 signatures, AES-256-GCM; the Core key is composite ML-DSA-87/ECDSA P-384 | Post-quantum end to end among the members; the Core never holds a meeting key |
 | Media relay (SRV-SR-33) | TURN with SHA-256 integrity | Integrity only, no secrecy needed; the media inside are SRTP |
 
@@ -1126,7 +1172,22 @@ with its evidence E2-01 … E2-39.
 | RFC 9626 §4 (documented): switches are SRTP peers, read the frame marking but not the payload. ENS mp.com.3 (documented) | The unit forwards by the sender's Frame Marking (start, end, I bit), never decrypts; Cryptex hides it on the network | `avmcu::tests::end_to_end_video_reaches_only_members`; the client's SR-104 tests |
 | draft-ietf-avtcore-rtp-sframe-03 §9.3, §9.4 (documented): exposed metadata, no trust in it | A forged I bit can only make a member ask for a key frame again: the member judges key frames by the decrypted picture (client SR-104) | The client's `media::e2ee_video_passes_a_unit_without_keys` |
 | RFC 6464 §3 (documented) | The switch hears an SFrame leg by its audio level, mapped to mean square energy | `core-avmcu::tests::audio_levels_on_the_energy_scale` |
-| **Gap:** shared screens | Not SFrame yet; the client neither shares nor views them in such meetings | Named here |
+| draft-ietf-avtcore-rtp-sframe-03 §6 (documented). NIST SC-8(1) (High, documented). MST VK.2.2.01 footnote 23 (documented) | Shared screens of end-to-end meetings are SFrame (SRV-SR-57): forwarded as ciphertext to SFrame viewers only, never to a viewer without the keys | `avmcu::tests::an_end_to_end_shared_screen_reaches_only_members`; the client's SR-104 tests |
+
+## Application sharing against the security frameworks
+
+Checked before the build (SRV-SR-57).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| MST VK.2.2.05 (documented): a reliable choice of what is shared (desktop, window …) | The client picks the screen or window in the desktop's own dialog (the screen cast portal); the MCU forwards only that stream | The client's sharing tests; the MCU never reads the picture (`avmcu::tests::a_shared_screen_reaches_the_viewers`) |
+| MST VK.2.5.04 (documented): no unauthorised participation. NIST AC-3 (control title). ENS op.acc.2 (inference) | Only admitted members from their own focus endpoint share or view; the lobby gets 403 | `core-conf::av_tests::sharing_offers_are_checked_and_kept_apart_from_audio` |
+| NIST AC-6 (High, documented: least privilege). IEC 62443-3-3 SR 2.1 (inference). [MS-CONFAS] §3.3.5.7.2 (documented) | Attendees do not share (403, 21002); a sharer made attendee stops sharing; one sharer per conference | `core-conf::av_tests::one_sharer_shares_its_screen_to_the_viewers` |
+| NIST SC-8(1) (High, documented). BSI TR-02102-1 (documented: AEAD, ECDHE). CCN-STIC 807 §2 (documented) | SRTP only, DTLS 1.3 with the hybrid post-quantum group where offered; re-offers keep encryption and role | `avmcu::tests::a_shared_screen_reaches_the_viewers`; the SRV-SR-51 tests |
+| draft-ietf-avtcore-rtp-sframe-03 §6, §9.1 (documented). MST VK.2.2.01 footnote 23 (documented) | End-to-end screens as SFrame, forwarded without keys, apart from plain legs | `avmcu::tests::an_end_to_end_shared_screen_reaches_only_members` |
+| NIST SI-10, SC-5 (High, documented). IEC 62443-3-3 SR 3.5, SR 7.1 (inference) | Offers bounded as A/V offers (64 KiB on the link), the role parsed from one line, legs bounded | `core-conf::av_tests::sharing_offers_are_checked_and_kept_apart_from_audio`; fuzz target `conf` |
+| NIST AU-2 (control title). ENS op.exp.8 (inference) | Sharing, viewing, refusals, replaced sharers and ended sharing audited, never content or keys | `core-conf::av_tests::one_sharer_shares_its_screen_to_the_viewers` |
+| NIST SC-7 (High, documented). DORA RTS 2024/1774 (inference: resilience) | Media nodes: sharing legs only to nodes of protocol version 6 (503 else); a lost node ends them like A/V legs | `medialink::tests::sharing_legs_go_to_the_sharing_mcu_of_a_new_enough_node` |
 
 ## Media rules against the security frameworks
 

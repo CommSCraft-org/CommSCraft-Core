@@ -743,6 +743,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 Msg::Hello { .. } => return "second hello".to_string(),
                 // Front ends do not exchange A/V legs; that is the media nodes' link.
                 Msg::AvJoin { .. }
+                | Msg::AsJoin { .. }
                 | Msg::AvReoffer { .. }
                 | Msg::AvAnswer { .. }
                 | Msg::AvLeave { .. }

@@ -38,7 +38,8 @@ comes back (responses with the requester's SA, requests with the SA of the recei
   (ACK, INFO, UPDATE, MESSAGE, BYE, re-SUBSCRIBE) therefore carries a conference URI again and
   reaches the conference's node without dialog state in the proxy. In a cluster that is the home
   node of the organizer (next step).
-- **MCU types:** only `chat`. An addConference asking for others gets `mcuTypeNotAvailable` in a
+- **MCU types:** `chat`, and with the A/V MCU (`[av]`) `audio-video` and `applicationsharing`
+  (video-based screen sharing, [MS-CONFAS]; SRV-SR-57). An addConference asking for others gets `mcuTypeNotAvailable` in a
   200 OK with a C3P failure: the CommSCraft Connect client reads the reason only there and asks again with
   fewer MCU types ([MS-CONFPRO] §3.1.5.1, p. 34, allows a body with other codes; the client's
   behaviour PV-12 decides the code).
@@ -109,7 +110,7 @@ comes back (responses with the requester's SA, requests with the SA of the recei
   application sharing and web conferencing and does not retry on `mcuTypeNotAvailable`; a
   scheduled meeting therefore keeps every well-formed view it asks for (the provisioning outlives
   this server version) while only the chat MCU runs; ad-hoc conferences still get
-  `mcuTypeNotAvailable`. `getAvailableMcuTypes` and the capabilities name chat only.
+  `mcuTypeNotAvailable`. `getAvailableMcuTypes` and the capabilities name the MCUs that run.
 - **Organizer XML** (roaming data, notification data, entity settings) is kept as a fragment
   the server writes again from the parsed tree: namespaces as default declarations, unprefixed
   attributes only, text without control characters; the bounds are the minimum sizes of

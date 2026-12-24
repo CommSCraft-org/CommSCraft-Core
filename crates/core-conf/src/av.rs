@@ -37,6 +37,42 @@ const AV_SESSION_MAX: u64 = 7200;
 /// The Reason of a BYE when the media node is lost (RFC 3326 §2: protocol SIP, cause 503).
 pub const LOST: &str = "SIP;cause=503;text=\"media node lost\"";
 
+/// The application sharing MCU ([MS-CONFAS] 20250520): its type and conf-uris purpose
+/// (§3.2.5.1.1, p. 15), the label of its conference medium (§2.2.1.2.1.1, p. 12).
+pub const APPSHARING: &str = "applicationsharing";
+/// The label of video-based screen sharing ([MS-CONFAS] §2.2.1.2.1.1, p. 12).
+pub const SCREEN_VIDEO: &str = "applicationsharing-video";
+/// The namespace of the application sharing extensions ([MS-CONFAS] §2.2.1.2.1.2, p. 12).
+pub const NS_MSAS: &str = "http://schemas.microsoft.com/rtc/2005/08/asconfinfoextensions";
+/// The one sharing session of a conference ([MS-CONFAS] §2.2.1.2.1.2, p. 12: at least one
+/// session-id; the examples of §3.3.5.4, pp. 20–22, use 1).
+pub const SHARING_SESSION: &str = "1";
+/// Why the MCU ejects the previous sharer ([MS-CONFAS] §3.3.5.6, p. 24).
+const NEW_SHARER: &str = "21000;reason=\"New sharer joined conference\"";
+/// Why an attendee may not share ([MS-CONFAS] §3.3.5.7.2, p. 26: the server mode is not 13).
+const ATTENDEES_CANNOT_SHARE: &str = "21002;reason=\"Attendees cannot share in this conference\"";
+
+/// A leg's role in the application sharing MCU ([MS-CONFAS] §3.3.1.1, p. 18: the offer's
+/// `a=x-applicationsharing-role`, sharer → `sendonly`, viewer → `recvonly`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Share {
+    Sharer,
+    Viewer,
+}
+
+/// Why the MCU ends a leg: the BYE's header and the audit text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The media failed (no ICE pair, consent lost, RTCP BYE).
+    Failed,
+    /// The media node is lost: `Reason` [`LOST`].
+    Lost,
+    /// Another sharer joined ([MS-CONFAS] §3.3.5.6, p. 24).
+    NewSharer,
+    /// The sharer was made attendee ([MS-CONFAS] §3.3.5.7.2, p. 26).
+    Attendee,
+}
+
 /// How long an answer from a media node may take (inference: well below the client's INVITE
 /// transaction timeout, 64·T1 = 32 s by RFC 3261 §17.1.1.2); then 503.
 pub const AV_ANSWER_WITHIN: u64 = 10;
@@ -57,6 +93,12 @@ pub trait AvMedia: Send {
     /// A new leg `leg` in conference `conference` with the client's SDP offer: the SDP answer,
     /// or the SIP status to refuse with (488 offer not usable, 503 no capacity).
     fn join(&mut self, leg: u64, conference: &str, offer: &[u8]) -> Result<Answer, u16>;
+    /// A new leg of the application sharing MCU ([MS-CONFAS]) with the client's SDP offer
+    /// (video-based screen sharing, the screen video line alone): as [`AvMedia::join`]. The
+    /// default refuses it (an MCU without it).
+    fn join_screen(&mut self, _leg: u64, _conference: &str, _offer: &[u8]) -> Result<Answer, u16> {
+        Err(488)
+    }
     /// A new offer in the leg's dialog (re-INVITE): the answer, or the status to refuse with.
     fn reoffer(&mut self, leg: u64, offer: &[u8]) -> Result<Answer, u16>;
     /// The leg ended (BYE, conference end, endpoint gone).
@@ -101,6 +143,10 @@ pub(crate) struct AvEp {
     /// Session timer: `None` when the client asked for none.
     pub(crate) interval: Option<u64>,
     pub(crate) expires_at: u64,
+    /// A leg of the application sharing MCU and its role (`None`: the A/V MCU).
+    pub(crate) share: Option<Share>,
+    /// The MCU URI the leg dialed (the BYE comes from it).
+    pub(crate) mcu: String,
 }
 
 /// A dial-in: who joins with it, and its dialog (the local tag comes with the 200).
@@ -114,6 +160,8 @@ pub(crate) struct DialIn {
     /// The GRUU the INVITE came from (the endpoint is mapped by it, else by EPID).
     via: Option<String>,
     dlg: Dlg,
+    /// To the application sharing MCU, in this role.
+    share: Option<Share>,
 }
 
 /// An offer waiting for a media node's answer.
@@ -175,12 +223,18 @@ fn maps_to(focus: &[crate::FocusEp], via: Option<&str>, epid: &str) -> bool {
 
 /// The audio SDP of an INVITE body: `application/sdp`, or the last such part with an audio
 /// line in a `multipart/alternative` (one level of `multipart/mixed` around it allowed;
-/// [MS-SIPRE] §3.15.5.1: the preferred ICE-19 SDP is last).
-pub(crate) fn sdp_offer(msg: &Message) -> Option<Vec<u8>> {
+/// [MS-SIPRE] §3.15.5.1: the preferred ICE-19 SDP is last). For the application sharing MCU
+/// (`screen`) the SDP with an `m=applicationsharing` line instead ([MS-CONFAS] §3.3.1.1,
+/// p. 18).
+pub(crate) fn sdp_offer(msg: &Message, screen: bool) -> Option<Vec<u8>> {
     let ct = msg.single("Content-Type").ok().flatten()?.to_string();
+    let line = if screen {
+        "m=applicationsharing "
+    } else {
+        "m=audio "
+    };
     let has_audio = |b: &[u8]| {
-        std::str::from_utf8(b)
-            .is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("m=audio ")))
+        std::str::from_utf8(b).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with(line)))
     };
     if mime::media_type(&ct) == "application/sdp" {
         return has_audio(&msg.body).then(|| msg.body.clone());
@@ -230,7 +284,9 @@ impl Conferencing {
             .sum()
     }
 
-    /// Requests to the A/V MCU URI.
+    /// Requests to the A/V MCU URI, or with `screen` to the application sharing MCU URI (its
+    /// legs live beside the A/V legs; in-dialog requests find them by their dialog).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn avmcu(
         &mut self,
         k: &Key,
@@ -239,6 +295,7 @@ impl Conferencing {
         who: &Requester<'_>,
         now: u64,
         rng: &mut dyn Random,
+        screen: bool,
     ) -> Vec<Out> {
         let in_dialog = msg
             .to()
@@ -246,7 +303,7 @@ impl Conferencing {
             .flatten()
             .is_some_and(|t| t.param("tag").is_some());
         match (method, in_dialog) {
-            ("INVITE", false) => self.join_av(k, msg, who, now, rng),
+            ("INVITE", false) => self.join_av(k, msg, who, now, rng, screen),
             ("INVITE", true) => self.reinvite_av(k, msg, who, now),
             ("UPDATE", true) => self.refresh_av(k, msg, who, now),
             ("BYE", true) => self.bye_av(k, msg, who, now, rng),
@@ -271,7 +328,9 @@ impl Conferencing {
 
     /// Dial-in by INVITE ([MS-CONFAV] §3.2.7.1.2, pp. 44–45): the INVITE must map to the
     /// user's endpoint in the conference – by GRUU, else by EPID and From – else 404; an offer
-    /// without a usable audio line gets 488 (§3.2.7.1.2.1, p. 45).
+    /// without a usable audio line gets 488 (§3.2.7.1.2.1, p. 45). With `screen`, to the
+    /// application sharing MCU: the same mapping; an offer without exactly one
+    /// `m=applicationsharing` line with a role gets 488 ([MS-CONFAS] §3.3.5.2.1, p. 19).
     fn join_av(
         &mut self,
         k: &Key,
@@ -279,12 +338,18 @@ impl Conferencing {
         who: &Requester<'_>,
         now: u64,
         rng: &mut dyn Random,
+        screen: bool,
     ) -> Vec<Out> {
         let Some(dlg) = dialog_of(msg) else {
             return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
         };
-        let Some(offer) = sdp_offer(msg) else {
+        let Some(offer) = sdp_offer(msg, screen) else {
             return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))];
+        };
+        let share = match screen.then(|| share_role(&offer)) {
+            None => None,
+            Some(Some(r)) => Some(r),
+            Some(None) => return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))],
         };
         let (max_ep, max_legs) = (self.cfg.max_endpoints, self.cfg.max_av_legs);
         // Dial-ins waiting for a media node's answer count too: all against the legs, the
@@ -317,6 +382,19 @@ impl Conferencing {
         if member.lobby {
             return refuse("audio from the lobby", 403, "Forbidden");
         }
+        // [MS-CONFAS] §3.3.5.7.2 (p. 26): our server mode is 14, so attendees do not share.
+        if share == Some(Share::Sharer) && member.role == Role::Attendee {
+            let mut no = reply(msg, 403, "Forbidden", None);
+            no.push_header("ms-diagnostics-public", ATTENDEES_CANNOT_SHARE);
+            return vec![
+                Out::Audit(Audit::Refused {
+                    aor: who.aor.to_string(),
+                    conference: conference.clone(),
+                    why: "sharing as attendee",
+                }),
+                Out::Reply(no),
+            ];
+        }
         if !maps_to(&member.focus, who.gruu, who.epid) {
             return refuse(
                 "audio from an endpoint not in the conference",
@@ -324,15 +402,16 @@ impl Conferencing {
                 "Not Found",
             );
         }
-        // Joining again from the same endpoint replaces the old leg.
+        // Joining the same MCU again from the same endpoint replaces the old leg.
         let mut out = Vec::new();
+        let same = |e: &AvEp| e.epid == who.epid && e.share.is_some() == screen;
         let old: Vec<u64> = member
             .av
             .iter()
-            .filter(|e| e.epid == who.epid)
+            .filter(|e| same(e))
             .map(|e| e.leg)
             .collect();
-        member.av.retain(|e| e.epid != who.epid);
+        member.av.retain(|e| !same(e));
         if member.av.len() + waiting >= max_ep {
             return vec![Out::Reply(reply(msg, 486, "Busy Here", None))];
         }
@@ -356,8 +435,14 @@ impl Conferencing {
             gruu: crate::endpoint_uri(who),
             via: who.gruu.map(str::to_string),
             dlg,
+            share,
         };
-        match self.av_media.join(leg, &conference, &offer) {
+        let joined = if screen {
+            self.av_media.join_screen(leg, &conference, &offer)
+        } else {
+            self.av_media.join(leg, &conference, &offer)
+        };
+        match joined {
             Ok(Answer::Now(a)) => out.extend(self.joined_av(d, msg, leg, a, now, rng)),
             Ok(Answer::Later) => {
                 self.av_pending.insert(
@@ -395,13 +480,18 @@ impl Conferencing {
             gruu,
             via,
             mut dlg,
+            share,
         } = d;
         let (k, aor) = (&k, aor.as_str());
         let Some(conf) = self.conferences.get_mut(k) else {
             self.av_media.leave(leg);
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
         };
-        let av_uri = conf.av_uri();
+        let mcu = if share.is_some() {
+            conf.as_uri()
+        } else {
+            conf.av_uri()
+        };
         let rules = conf.av_rules;
         let Some(member) = conf.members.get_mut(aor) else {
             self.av_media.leave(leg);
@@ -413,8 +503,14 @@ impl Conferencing {
             self.av_media.leave(leg);
             return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
         }
-        // §2.2.1.1.5.2 (p. 18): the initial filter of the user's role.
-        let blocked = rules.initial_block(member.role);
+        // The media's answer must take the screen video in the role's direction (the sharer's
+        // to the MCU, the MCU's to a viewer); else the leg is not taken.
+        if share.is_some_and(|r| !screen_answer_fits(&answer, r)) {
+            self.av_media.leave(leg);
+            return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))];
+        }
+        // §2.2.1.1.5.2 (p. 18): the initial filter of the user's role (audio only).
+        let blocked = share.is_none() && rules.initial_block(member.role);
         if blocked {
             self.av_media.set_heard(leg, false);
         }
@@ -428,14 +524,16 @@ impl Conferencing {
             dlg,
             leg,
             blocked,
-            video: answer_has_video(&answer),
+            video: share.is_none() && answer_has_video(&answer),
             ssrc: None,
             interval,
             expires_at: interval.map_or(u64::MAX, |i| now + i + GRACE),
+            share,
+            mcu: mcu.clone(),
         });
         // §3.2.7.1.2.2 (p. 45): 200 OK with the answer, then the user's full state.
         let mut ok = reply(msg, 200, "OK", Some(&tag));
-        ok.push_header("Contact", &format!("<{av_uri}>;isfocus"));
+        ok.push_header("Contact", &format!("<{mcu}>;isfocus"));
         ok.push_header("Allow", "INVITE, BYE, ACK, CANCEL, UPDATE");
         if let Some(i) = interval {
             ok.push_header("Session-Expires", &format!("{i};refresher=uac"));
@@ -449,10 +547,36 @@ impl Conferencing {
             Out::Audit(Audit::Av {
                 aor: aor.to_string(),
                 conference: self.conf_id(k),
-                why: "joined",
+                why: match share {
+                    None => "joined",
+                    Some(Share::Sharer) => "sharing",
+                    Some(Share::Viewer) => "viewing",
+                },
             }),
         ];
-        out.extend(self.user_changed(k, aor, rng));
+        // [MS-CONFAS] §3.3.5.6 (p. 24): one sharer; the previous one is ejected by BYE.
+        let mut changed = vec![aor.to_string()];
+        if share == Some(Share::Sharer) {
+            let previous: Vec<u64> = self
+                .conferences
+                .get(k)
+                .into_iter()
+                .flat_map(|c| c.members.values())
+                .flat_map(|m| m.av.iter())
+                .filter(|e| e.share == Some(Share::Sharer) && e.leg != leg)
+                .map(|e| e.leg)
+                .collect();
+            for l in previous {
+                if let Some((_, who, ended)) = self.av_end(l, End::NewSharer, rng) {
+                    out.extend(ended);
+                    changed.push(who);
+                }
+            }
+        }
+        changed.sort();
+        changed.dedup();
+        let aors: Vec<&str> = changed.iter().map(String::as_str).collect();
+        out.extend(self.after_changes(k, &aors, now, rng));
         out
     }
 
@@ -588,11 +712,11 @@ impl Conferencing {
                 None,
             ))];
         };
-        let (leg, interval) = (ep.leg, ep.interval);
+        let (leg, interval, screen) = (ep.leg, ep.interval, ep.share.is_some());
         if let Some(i) = interval {
             ep.expires_at = now + i + GRACE;
         }
-        let Some(offer) = sdp_offer(msg) else {
+        let Some(offer) = sdp_offer(msg, screen) else {
             return vec![Out::Reply(reply(msg, 488, "Not Acceptable Here", None))];
         };
         if self.av_pending.contains_key(&leg) {
@@ -691,7 +815,13 @@ impl Conferencing {
     /// The media of leg `leg` failed (no ICE pair, consent lost, RTCP BYE): BYE to the client,
     /// the endpoint leaves the roster.
     pub fn av_failed(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
-        self.av_ended(leg, None, now, rng)
+        match self.av_end(leg, End::Failed, rng) {
+            Some((k, aor, mut out)) => {
+                out.extend(self.after_change(&k, &aor, now, rng));
+                out
+            }
+            None => Vec::new(),
+        }
     }
 
     /// The media node of leg `leg` is lost (link down, no heartbeat): BYE with
@@ -723,7 +853,7 @@ impl Conferencing {
                     continue;
                 }
             }
-            if let Some((k, aor, ended)) = self.av_end(leg, Some(LOST), rng) {
+            if let Some((k, aor, ended)) = self.av_end(leg, End::Lost, rng) {
                 out.extend(ended);
                 changed.entry(k).or_default().insert(aor);
             }
@@ -735,28 +865,12 @@ impl Conferencing {
         (replies, out)
     }
 
-    fn av_ended(
-        &mut self,
-        leg: u64,
-        reason: Option<&str>,
-        now: u64,
-        rng: &mut dyn Random,
-    ) -> Vec<Out> {
-        match self.av_end(leg, reason, rng) {
-            Some((k, aor, mut out)) => {
-                out.extend(self.after_change(&k, &aor, now, rng));
-                out
-            }
-            None => Vec::new(),
-        }
-    }
-
-    /// Leg `leg` ends: media released, the BYE (`reason`: a Reason header text) and the audit
+    /// Leg `leg` ends: media released, the BYE (with the header `why` asks for) and the audit
     /// record; the conference and user it belonged to, for the roster.
     fn av_end(
         &mut self,
         leg: u64,
-        reason: Option<&str>,
+        why: End,
         rng: &mut dyn Random,
     ) -> Option<(Key, String, Vec<Out>)> {
         let found = self.conferences.iter_mut().find_map(|(k, c)| {
@@ -764,27 +878,41 @@ impl Conferencing {
                 let i = m.av.iter().position(|e| e.leg == leg)?;
                 Some((aor.clone(), m.av.remove(i)))
             })?;
-            Some((k.clone(), aor, c.av_uri(), e))
+            Some((k.clone(), aor, e))
         });
-        let (k, aor, av_uri, mut e) = found?;
+        let (k, aor, mut e) = found?;
         self.av_media.leave(leg);
-        let mut bye = bye_msg(&self.cfg, &av_uri, &aor, &e.epid, &mut e.dlg, rng);
-        if let (Some(r), Out::Send { msg, .. }) = (reason, &mut bye) {
-            msg.push_header("Reason", r);
+        let mut bye = bye_msg(&self.cfg, &e.mcu, &aor, &e.epid, &mut e.dlg, rng);
+        if let Out::Send { msg, .. } = &mut bye {
+            match why {
+                End::Failed => {}
+                End::Lost => msg.push_header("Reason", LOST),
+                End::NewSharer => msg.push_header("ms-diagnostics-public", NEW_SHARER),
+                End::Attendee => msg.push_header("ms-diagnostics-public", ATTENDEES_CANNOT_SHARE),
+            }
         }
         let out = vec![
             bye,
             Out::Audit(Audit::Av {
                 aor: aor.clone(),
                 conference: self.conf_id(&k),
-                why: if reason.is_some() {
-                    "media node lost"
-                } else {
-                    "media failed"
+                why: match why {
+                    End::Failed => "media failed",
+                    End::Lost => "media node lost",
+                    End::NewSharer => "sharer replaced",
+                    End::Attendee => "sharing ended for an attendee",
                 },
             }),
         ];
         Some((k, aor, out))
+    }
+
+    /// A sharer made attendee stops sharing: its leg ends with the BYE of [`End::Attendee`]
+    /// (the caller sends the roster).
+    pub(crate) fn av_stop_sharing(&mut self, leg: u64, rng: &mut dyn Random) -> Vec<Out> {
+        self.av_end(leg, End::Attendee, rng)
+            .map(|(_, _, out)| out)
+            .unwrap_or_default()
     }
 
     /// The SSRC of a leg's audio, learned by the MCU from the client's first authenticated
@@ -812,7 +940,6 @@ impl Conferencing {
     /// Reason header text).
     pub(crate) fn av_release(
         &mut self,
-        av_uri: &str,
         aor: &str,
         eps: &mut [AvEp],
         reason: Option<&str>,
@@ -821,7 +948,7 @@ impl Conferencing {
         let mut out = Vec::new();
         for e in eps.iter_mut() {
             self.av_media.leave(e.leg);
-            let b = bye_msg(&self.cfg, av_uri, aor, &e.epid, &mut e.dlg, rng);
+            let b = bye_msg(&self.cfg, &e.mcu, aor, &e.epid, &mut e.dlg, rng);
             out.push(match reason {
                 Some(r) => with_reason(b, r),
                 None => b,
@@ -894,7 +1021,10 @@ impl Conferencing {
         if !own && by_role != Role::Presenter {
             return refused("muting another user without being presenter");
         }
-        let Some(e) = m.av.iter_mut().find(|e| e.entity == req.endpoint) else {
+        let Some(e) =
+            m.av.iter_mut()
+                .find(|e| e.entity == req.endpoint && e.share.is_none())
+        else {
             return vec![answer(false, Some("EndpointDoesntExist"))];
         };
         if req.media_id != "1" {
@@ -968,7 +1098,7 @@ impl Conferencing {
             if aor == by || !rules.initial_block(m.role) {
                 continue;
             }
-            for e in m.av.iter_mut().filter(|e| !e.blocked) {
+            for e in m.av.iter_mut().filter(|e| !e.blocked && e.share.is_none()) {
                 e.blocked = true;
                 self.av_media.set_heard(e.leg, false);
             }
@@ -996,6 +1126,10 @@ impl Conferencing {
 pub(crate) fn av_endpoints_xml(eps: &[AvEp]) -> String {
     let mut s = String::new();
     for e in eps {
+        if let Some(role) = e.share {
+            s.push_str(&screen_endpoint_xml(e, role));
+            continue;
+        }
         // The status stays sendrecv: we do not renegotiate on a filter change (see
         // `endpoint_media`), as the example of §4.3 (p. 57) shows before its re-INVITE.
         // Video: a second medium `main-video` (§3.2.5.1, the example of §4.2, p. 53).
@@ -1017,6 +1151,102 @@ pub(crate) fn av_endpoints_xml(eps: &[AvEp]) -> String {
         ));
     }
     s
+}
+
+/// A user's endpoint in the application sharing MCU ([MS-CONFAS] §3.3.5.4, pp. 20–22): the
+/// screen video (label `applicationsharing-video`, the sharer's with its media source ID) and
+/// the medium `applicationsharing` with the role's status ([MS-CONFAS] §2.2.1.1.1, p. 11:
+/// `sendonly` sharer, `recvonly` viewer), the media state and the sharing session. The
+/// state is "connected" from the 200 OK on: video-based sharing has no RDP connection to wait
+/// for (inference; §3.3.5.4 sends "connected" once RDP is up). Media IDs: 1 the
+/// applicationsharing medium, 2 the video (unique within the endpoint, RFC 4575 §5.7).
+fn screen_endpoint_xml(e: &AvEp, role: Share) -> String {
+    let status = match role {
+        Share::Sharer => "sendonly",
+        Share::Viewer => "recvonly",
+    };
+    let msi = match role {
+        Share::Sharer => format!(
+            "<msci:media-source-id>{}</msci:media-source-id><msci:media-source-name>{SCREEN_VIDEO}</msci:media-source-name>",
+            media_source_ids(e.leg).1
+        ),
+        Share::Viewer => String::new(),
+    };
+    format!(
+        "<endpoint entity=\"{}\" msci:session-type=\"{APPSHARING}\" msci:endpoint-uri=\"{}\"><status>connected</status><joining-method>dialed-in</joining-method><media id=\"2\"><type>video</type><label>{SCREEN_VIDEO}</label><status>{status}</status>{msi}</media><media id=\"1\"><type>{APPSHARING}</type><status>{status}</status><msci:media-state>connected</msci:media-state><msci:session-id>{SHARING_SESSION}</msci:session-id></media></endpoint>",
+        escape(&e.entity),
+        escape(&e.gruu),
+    )
+}
+
+/// The application sharing MCU's entity-view ([MS-CONFAS] §2.2.1.2, p. 12; the example of
+/// §4.1, p. 29): the desktop or any window may be shared (§3.3.5.7.3, p. 26), video-based
+/// screen sharing enabled (§3.3.5.4, p. 21), the medium `applicationsharing` and the one
+/// sharing session.
+pub(crate) fn as_view_xml(as_uri: &str) -> String {
+    format!(
+        "<msci:entity-view entity=\"{}\"><msci:entity-capabilities><msas:capabilities xmlns:msas=\"{NS_MSAS}\"><msas:supports-application-desktop-sharing>desktop</msas:supports-application-desktop-sharing><msas:video-screen-sharing-enabled>true</msas:video-screen-sharing-enabled></msas:capabilities></msci:entity-capabilities><msci:entity-state><msci:locked>false</msci:locked><msci:media><entry label=\"{APPSHARING}\"><type>{APPSHARING}</type></entry></msci:media><msas:session-ids xmlns:msas=\"{NS_MSAS}\"><msas:session-id>{SHARING_SESSION}</msas:session-id></msas:session-ids></msci:entity-state></msci:entity-view>",
+        escape(as_uri)
+    )
+}
+
+/// The role an offer to the application sharing MCU asks for: its one `m=applicationsharing`
+/// line's `a=x-applicationsharing-role` ([MS-CONFAS] §3.3.1.1, p. 18; [MS-SDPEXT]). More than
+/// one such line, none, or no known role: `None` (the offer is refused, §3.3.5.2.1, p. 19).
+pub(crate) fn share_role(offer: &[u8]) -> Option<Share> {
+    let text = std::str::from_utf8(offer).ok()?;
+    let mut lines = 0usize;
+    let mut role = None;
+    let mut inside = false;
+    for l in text.lines().map(str::trim) {
+        if let Some(m) = l.strip_prefix("m=") {
+            inside = m.starts_with("applicationsharing ");
+            if inside {
+                lines += 1;
+            }
+        } else if let Some(r) = l
+            .strip_prefix("a=x-applicationsharing-role:")
+            .filter(|_| inside)
+        {
+            role = match r.trim() {
+                "sharer" => Some(Share::Sharer),
+                "viewer" => Some(Share::Viewer),
+                _ => None,
+            };
+        }
+    }
+    role.filter(|_| lines == 1)
+}
+
+/// Whether the MCU's answer takes the screen video line in the role's direction: the
+/// sharer's offer is received (`a=recvonly`), the viewer's sent to (`a=sendonly`).
+fn screen_answer_fits(answer: &str, role: Share) -> bool {
+    let want = match role {
+        Share::Sharer => "a=recvonly",
+        Share::Viewer => "a=sendonly",
+    };
+    let mut video = false;
+    let mut label = false;
+    let mut direction = false;
+    let mut fits = false;
+    let mut check = |video: bool, label: bool, direction: bool| {
+        fits |= video && label && direction;
+    };
+    for l in answer.lines().map(str::trim) {
+        if let Some(m) = l.strip_prefix("m=") {
+            check(video, label, direction);
+            let mut f = m.split(' ');
+            video = f.next() == Some("video") && f.next().is_some_and(|p| p != "0");
+            label = false;
+            direction = false;
+        } else if l == format!("a=label:{SCREEN_VIDEO}") {
+            label = true;
+        } else if l == want {
+            direction = true;
+        }
+    }
+    check(video, label, direction);
+    fits
 }
 
 /// The media source IDs of a leg's audio and video ([MS-SDPEXT] 20250520 §3.1.5.32, p. 46:

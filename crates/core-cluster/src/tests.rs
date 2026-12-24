@@ -249,6 +249,11 @@ fn frames_round_trip_in_any_split() {
             conference: "AB12CD34".into(),
             offer: proto::Sdp(b"v=0\r\nm=audio 5000 RTP/SAVP 9\r\n".to_vec()),
         },
+        Msg::AsJoin {
+            leg: 2,
+            conference: "AB12CD34".into(),
+            offer: proto::Sdp(b"v=0\r\nm=applicationsharing 0 TCP/RTP/AVP 127\r\n".to_vec()),
+        },
         Msg::AvReoffer {
             leg: u64::MAX,
             offer: proto::Sdp(b"v=0\r\n".to_vec()),
@@ -442,6 +447,14 @@ fn chat_frames_are_version_2_and_hide_their_text() {
             },
             5,
         ),
+        (
+            Msg::AsJoin {
+                leg: 1,
+                conference: String::new(),
+                offer: proto::Sdp::default(),
+            },
+            6,
+        ),
     ] {
         assert_eq!(proto::version_of(&m), v, "{m:?}");
         assert_eq!(proto::frame_version(&proto::encode(&m)), v, "{m:?}");
@@ -449,7 +462,7 @@ fn chat_frames_are_version_2_and_hide_their_text() {
     assert_eq!(proto::frame_version(&[0, 0, 0, 1, 99]), u16::MAX);
     assert_eq!(proto::frame_version(&[]), u16::MAX);
     // A v1 node refuses what it does not know (so a v2 node must not send it).
-    assert_eq!(proto::VERSION_MAX, 5);
+    assert_eq!(proto::VERSION_MAX, 6);
     // SDP carries media keys: never in a log.
     let join = Msg::AvJoin {
         leg: 1,

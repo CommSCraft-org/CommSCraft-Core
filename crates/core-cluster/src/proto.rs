@@ -15,11 +15,12 @@
 //! polling the store, within the same deadline); version 5 the link between a front end and
 //! a media node ([`Msg::AvJoin`] … [`Msg::AvSource`]): the front end's focus asks, the media
 //! node's A/V MCU answers and reports. Legs are numbered by the front end and belong to the
-//! link: a media node keeps them apart per front end.
+//! link: a media node keeps them apart per front end. Version 6 adds the application sharing
+//! MCU's legs ([`Msg::AsJoin`]; the rest as for A/V legs).
 
 /// Protocol versions this build speaks.
 pub const VERSION_MIN: u16 = 1;
-pub const VERSION_MAX: u16 = 5;
+pub const VERSION_MAX: u16 = 6;
 
 /// Largest frame payload.
 pub const MAX_FRAME: usize = 1024 * 1024;
@@ -88,6 +89,14 @@ pub enum Msg {
     AvFailed { leg: u64 },
     /// (v5) Media node → front end: the SSRC of the leg's audio.
     AvSource { leg: u64, ssrc: u32 },
+    /// (v6) Front end → media node: a new leg of the application sharing MCU in
+    /// `conference` (video-based screen sharing) with the client's SDP offer; answered,
+    /// re-offered and ended as an A/V leg.
+    AsJoin {
+        leg: u64,
+        conference: String,
+        offer: Sdp,
+    },
 }
 
 /// Largest SDP of an A/V message (the client's offers are a few KiB).
@@ -188,6 +197,7 @@ const T_AV_LEAVE: u8 = 17;
 const T_AV_HEARD: u8 = 18;
 const T_AV_FAILED: u8 = 19;
 const T_AV_SOURCE: u8 = 20;
+const T_AS_JOIN: u8 = 21;
 
 /// The protocol version that brought `msg`.
 pub fn version_of(msg: &Msg) -> u16 {
@@ -202,6 +212,7 @@ pub fn version_of(msg: &Msg) -> u16 {
         | Msg::AvHeard { .. }
         | Msg::AvFailed { .. }
         | Msg::AvSource { .. } => 5,
+        Msg::AsJoin { .. } => 6,
         _ => 1,
     }
 }
@@ -215,6 +226,7 @@ pub fn frame_version(frame: &[u8]) -> u16 {
         Some(&T_ROOM_USERS) => 3,
         Some(&T_USERS_CHANGED) => 4,
         Some(&t) if (T_AV_JOIN..=T_AV_SOURCE).contains(&t) => 5,
+        Some(&T_AS_JOIN) => 6,
         _ => u16::MAX,
     }
 }
@@ -344,6 +356,16 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             offer,
         } => {
             p.push(T_AV_JOIN);
+            p.extend_from_slice(&leg.to_be_bytes());
+            put_str(&mut p, conference);
+            put_sdp(&mut p, &offer.0);
+        }
+        Msg::AsJoin {
+            leg,
+            conference,
+            offer,
+        } => {
+            p.push(T_AS_JOIN);
             p.extend_from_slice(&leg.to_be_bytes());
             put_str(&mut p, conference);
             put_sdp(&mut p, &offer.0);
@@ -553,6 +575,11 @@ pub fn decode(payload: &[u8]) -> Result<Msg, Error> {
         T_ROOMS_CHANGED => Msg::RoomsChanged,
         T_USERS_CHANGED => Msg::UsersChanged { revision: r.u64()? },
         T_AV_JOIN => Msg::AvJoin {
+            leg: r.u64()?,
+            conference: r.string()?,
+            offer: Sdp(r.sdp()?),
+        },
+        T_AS_JOIN => Msg::AsJoin {
             leg: r.u64()?,
             conference: r.string()?,
             offer: Sdp(r.sdp()?),
