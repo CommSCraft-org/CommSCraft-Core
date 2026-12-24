@@ -244,6 +244,35 @@ fn frames_round_trip_in_any_split() {
             room: "6f1c2a9e-4b7d-4e21-9a3c-1d2e3f405162".into(),
             users: Vec::new(),
         },
+        Msg::AvJoin {
+            leg: 1,
+            conference: "AB12CD34".into(),
+            offer: proto::Sdp(b"v=0\r\nm=audio 5000 RTP/SAVP 9\r\n".to_vec()),
+        },
+        Msg::AvReoffer {
+            leg: u64::MAX,
+            offer: proto::Sdp(b"v=0\r\n".to_vec()),
+        },
+        Msg::AvAnswer {
+            leg: 1,
+            status: 200,
+            sdp: proto::Sdp(b"v=0\r\nm=audio 4000 RTP/SAVP 9\r\n".to_vec()),
+        },
+        Msg::AvAnswer {
+            leg: 2,
+            status: 488,
+            sdp: proto::Sdp::default(),
+        },
+        Msg::AvLeave { leg: 1 },
+        Msg::AvHeard {
+            leg: 1,
+            heard: false,
+        },
+        Msg::AvFailed { leg: 1 },
+        Msg::AvSource {
+            leg: 1,
+            ssrc: 0xdead_beef,
+        },
         Msg::Bye,
     ];
     let bytes: Vec<u8> = msgs.iter().flat_map(proto::encode).collect();
@@ -322,6 +351,33 @@ fn hostile_frames_close_the_connection() {
         // Room users: more than allowed, a user beyond the frame.
         (frame(&[12, 0, 0, 0, 0, 0x27, 0x11]), Error::TooLarge),
         (frame(&[12, 0, 0, 0, 0, 0, 1, 0, 5, b'a']), Error::Truncated),
+        // A/V: SDP beyond the limit, invalid UTF-8, a 200 without SDP, an error with SDP, a
+        // status that is no final response, a bad bool.
+        (
+            frame(&[15, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1]),
+            Error::TooLarge,
+        ),
+        (
+            frame(&[15, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0xff]),
+            Error::BadString,
+        ),
+        (
+            frame(&[16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 200, 0, 0, 0, 0]),
+            Error::BadString,
+        ),
+        (
+            frame(&[16, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0xe8, 0, 0, 0, 1, b'v']),
+            Error::BadString,
+        ),
+        (
+            frame(&[16, 0, 0, 0, 0, 0, 0, 0, 1, 0, 100, 0, 0, 0, 0]),
+            Error::BadString,
+        ),
+        (frame(&[18, 0, 0, 0, 0, 0, 0, 0, 1, 2]), Error::BadString),
+        (
+            frame(&[17, 0, 0, 0, 0, 0, 0, 0, 1, 0]),
+            Error::TrailingBytes,
+        ),
         (
             frame(&[
                 8, 0, 0, // aor ""
@@ -376,6 +432,16 @@ fn chat_frames_are_version_2_and_hide_their_text() {
             3,
         ),
         (Msg::UsersChanged { revision: 7 }, 4),
+        (Msg::AvLeave { leg: 1 }, 5),
+        (Msg::AvSource { leg: 1, ssrc: 1 }, 5),
+        (
+            Msg::AvJoin {
+                leg: 1,
+                conference: String::new(),
+                offer: proto::Sdp::default(),
+            },
+            5,
+        ),
     ] {
         assert_eq!(proto::version_of(&m), v, "{m:?}");
         assert_eq!(proto::frame_version(&proto::encode(&m)), v, "{m:?}");
@@ -383,7 +449,18 @@ fn chat_frames_are_version_2_and_hide_their_text() {
     assert_eq!(proto::frame_version(&[0, 0, 0, 1, 99]), u16::MAX);
     assert_eq!(proto::frame_version(&[]), u16::MAX);
     // A v1 node refuses what it does not know (so a v2 node must not send it).
-    assert_eq!(proto::VERSION_MAX, 4);
+    assert_eq!(proto::VERSION_MAX, 5);
+    // SDP carries media keys: never in a log.
+    let join = Msg::AvJoin {
+        leg: 1,
+        conference: "c".into(),
+        offer: proto::Sdp(b"a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:SECRETKEY".to_vec()),
+    };
+    let shown = format!("{join:?}");
+    assert!(
+        !shown.contains("SECRETKEY") && shown.contains("51 bytes"),
+        "{shown}"
+    );
     let shown = format!("{:?}", chat(1, 1));
     assert!(!shown.contains("Zeile"), "{shown}");
     // Longer text is cut to the link limit, never refused by the sender.

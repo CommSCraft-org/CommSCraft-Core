@@ -12,11 +12,14 @@
 //! Version 2 adds the persistent chat rooms across nodes ([`Msg::ChatPost`], [`Msg::Chat`],
 //! [`Msg::RoomsChanged`]); version 3 their participants ([`Msg::RoomUsers`]); version 4 the
 //! directory's changes ([`Msg::UsersChanged`], SRV-SR-34; a node of version 3 learns them by
-//! polling the store, within the same deadline).
+//! polling the store, within the same deadline); version 5 the link between a front end and
+//! a media node ([`Msg::AvJoin`] … [`Msg::AvSource`]): the front end's focus asks, the media
+//! node's A/V MCU answers and reports. Legs are numbered by the front end and belong to the
+//! link: a media node keeps them apart per front end.
 
 /// Protocol versions this build speaks.
 pub const VERSION_MIN: u16 = 1;
-pub const VERSION_MAX: u16 = 4;
+pub const VERSION_MAX: u16 = 5;
 
 /// Largest frame payload.
 pub const MAX_FRAME: usize = 1024 * 1024;
@@ -66,6 +69,39 @@ pub enum Msg {
     /// (v4) An administrator changed the users: the store's directory is at `revision` now;
     /// the receiver loads it (if it has not yet) and revokes what it no longer allows.
     UsersChanged { revision: u64 },
+    /// (v5) Front end → media node: a new leg in `conference` with the client's SDP offer.
+    AvJoin {
+        leg: u64,
+        conference: String,
+        offer: Sdp,
+    },
+    /// (v5) Front end → media node: a new offer in the leg's dialog.
+    AvReoffer { leg: u64, offer: Sdp },
+    /// (v5) Media node → front end: the answer to the last offer of `leg`: `status` 200 with
+    /// the SDP, else the SIP status to refuse with (and no SDP).
+    AvAnswer { leg: u64, status: u16, sdp: Sdp },
+    /// (v5) Front end → media node: the leg ended.
+    AvLeave { leg: u64 },
+    /// (v5) Front end → media node: whether the leg's audio is mixed (mute).
+    AvHeard { leg: u64, heard: bool },
+    /// (v5) Media node → front end: the leg's media failed.
+    AvFailed { leg: u64 },
+    /// (v5) Media node → front end: the SSRC of the leg's audio.
+    AvSource { leg: u64, ssrc: u32 },
+}
+
+/// Largest SDP of an A/V message (the client's offers are a few KiB).
+pub const MAX_SDP: usize = 64 * 1024;
+
+/// An SDP body on the link. It carries media keys (SDES `a=crypto`) and ICE passwords, so it
+/// never shows in logs or panics (SRV-SR-16): `Debug` names only its length.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct Sdp(pub Vec<u8>);
+
+impl std::fmt::Debug for Sdp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<SDP, {} bytes>", self.0.len())
+    }
 }
 
 /// Users of a [`Msg::RoomUsers`], at most.
@@ -145,6 +181,13 @@ const T_CHAT: u8 = 10;
 const T_ROOMS_CHANGED: u8 = 11;
 const T_ROOM_USERS: u8 = 12;
 const T_USERS_CHANGED: u8 = 13;
+const T_AV_JOIN: u8 = 14;
+const T_AV_REOFFER: u8 = 15;
+const T_AV_ANSWER: u8 = 16;
+const T_AV_LEAVE: u8 = 17;
+const T_AV_HEARD: u8 = 18;
+const T_AV_FAILED: u8 = 19;
+const T_AV_SOURCE: u8 = 20;
 
 /// The protocol version that brought `msg`.
 pub fn version_of(msg: &Msg) -> u16 {
@@ -152,6 +195,13 @@ pub fn version_of(msg: &Msg) -> u16 {
         Msg::ChatPost(_) | Msg::Chat(_) | Msg::RoomsChanged => 2,
         Msg::RoomUsers { .. } => 3,
         Msg::UsersChanged { .. } => 4,
+        Msg::AvJoin { .. }
+        | Msg::AvReoffer { .. }
+        | Msg::AvAnswer { .. }
+        | Msg::AvLeave { .. }
+        | Msg::AvHeard { .. }
+        | Msg::AvFailed { .. }
+        | Msg::AvSource { .. } => 5,
         _ => 1,
     }
 }
@@ -164,6 +214,7 @@ pub fn frame_version(frame: &[u8]) -> u16 {
         Some(&t) if t <= T_ROOMS_CHANGED => 2,
         Some(&T_ROOM_USERS) => 3,
         Some(&T_USERS_CHANGED) => 4,
+        Some(&t) if (T_AV_JOIN..=T_AV_SOURCE).contains(&t) => 5,
         _ => u16::MAX,
     }
 }
@@ -189,6 +240,14 @@ fn put_text(out: &mut Vec<u8>, s: &str) {
 
 fn put_count(out: &mut Vec<u8>, n: usize) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes());
+}
+
+/// An SDP body: `u32` length + bytes, at most [`MAX_SDP`] (longer ones are not sent: the
+/// sender refuses them before).
+fn put_sdp(out: &mut Vec<u8>, b: &[u8]) {
+    let b = b.get(..MAX_SDP).unwrap_or(b);
+    out.extend_from_slice(&u32::try_from(b.len()).unwrap_or(0).to_be_bytes());
+    out.extend_from_slice(b);
 }
 
 fn put_str(out: &mut Vec<u8>, s: &str) {
@@ -279,6 +338,45 @@ pub fn encode(msg: &Msg) -> Vec<u8> {
             p.push(T_USERS_CHANGED);
             p.extend_from_slice(&revision.to_be_bytes());
         }
+        Msg::AvJoin {
+            leg,
+            conference,
+            offer,
+        } => {
+            p.push(T_AV_JOIN);
+            p.extend_from_slice(&leg.to_be_bytes());
+            put_str(&mut p, conference);
+            put_sdp(&mut p, &offer.0);
+        }
+        Msg::AvReoffer { leg, offer } => {
+            p.push(T_AV_REOFFER);
+            p.extend_from_slice(&leg.to_be_bytes());
+            put_sdp(&mut p, &offer.0);
+        }
+        Msg::AvAnswer { leg, status, sdp } => {
+            p.push(T_AV_ANSWER);
+            p.extend_from_slice(&leg.to_be_bytes());
+            p.extend_from_slice(&status.to_be_bytes());
+            put_sdp(&mut p, &sdp.0);
+        }
+        Msg::AvLeave { leg } => {
+            p.push(T_AV_LEAVE);
+            p.extend_from_slice(&leg.to_be_bytes());
+        }
+        Msg::AvHeard { leg, heard } => {
+            p.push(T_AV_HEARD);
+            p.extend_from_slice(&leg.to_be_bytes());
+            p.push(u8::from(*heard));
+        }
+        Msg::AvFailed { leg } => {
+            p.push(T_AV_FAILED);
+            p.extend_from_slice(&leg.to_be_bytes());
+        }
+        Msg::AvSource { leg, ssrc } => {
+            p.push(T_AV_SOURCE);
+            p.extend_from_slice(&leg.to_be_bytes());
+            p.extend_from_slice(&ssrc.to_be_bytes());
+        }
         Msg::RoomUsers { room, users } => {
             p.push(T_ROOM_USERS);
             put_str(&mut p, room);
@@ -326,6 +424,16 @@ impl Reader<'_> {
             1 => Ok(true),
             _ => Err(Error::BadString),
         }
+    }
+    /// An SDP body (see `put_sdp`): bounded, valid UTF-8.
+    fn sdp(&mut self) -> Result<Vec<u8>, Error> {
+        let n = usize::try_from(self.u32()?).map_err(|_| Error::TooLarge)?;
+        if n > MAX_SDP {
+            return Err(Error::TooLarge);
+        }
+        let b = self.take(n)?;
+        std::str::from_utf8(b).map_err(|_| Error::BadString)?;
+        Ok(b.to_vec())
     }
     fn string(&mut self) -> Result<String, Error> {
         let n = usize::from(self.u16()?);
@@ -444,6 +552,39 @@ pub fn decode(payload: &[u8]) -> Result<Msg, Error> {
         T_CHAT => Msg::Chat(chat(&mut r)?),
         T_ROOMS_CHANGED => Msg::RoomsChanged,
         T_USERS_CHANGED => Msg::UsersChanged { revision: r.u64()? },
+        T_AV_JOIN => Msg::AvJoin {
+            leg: r.u64()?,
+            conference: r.string()?,
+            offer: Sdp(r.sdp()?),
+        },
+        T_AV_REOFFER => Msg::AvReoffer {
+            leg: r.u64()?,
+            offer: Sdp(r.sdp()?),
+        },
+        T_AV_ANSWER => {
+            let leg = r.u64()?;
+            let status = r.u16()?;
+            let sdp = r.sdp()?;
+            // A status is a SIP final response; only 200 carries an answer.
+            if !(200..700).contains(&status) || (status == 200) == sdp.is_empty() {
+                return Err(Error::BadString);
+            }
+            Msg::AvAnswer {
+                leg,
+                status,
+                sdp: Sdp(sdp),
+            }
+        }
+        T_AV_LEAVE => Msg::AvLeave { leg: r.u64()? },
+        T_AV_HEARD => Msg::AvHeard {
+            leg: r.u64()?,
+            heard: r.bool()?,
+        },
+        T_AV_FAILED => Msg::AvFailed { leg: r.u64()? },
+        T_AV_SOURCE => Msg::AvSource {
+            leg: r.u64()?,
+            ssrc: r.u32()?,
+        },
         T_ROOM_USERS => {
             let room = r.string()?;
             let n = r.count(MAX_ROOM_USERS)?;
