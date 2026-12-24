@@ -504,30 +504,16 @@ impl Conferencing {
     /// Answers waiting longer than [`AV_ANSWER_WITHIN`]: 503 per leg. A dial-in's leg is
     /// released. A re-offer's leg ends too (BYE with `Reason: SIP;cause=503`): the media node
     /// may have taken the new offer the client now drops (RFC 3261 §14.2), so the client
-    /// dials in again. The core sends each reply where the leg's INVITE came from.
-    pub fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<(u64, Out)> {
+    /// dials in again. As [`Self::av_lost`]: the replies per leg, for the core to send where
+    /// each INVITE came from, and one roster per conference.
+    pub fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> (Vec<(u64, Out)>, Vec<Out>) {
         let late: Vec<u64> = self
             .av_pending
             .iter()
             .filter(|(_, p)| now >= p.since + AV_ANSWER_WITHIN)
             .map(|(l, _)| *l)
             .collect();
-        late.into_iter()
-            .flat_map(|leg| {
-                self.abandon(leg, now, rng)
-                    .into_iter()
-                    .map(move |o| (leg, o))
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-
-    /// The offer of leg `leg` gets no answer (late, node lost): 503 to its INVITE. A dial-in's
-    /// leg is released; a re-offer's leg ends with a BYE with `Reason: SIP;cause=503` (the
-    /// media node may hold the offer the client drops). Nothing waits: the leg's end alone.
-    fn abandon(&mut self, leg: u64, now: u64, rng: &mut dyn Random) -> Vec<Out> {
-        let (replies, rest) = self.av_lost(&[leg], now, rng);
-        replies.into_iter().map(|(_, o)| o).chain(rest).collect()
+        self.av_lost(&late, now, rng)
     }
 
     /// Whether leg `leg` waits for a media node's answer.
@@ -725,26 +711,17 @@ impl Conferencing {
         let mut out = Vec::new();
         let mut changed: BTreeMap<Key, BTreeSet<String>> = BTreeMap::new();
         for &leg in legs {
-            match self.av_pending.remove(&leg) {
-                Some(PendingAv {
-                    what: Waiting::DialIn(_),
-                    msg,
-                    ..
-                }) => {
+            // The offer gets no answer: 503 to its INVITE. A dial-in's leg is only released;
+            // a re-offer's leg ends below (the media node may hold the offer the client drops).
+            if let Some(p) = self.av_pending.remove(&leg) {
+                replies.push((
+                    leg,
+                    Out::Reply(reply(&p.msg, 503, "Service Unavailable", None)),
+                ));
+                if matches!(p.what, Waiting::DialIn(_)) {
                     self.av_media.leave(leg);
-                    replies.push((
-                        leg,
-                        Out::Reply(reply(&msg, 503, "Service Unavailable", None)),
-                    ));
                     continue;
                 }
-                Some(p) => {
-                    replies.push((
-                        leg,
-                        Out::Reply(reply(&p.msg, 503, "Service Unavailable", None)),
-                    ));
-                }
-                None => {}
             }
             if let Some((k, aor, ended)) = self.av_end(leg, Some(LOST), rng) {
                 out.extend(ended);
@@ -783,12 +760,11 @@ impl Conferencing {
         rng: &mut dyn Random,
     ) -> Option<(Key, String, Vec<Out>)> {
         let found = self.conferences.iter_mut().find_map(|(k, c)| {
-            let av_uri = c.av_uri();
-            c.members.iter_mut().find_map(|(aor, m)| {
+            let (aor, e) = c.members.iter_mut().find_map(|(aor, m)| {
                 let i = m.av.iter().position(|e| e.leg == leg)?;
-                let e = m.av.remove(i);
-                Some((k.clone(), aor.clone(), av_uri.clone(), e))
-            })
+                Some((aor.clone(), m.av.remove(i)))
+            })?;
+            Some((k.clone(), aor, c.av_uri(), e))
         });
         let (k, aor, av_uri, mut e) = found?;
         self.av_media.leave(leg);

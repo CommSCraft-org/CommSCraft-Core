@@ -602,13 +602,26 @@ impl Core {
     /// A/V answers that did not come in time: 503 to where each INVITE came from; answers
     /// nobody waits for any more (cancelled) are forgotten.
     fn av_late(&mut self, now: u64, rng: &mut dyn Random) -> Vec<Output> {
+        let ended = self.conferencing.av_late(now, rng);
+        self.av_ended(ended, now, rng)
+    }
+
+    /// What ending A/V legs at once brings: each reply where its INVITE came from, the rest
+    /// (BYEs, one roster per conference) as it is; waiters of legs gone are forgotten.
+    fn av_ended(
+        &mut self,
+        (replies, rest): (Vec<(u64, conf::Out)>, Vec<conf::Out>),
+        now: u64,
+        rng: &mut dyn Random,
+    ) -> Vec<Output> {
         let mut out = Vec::new();
-        for (leg, o) in self.conferencing.av_late(now, rng) {
+        for (leg, o) in replies {
             let to = self.waiter(leg);
             out.extend(self.conf_out_now(vec![o], to, now, rng));
         }
         let conferencing = &self.conferencing;
         self.av_waiting.retain(|leg, _| conferencing.av_waits(*leg));
+        out.extend(self.conf_out(rest, ReplyTo::Nobody, now, rng));
         out
     }
 
@@ -621,17 +634,8 @@ impl Core {
     /// in again), dial-ins still waiting get 503 where their INVITEs came from; one partial
     /// roster per conference.
     pub fn av_lost(&mut self, legs: &[u64], now: u64, rng: &mut dyn Random) -> Vec<Output> {
-        let (replies, rest) = self.conferencing.av_lost(legs, now, rng);
-        let mut out = Vec::new();
-        for (leg, o) in replies {
-            let to = self.waiter(leg);
-            out.extend(self.conf_out_now(vec![o], to, now, rng));
-        }
-        for leg in legs {
-            self.av_waiting.remove(leg);
-        }
-        out.extend(self.conf_out(rest, ReplyTo::Nobody, now, rng));
-        out
+        let ended = self.conferencing.av_lost(legs, now, rng);
+        self.av_ended(ended, now, rng)
     }
 
     /// The SSRC of a leg's audio, learned by the MCU: into the roster (`src-id`).

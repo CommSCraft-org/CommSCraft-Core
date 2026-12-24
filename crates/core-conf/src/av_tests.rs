@@ -594,10 +594,9 @@ fn a_media_node_that_does_not_answer_in_time_gets_503() {
         vec![503]
     );
     // Before the deadline nothing; at it 503 per leg and the leg is released.
-    assert!(e
-        .av_late(NOW + AV_ANSWER_WITHIN - 1, &mut Lcg(1))
-        .is_empty());
-    let late = e.av_late(NOW + AV_ANSWER_WITHIN, &mut Lcg(2));
+    let (none, rest) = e.av_late(NOW + AV_ANSWER_WITHIN - 1, &mut Lcg(1));
+    assert!(none.is_empty() && rest.is_empty());
+    let (late, _) = e.av_late(NOW + AV_ANSWER_WITHIN, &mut Lcg(2));
     let mut legs: Vec<u64> = late.iter().map(|(l, _)| *l).collect();
     legs.sort_unstable();
     assert_eq!(legs, vec![a, b]);
@@ -740,14 +739,9 @@ fn a_lost_media_node_also_ends_a_leg_whose_reoffer_waits() {
 fn a_reoffer_answered_too_late_ends_its_leg() {
     let (mut e, log) = av_engine(None);
     let leg = reoffer_waiting(&mut e, &log);
-    let out: Vec<Out> = e
-        .av_late(NOW + AV_ANSWER_WITHIN, &mut Lcg(4))
-        .into_iter()
-        .map(|(l, o)| {
-            assert_eq!(l, leg);
-            o
-        })
-        .collect();
+    let (late, rest) = e.av_late(NOW + AV_ANSWER_WITHIN, &mut Lcg(4));
+    assert!(late.iter().all(|(l, _)| *l == leg));
+    let out: Vec<Out> = late.into_iter().map(|(_, o)| o).chain(rest).collect();
     // The media node may have taken the offer the client drops: the leg ends, the client
     // dials in again.
     assert_eq!(replies(&out), vec![503]);

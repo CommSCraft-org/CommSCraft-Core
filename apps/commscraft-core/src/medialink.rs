@@ -364,6 +364,8 @@ enum Work {
     Frame(u64, Msg),
     Closed(u64),
     Report(Report),
+    /// A join answered later has its answer ready (the gather thread).
+    Gathered(u64),
 }
 
 /// The MCU of a media node with the legs of every front end.
@@ -463,7 +465,7 @@ impl<M: AvMedia> Worker<M> {
                 }
             }
             // A join's relayed candidates are in: its answer goes to the front end now.
-            Work::Report(Report::Gathered(local)) => {
+            Work::Gathered(local) => {
                 if let (Some((link, leg)), Some(r)) = (self.theirs(local), self.av.complete(local))
                 {
                     if r.is_err() {
@@ -498,15 +500,14 @@ impl<M: AvMedia> Worker<M> {
                 let front_end = self.links.get(&link).map_or("", |(f, _)| f.as_str());
                 let key = format!("{front_end}/{conference}");
                 match self.av.join(local, &key, &offer.0) {
-                    Ok(Answer::Now(sdp)) => {
-                        self.ours.insert((link, leg), local);
-                        self.to_link(link, answer(leg, Ok(sdp)));
-                    }
-                    // The answer follows with Report::Gathered; the leg counts already.
-                    Ok(Answer::Later) => {
-                        self.ours.insert((link, leg), local);
-                    }
                     Err(code) => self.to_link(link, answer(leg, Err(code))),
+                    // A later answer follows with Work::Gathered; the leg counts already.
+                    Ok(a) => {
+                        self.ours.insert((link, leg), local);
+                        if let Answer::Now(sdp) = a {
+                            self.to_link(link, answer(leg, Ok(sdp)));
+                        }
+                    }
                 }
             }
             Msg::AvReoffer { leg, offer } => {
@@ -539,15 +540,15 @@ pub async fn serve(cfg: Arc<Config>) -> Result<(), String> {
     let cluster = Arc::new(cfg.cluster.clone().ok_or("media node: no [cluster]")?);
     let (work_tx, work_rx) = mpsc::channel::<Work>(WORK_QUEUE);
     let reports = work_tx.clone();
-    let (av, max_legs) = crate::server::start_av(&cfg, move |r| {
-        // The media thread never waits; a full queue drops the report (see the front end).
-        // Gathered comes from the gather thread and waits for room: its answer is due.
-        if matches!(r, crate::avmcu::Report::Gathered(_)) {
-            let _ = reports.blocking_send(Work::Report(r));
-        } else {
+    let ready = work_tx.clone();
+    let (av, max_legs) = crate::server::start_av(
+        &cfg,
+        move |r| {
+            // The media thread never waits; a full queue drops the report (see the front end).
             let _ = reports.try_send(Work::Report(r));
-        }
-    })?;
+        },
+        move |leg| crate::avmcu::delivered(ready.try_send(Work::Gathered(leg))),
+    )?;
     let legs = Arc::new(AtomicU64::new(0));
     let worker = Worker::new(av, max_legs, legs.clone());
     listen(cluster, worker, work_tx, work_rx).await
@@ -835,7 +836,7 @@ mod tests {
         w.on(Work::Frame(1, join(7, "c", b"later")));
         assert!(a.try_recv().is_err(), "no answer before the report");
         assert_eq!(legs.load(Ordering::Relaxed), 1);
-        w.on(Work::Report(Report::Gathered(1)));
+        w.on(Work::Gathered(1));
         let Msg::AvAnswer {
             leg,
             status: code,
@@ -849,14 +850,14 @@ mod tests {
         assert_eq!(legs.load(Ordering::Relaxed), 1);
         // The second leg (MCU leg 2) fails at the end: 488, released.
         w.on(Work::Frame(1, join(8, "c", b"later")));
-        w.on(Work::Report(Report::Gathered(2)));
+        w.on(Work::Gathered(2));
         assert_eq!(status(a.try_recv().unwrap()), (8, 488));
         assert_eq!(legs.load(Ordering::Relaxed), 1);
         assert!(fake.0.lock().unwrap().contains(&"leave 2".to_string()));
         // A report for a leg that left meanwhile answers nobody.
         w.on(Work::Frame(1, join(9, "c", b"later")));
         w.on(Work::Frame(1, Msg::AvLeave { leg: 9 }));
-        w.on(Work::Report(Report::Gathered(3)));
+        w.on(Work::Gathered(3));
         assert!(a.try_recv().is_err());
         assert_eq!(legs.load(Ordering::Relaxed), 1);
     }

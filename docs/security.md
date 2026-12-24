@@ -747,7 +747,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     each subscriber gets one partial roster per conference with every user whose legs
     ended (RFC 4575 §3.7 lets a partial notification carry several `user` elements), not
     one per leg. A node with many legs thus cannot flood the front end and the clients
-    with notifications.
+    with notifications. Answers that come too late end the same way, all of one pass at
+    once.
   - Kubernetes (Helm `mediaNodes`): a StatefulSet of its own with roles `media` and `relay`
     only – no SIP listener and no SIP key (the health probes use the pod's node certificate),
     no store, no keytab, nothing kept across restarts. Each pod has its own node key
@@ -762,8 +763,9 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - A join that allocates on the own relay never blocks a thread the relay needs: its
     allocations run on a gather thread of the MCU, bounded to 1 s, and the answer follows
     (`Answer::Later`, the same path as a media node's answer, with its 10 s bound). The
-    report that the answer is ready waits for room in the core's queue (it is never
-    dropped, unlike the media thread's reports). Each pass of the gather thread takes every
+    note that the answer is ready has a path of its own: unlike the media thread's reports
+    it is never dropped; a full core queue gets it again on the next pass, without holding
+    up the other joins. Each pass of the gather thread takes every
     join that came meanwhile, so a burst of rejoins keeps the 1 s bound. A leg that leaves
     meanwhile (CANCEL) is dropped at once with its sockets and allocations, so INVITE and
     CANCEL in a loop hold no ports; a report that finds no waiting join changes nothing.

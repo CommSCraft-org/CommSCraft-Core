@@ -269,7 +269,10 @@ fn av(c: &mut Conferencing, added: &[Out], ct: &str, body: &[u8], rng: &mut Lcg)
                 }
                 c.on_request(&av_t, &cancel, &a, 1, rng)
             }
-            3 => c.av_late(100, rng).into_iter().map(|(_, o)| o).collect(),
+            3 => {
+                let (replies, rest) = c.av_late(100, rng);
+                replies.into_iter().map(|(_, o)| o).chain(rest).collect()
+            }
             // A lost node's legs at once (this one and a neighbour, which may not exist).
             _ => {
                 let (replies, rest) = c.av_lost(&[leg, leg.wrapping_add(1)], 1, rng);

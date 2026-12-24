@@ -2407,16 +2407,20 @@ impl Conferencing {
         let focus = c.focus_uri();
         // A user in the lobby sees only itself ([MS-CONFBAS] §3.4.4.2, p. 95), and only when
         // it is one of the changed users.
-        let own: HashMap<&str, String> = aors
+        let own: Vec<(&str, String)> = aors
             .iter()
-            .filter(|aor| c.members.get(**aor).is_some_and(|m| m.lobby))
+            .filter(|aor| {
+                c.members
+                    .get(**aor)
+                    .is_some_and(|m| m.lobby && !m.subs.is_empty())
+            })
             .map(|aor| (*aor, lobby_roster(c, aor)))
             .collect();
         let mut out = Vec::new();
         for (subscriber, m) in c.members.iter_mut() {
             let d = if m.lobby {
-                match own.get(subscriber.as_str()) {
-                    Some(own) => own.clone(),
+                match own.iter().find(|(a, _)| *a == subscriber.as_str()) {
+                    Some((_, own)) => own.clone(),
                     None => continue,
                 }
             } else {
