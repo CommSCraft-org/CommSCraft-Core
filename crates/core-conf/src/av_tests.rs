@@ -14,6 +14,10 @@ struct Log {
     later: bool,
     /// Answers this node's MCU has ready ([`AvMedia::complete`]).
     ready: Vec<(u64, Result<String, u16>)>,
+    /// Legs of the application sharing MCU.
+    screens: Vec<u64>,
+    /// The sharing answer takes the screen video in the wrong direction.
+    wrong_direction: bool,
 }
 
 struct FakeAv(Arc<Mutex<Log>>, Option<u16>);
@@ -46,6 +50,23 @@ impl AvMedia for FakeAv {
         };
         Ok(Answer::Now(format!(
             "v=0\r\nm=audio 4000 RTP/SAVP 9\r\na=x-leg:{leg}\r\n{video}"
+        )))
+    }
+    fn join_screen(&mut self, leg: u64, _: &str, offer: &[u8]) -> Result<Answer, u16> {
+        let mut l = self.0.lock().unwrap();
+        l.screens.push(leg);
+        if l.later {
+            return Ok(Answer::Later);
+        }
+        // The reverse direction of the role (as the MCU answers).
+        let sharer = String::from_utf8_lossy(offer).contains("role:sharer");
+        let direction = if sharer != l.wrong_direction {
+            "recvonly"
+        } else {
+            "sendonly"
+        };
+        Ok(Answer::Now(format!(
+            "v=0\r\nm=applicationsharing 0 TCP/RTP/AVP 127\r\nm=video 4004 RTP/SAVP 122\r\na=label:applicationsharing-video\r\na={direction}\r\na=x-leg:{leg}\r\n"
         )))
     }
     fn reoffer(&mut self, leg: u64, _: &[u8]) -> Result<Answer, u16> {
@@ -812,4 +833,292 @@ fn the_others_learn_at_once_that_a_replaced_leg_is_gone() {
         .into_iter()
         .any(|m| m.method() == Some("BENOTIFY") || m.method() == Some("NOTIFY")));
     assert_eq!(e.av_legs(), 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// The application sharing MCU ([MS-CONFAS] 20250520).
+
+fn as_engine() -> (Conferencing, Arc<Mutex<Log>>) {
+    let mut e = Conferencing::new(Config {
+        fqdn: "cs01.example.test".into(),
+        domains: vec!["example.test".into()],
+        av: true,
+        max_av_legs: 8,
+        ..Config::default()
+    });
+    let log = Arc::new(Mutex::new(Log::default()));
+    e.set_av_media(Box::new(FakeAv(log.clone(), None)));
+    let body = client::add_conference(
+        1,
+        ALICE,
+        FACTORY,
+        ID,
+        &[
+            client::McuType::Chat,
+            client::McuType::AudioVideo,
+            client::McuType::ApplicationSharing,
+        ],
+    )
+    .unwrap()
+    .replace(">32768<", ">0<");
+    assert_eq!(
+        c3p_answer(&create(&mut e, body)).code,
+        client::Code::Success
+    );
+    (e, log)
+}
+
+fn as_uri(e: &Conferencing) -> String {
+    format!(
+        "sip:alice@example.test;gruu;opaque=app:conf:applicationsharing:id:{}",
+        uri_id(e)
+    )
+}
+
+/// The client's offer to the application sharing MCU: the RDP line disabled in the role, the
+/// screen video line (CS-02, CS-03).
+fn share_offer(role: &str) -> Vec<u8> {
+    let direction = if role == "sharer" {
+        "sendonly"
+    } else {
+        "recvonly"
+    };
+    format!("v=0\r\nm=applicationsharing 0 TCP/RTP/AVP 127\r\na=x-applicationsharing-role:{role}\r\nm=video 5002 RTP/SAVP 122\r\na=label:applicationsharing-video\r\na={direction}\r\n").into_bytes()
+}
+
+fn invite_as(
+    e: &mut Conferencing,
+    aor: &str,
+    call_id: &str,
+    epid: &str,
+    body: Vec<u8>,
+) -> Vec<Out> {
+    let mut m = request("INVITE", &as_uri(e), aor, call_id, None);
+    m.push_header("Content-Type", "application/sdp");
+    m.body = body;
+    let t = e.target(&as_uri(e)).unwrap();
+    e.on_request(&t, &m, &who(aor, epid), NOW, &mut Lcg(17))
+}
+
+fn roster(e: &mut Conferencing, aor: &str, epid: &str, call_id: &str) -> client::Roster {
+    let mut r = client::Roster::default();
+    r.apply(&roster_of(e, aor, epid, call_id), &focus(e))
+        .unwrap();
+    r
+}
+
+#[test]
+fn one_sharer_shares_its_screen_to_the_viewers() {
+    let (mut e, log) = as_engine();
+    assert!(e.mcu_types().contains(&APPSHARING));
+    let ta = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    let _ = joined(&mut e, CAROL, "e3", "fc");
+    let f = focus(&e);
+    // CS-01: the MCU's URI from conf-uris.
+    let r = roster(&mut e, ALICE, "e1", "s1");
+    assert_eq!(r.as_uri.as_deref(), Some(as_uri(&e).as_str()));
+    // Alice shares: 200 with the MCU's answer, the MCU as Contact.
+    let out = invite_as(&mut e, ALICE, "ca", "e1", share_offer("sharer"));
+    let ok = reply_of(&out);
+    assert_eq!(ok.status_code(), Some(200));
+    assert!(ok
+        .single("Contact")
+        .unwrap()
+        .unwrap()
+        .contains("app:conf:applicationsharing:id:"));
+    assert_eq!(log.lock().unwrap().screens, vec![1]);
+    // CS-10, CA-13: the roster names her the sharer with her screen's source.
+    let r = roster(&mut e, BOB, "e2", "s2");
+    let sharer = r.screen_sharer().unwrap();
+    assert_eq!(sharer.uri, ALICE);
+    let src = sharer.endpoints.iter().find_map(|x| x.screen_source);
+    assert_eq!(src, Some(media_source_ids(1).1));
+    // Bob views.
+    assert_eq!(
+        status(&invite_as(&mut e, BOB, "cb", "e2", share_offer("viewer"))),
+        200
+    );
+    let r = roster(&mut e, CAROL, "e3", "s3");
+    let bob = r.participants.iter().find(|p| p.uri == BOB).unwrap();
+    assert!(bob.endpoints.iter().any(|x| x.sharing == Some(false)));
+    // Bob is an attendee: he may not share ([MS-CONFAS] §3.3.5.7.2, server mode 14).
+    let out = invite_as(&mut e, BOB, "cb2", "e2", share_offer("sharer"));
+    assert_eq!(status(&out), 403);
+    assert!(reply_of(&out)
+        .single("ms-diagnostics-public")
+        .unwrap()
+        .unwrap()
+        .starts_with("21002;"));
+    // Carol, made presenter, shares: Alice is ejected by BYE ([MS-CONFAS] §3.3.5.6), Carol is
+    // the sharer.
+    let roles = client::modify_user_roles(7, ALICE, &f, CAROL, client::Role::Presenter).unwrap();
+    let _ = info(&mut e, ALICE, "fa", &ta, roles);
+    let out = invite_as(&mut e, CAROL, "cc", "e3", share_offer("sharer"));
+    assert_eq!(status(&out), 200);
+    let bye = sends_to(&out, ALICE)
+        .into_iter()
+        .find(|m| m.method() == Some("BYE"))
+        .unwrap();
+    assert!(bye
+        .single("ms-diagnostics-public")
+        .unwrap()
+        .unwrap()
+        .starts_with("21000;"));
+    assert!(bye
+        .single("From")
+        .unwrap()
+        .unwrap()
+        .contains("applicationsharing"));
+    assert!(log.lock().unwrap().left.contains(&1));
+    let r = roster(&mut e, BOB, "e2", "s4");
+    assert_eq!(r.screen_sharer().unwrap().uri, CAROL);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Out::Audit(Audit::Av {
+            why: "sharer replaced",
+            ..
+        })
+    )));
+    // Carol made attendee again: her sharing ends with a BYE.
+    let roles = client::modify_user_roles(8, ALICE, &f, CAROL, client::Role::Attendee).unwrap();
+    let out = info(&mut e, ALICE, "fa", &ta, roles);
+    let bye = sends_to(&out, CAROL)
+        .into_iter()
+        .find(|m| m.method() == Some("BYE"))
+        .unwrap();
+    assert!(bye
+        .single("ms-diagnostics-public")
+        .unwrap()
+        .unwrap()
+        .starts_with("21002;"));
+    assert!(roster(&mut e, BOB, "e2", "s5").screen_sharer().is_none());
+    // Bob, viewing and made presenter, shares: his viewing leg ends with a BYE (the refused
+    // attempt above left it in place).
+    let roles = client::modify_user_roles(9, ALICE, &f, BOB, client::Role::Presenter).unwrap();
+    let _ = info(&mut e, ALICE, "fa", &ta, roles);
+    let out = invite_as(&mut e, BOB, "cb3", "e2", share_offer("sharer"));
+    assert_eq!(status(&out), 200);
+    let bye = sends_to(&out, BOB)
+        .into_iter()
+        .find(|m| m.method() == Some("BYE"))
+        .unwrap();
+    assert_eq!(bye.single("Call-ID").unwrap().unwrap(), "cb");
+    assert_eq!(
+        roster(&mut e, CAROL, "e3", "s6")
+            .screen_sharer()
+            .unwrap()
+            .uri,
+        BOB
+    );
+}
+
+/// A sharer's dial-in that a media node answers later is checked again on the answer: made
+/// attendee meanwhile, it does not share (403, 21002), and its leg is released. Audio and
+/// sharing of one endpoint may wait at the same time (separate legs, no 491).
+#[test]
+fn a_late_sharing_answer_is_checked_against_the_role() {
+    let (mut e, log) = as_engine();
+    log.lock().unwrap().later = true;
+    let ta = joined(&mut e, ALICE, "e1", "fa");
+    let _ = joined(&mut e, BOB, "e2", "fb");
+    let f = focus(&e);
+    let roles = client::modify_user_roles(7, ALICE, &f, BOB, client::Role::Presenter).unwrap();
+    let _ = info(&mut e, ALICE, "fa", &ta, roles);
+    let out = invite_as(&mut e, BOB, "cb", "e2", share_offer("sharer"));
+    assert_eq!(replies(&out), vec![100]);
+    let leg = pending(&out).unwrap();
+    assert_eq!(
+        replies(&invite_av(&mut e, BOB, "ca", None, "e2")),
+        vec![100]
+    );
+    // A second sharing dial-in of the endpoint meanwhile: 491 (RFC 3261 §14.2).
+    assert_eq!(
+        replies(&invite_as(&mut e, BOB, "cb2", "e2", share_offer("viewer"))),
+        vec![491]
+    );
+    let roles = client::modify_user_roles(8, ALICE, &f, BOB, client::Role::Attendee).unwrap();
+    let _ = info(&mut e, ALICE, "fa", &ta, roles);
+    let answer = "v=0\r\nm=applicationsharing 0 TCP/RTP/AVP 127\r\nm=video 4004 RTP/SAVP 122\r\na=label:applicationsharing-video\r\na=recvonly\r\n";
+    let out = e.av_answered(leg, Ok(answer.into()), NOW + 1, &mut Lcg(5));
+    let no = reply_of(&out);
+    assert_eq!(no.status_code(), Some(403));
+    assert!(no
+        .single("ms-diagnostics-public")
+        .unwrap()
+        .unwrap()
+        .starts_with("21002;"));
+    assert!(log.lock().unwrap().left.contains(&leg));
+    assert!(roster(&mut e, ALICE, "e1", "s1").screen_sharer().is_none());
+}
+
+#[test]
+fn sharing_offers_are_checked_and_kept_apart_from_audio() {
+    let (mut e, log) = as_engine();
+    let _ = joined(&mut e, ALICE, "e1", "fa");
+    // No m=applicationsharing line, two of them, no role: 488 (§3.3.5.2.1).
+    let video_only = b"v=0\r\nm=video 5002 RTP/SAVP 122\r\n".to_vec();
+    assert_eq!(
+        status(&invite_as(&mut e, ALICE, "c1", "e1", video_only)),
+        488
+    );
+    let mut two = share_offer("sharer");
+    two.extend_from_slice(
+        b"m=applicationsharing 0 TCP/RTP/AVP 127\r\na=x-applicationsharing-role:viewer\r\n",
+    );
+    assert_eq!(status(&invite_as(&mut e, ALICE, "c2", "e1", two)), 488);
+    let no_role = String::from_utf8(share_offer("sharer"))
+        .unwrap()
+        .replace("a=x-applicationsharing-role:sharer\r\n", "")
+        .into_bytes();
+    assert_eq!(status(&invite_as(&mut e, ALICE, "c3", "e1", no_role)), 488);
+    // A role against the screen video's direction: the media would take the other role.
+    let viewer_sending = String::from_utf8(share_offer("viewer"))
+        .unwrap()
+        .replace("a=recvonly", "a=sendonly")
+        .into_bytes();
+    assert_eq!(
+        status(&invite_as(&mut e, ALICE, "c3b", "e1", viewer_sending)),
+        488
+    );
+    assert!(log.lock().unwrap().screens.is_empty());
+    // The media's answer in the wrong direction: refused, the leg released.
+    log.lock().unwrap().wrong_direction = true;
+    assert_eq!(
+        status(&invite_as(&mut e, ALICE, "c4", "e1", share_offer("sharer"))),
+        488
+    );
+    assert_eq!(log.lock().unwrap().left, vec![1]);
+    log.lock().unwrap().wrong_direction = false;
+    // Audio and sharing from one endpoint: two legs, neither replaces the other.
+    assert_eq!(status(&invite_av(&mut e, ALICE, "ca", None, "e1")), 200);
+    assert_eq!(
+        status(&invite_as(&mut e, ALICE, "c5", "e1", share_offer("sharer"))),
+        200
+    );
+    assert_eq!(log.lock().unwrap().left, vec![1]);
+    let r = roster(&mut e, ALICE, "e1", "s1");
+    assert!(r
+        .own_audio(ALICE, "sip:alice@example.test;opaque=user:epid:x;gruu")
+        .is_some());
+    assert_eq!(r.screen_sharer().unwrap().uri, ALICE);
+    // Not in the conference: 404 as for audio.
+    assert_eq!(
+        status(&invite_as(&mut e, BOB, "cb", "e2", share_offer("viewer"))),
+        404
+    );
+    // A conference without the sharing MCU: no URI, 404.
+    let (mut plain, _) = av_engine(None);
+    let _ = joined(&mut plain, ALICE, "e1", "fa");
+    assert_eq!(roster(&mut plain, ALICE, "e1", "s2").as_uri, None);
+    assert_eq!(
+        status(&invite_as(
+            &mut plain,
+            ALICE,
+            "c6",
+            "e1",
+            share_offer("sharer")
+        )),
+        404
+    );
 }

@@ -180,8 +180,14 @@ fn only_conference_uris_of_our_domains_are_targets() {
     )
     .unwrap();
     assert_eq!(av.kind, Kind::AudioVideo);
-    let other = target(
+    let sharing = target(
         "sip:alice@example.test;gruu;opaque=app:conf:applicationsharing:id:ABCDEFGH",
+        &["example.test".into()],
+    )
+    .unwrap();
+    assert_eq!(sharing.kind, Kind::AppSharing);
+    let other = target(
+        "sip:alice@example.test;gruu;opaque=app:conf:data-conf:id:ABCDEFGH",
         &["example.test".into()],
     )
     .unwrap();

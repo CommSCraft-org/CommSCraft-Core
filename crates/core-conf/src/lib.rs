@@ -29,7 +29,7 @@ pub mod meetings;
 pub mod mime;
 pub mod pchat;
 
-pub use av::{media_source_ids, Answer, AvMedia, NoAv, AV, AV_ANSWER_WITHIN, LOST};
+pub use av::{media_source_ids, Answer, AvMedia, NoAv, APPSHARING, AV, AV_ANSWER_WITHIN, LOST};
 use c3p::{Admission, Role};
 use commscraft_core_auth::{response, Random, TxKey};
 use commscraft_sip_msg::Message;
@@ -247,6 +247,8 @@ pub enum Kind {
     Chat,
     /// The A/V MCU ([MS-CONFAV]).
     AudioVideo,
+    /// The application sharing MCU ([MS-CONFAS]).
+    AppSharing,
     /// An MCU type this node does not run.
     Other,
     /// The persistent chat pool and channel server of the user (`pchat`).
@@ -305,6 +307,7 @@ pub fn target(uri: &str, domains: &[String]) -> Option<Target> {
         "focus" => Kind::Focus,
         "chat" => Kind::Chat,
         "audio-video" => Kind::AudioVideo,
+        "applicationsharing" => Kind::AppSharing,
         _ => Kind::Other,
     };
     Some(Target {
@@ -478,6 +481,8 @@ struct Conference {
     join: String,
     /// The organizer asked for the A/V MCU (it runs if the node has one, `Config::av`).
     av: bool,
+    /// The organizer asked for the application sharing MCU (it runs with the A/V MCU).
+    share: bool,
     /// The audio filter rules of the A/V MCU (mediaFiltersRules).
     av_rules: av::Rules,
     /// SRV-SR-35: explicit role decisions of presenters (or a user about itself), kept for
@@ -500,6 +505,9 @@ impl Conference {
     }
     fn av_uri(&self) -> String {
         conf_uri(&self.organizer, AV, &self.id)
+    }
+    fn as_uri(&self) -> String {
+        conf_uri(&self.organizer, av::APPSHARING, &self.id)
     }
 
     /// `<msci:join-url>` when a Join Manager is configured and the link would parse back.
@@ -695,8 +703,11 @@ impl Conferencing {
     /// The MCU types this node offers ([MS-CONFPRO] §2.2.3.5, getAvailableMcuTypes).
     pub fn mcu_types(&self) -> Vec<&'static str> {
         let mut t = MCU_TYPES.to_vec();
+        // The application sharing MCU runs with the A/V MCU, on its media (video-based screen
+        // sharing; [MS-CONFAS]).
         if self.cfg.av {
             t.push(AV);
+            t.push(av::APPSHARING);
         }
         t
     }
@@ -741,7 +752,7 @@ impl Conferencing {
                 out.extend(self.pchat_flush(now, rng));
                 out
             }
-            Kind::Focus | Kind::Chat | Kind::AudioVideo => {
+            Kind::Focus | Kind::Chat | Kind::AudioVideo | Kind::AppSharing => {
                 let k = key(&t.organizer, &t.id);
                 let Some(c) = self.conferences.get(&k) else {
                     return vec![Out::Reply(reply(msg, 404, "Not Found", None))];
@@ -749,10 +760,13 @@ impl Conferencing {
                 match t.kind {
                     Kind::Focus => self.focus(&k, &method, msg, who, now, rng),
                     Kind::Chat => self.chat(&k, &method, msg, who, now, rng),
-                    _ if !(self.cfg.av && c.av) => {
-                        vec![Out::Reply(reply(msg, 404, "Not Found", None))]
+                    Kind::AppSharing if self.cfg.av && c.share => {
+                        self.avmcu(&k, &method, msg, who, now, rng, true)
                     }
-                    _ => self.avmcu(&k, &method, msg, who, now, rng),
+                    Kind::AudioVideo if self.cfg.av && c.av => {
+                        self.avmcu(&k, &method, msg, who, now, rng, false)
+                    }
+                    _ => vec![Out::Reply(reply(msg, 404, "Not Found", None))],
                 }
             }
         }
@@ -878,6 +892,7 @@ impl Conferencing {
             meeting: None,
             join: Conference::join_xml(&t.organizer, &uri_id, self.cfg.join_url_base.as_deref()),
             av: self.cfg.av && new.mcus.iter().any(|m| m == AV),
+            share: self.cfg.av && new.mcus.iter().any(|m| m == av::APPSHARING),
             av_rules: av::Rules::default(),
             decided: BTreeMap::new(),
         };
@@ -1273,6 +1288,16 @@ impl Conferencing {
                     return vec![answer(false, Some("userDoesntExist"), "")];
                 };
                 m.role = new;
+                // [MS-CONFAS] §3.3.5.7.2 (p. 26): attendees do not share; a sharer made
+                // attendee stops sharing.
+                let sharing: Vec<u64> = if new == Role::Attendee {
+                    m.av.iter()
+                        .filter(|e| e.share == Some(av::Share::Sharer))
+                        .map(|e| e.leg)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 // SRV-SR-35: kept for every further endpoint and re-join.
                 c.decided.insert(user.clone(), new);
                 let inner = format!(
@@ -1288,6 +1313,9 @@ impl Conferencing {
                     answer(true, None, &inner),
                     audit(action, Some(user.clone())),
                 ];
+                for leg in sharing {
+                    out.extend(self.av_stop_sharing(leg, rng));
+                }
                 out.extend(self.user_changed(k, &user, rng));
                 out
             }
@@ -1437,7 +1465,6 @@ impl Conferencing {
         }
         let focus = c.focus_uri();
         let chat = c.chat_uri();
-        let av_uri = c.av_uri();
         let mut out = Vec::new();
         for s in &mut m.subs {
             out.push(notify(
@@ -1450,7 +1477,7 @@ impl Conferencing {
                 rng,
             ));
         }
-        out.extend(self.av_release(&av_uri, aor, &mut m.av, None, rng));
+        out.extend(self.av_release(aor, &mut m.av, None, rng));
         for e in &mut m.chat {
             out.push(bye_msg(&self.cfg, &chat, aor, &e.epid, &mut e.dlg, rng));
         }
@@ -2222,9 +2249,8 @@ impl Conferencing {
             let mut changed: Vec<String> = Vec::new();
             let mut byes: Vec<(String, String, Dlg, bool)> = Vec::new();
             let mut end: Option<&'static str> = None;
-            let mut av_expired: Vec<(String, String, av::AvEp)> = Vec::new();
+            let mut av_expired: Vec<(String, av::AvEp)> = Vec::new();
             if let Some(c) = self.conferences.get_mut(&k) {
-                let av_uri = c.av_uri();
                 for (aor, m) in c.members.iter_mut() {
                     let before = (m.focus.len(), m.chat.len(), m.subs.len(), m.av.len());
                     for f in m.focus.iter().filter(|f| f.expires_at <= now) {
@@ -2234,7 +2260,7 @@ impl Conferencing {
                         byes.push((aor.clone(), e.epid.clone(), e.dlg.clone(), true));
                     }
                     for e in m.av.iter().filter(|e| e.expires_at <= now) {
-                        av_expired.push((av_uri.clone(), aor.clone(), e.clone()));
+                        av_expired.push((aor.clone(), e.clone()));
                     }
                     m.av.retain(|e| e.expires_at > now);
                     m.focus.retain(|f| f.expires_at > now);
@@ -2264,8 +2290,8 @@ impl Conferencing {
             for (aor, epid, dlg, chat) in byes {
                 out.push(self.bye(&k, &aor, &epid, dlg, chat, rng));
             }
-            for (uri, aor, e) in av_expired {
-                out.extend(self.av_release(&uri, &aor, &mut [e], None, rng));
+            for (aor, e) in av_expired {
+                out.extend(self.av_release(&aor, &mut [e], None, rng));
             }
             for aor in changed {
                 out.extend(self.after_change(&k, &aor, now, rng));
@@ -2295,9 +2321,8 @@ impl Conferencing {
         let mut out = Vec::new();
         let focus = c.focus_uri();
         let chat = c.chat_uri();
-        let av_uri = c.av_uri();
         for (aor, m) in c.members.iter_mut() {
-            out.extend(self.av_release(&av_uri, aor, &mut m.av, None, rng));
+            out.extend(self.av_release(aor, &mut m.av, None, rng));
             for e in &mut m.chat {
                 out.push(bye_msg(&self.cfg, &chat, aor, &e.epid, &mut e.dlg, rng));
             }
@@ -2511,8 +2536,7 @@ impl Conferencing {
         } else {
             ("ParticipantRemoved", "Participant Removed")
         };
-        let av_uri = c.av_uri();
-        let mut out = self.av_release(&av_uri, aor, &mut m.av, Some(bye_text), rng);
+        let mut out = self.av_release(aor, &mut m.av, Some(bye_text), rng);
         for s in &mut m.subs {
             let n = notify(
                 &self.cfg,
@@ -2725,7 +2749,7 @@ fn full_roster(c: &Conference) -> String {
         .as_deref()
         .map(|s| format!("<subject>{}</subject>", escape(s)))
         .unwrap_or_default();
-    let av_entry = if c.av {
+    let mut av_entry = if c.av {
         format!(
             "<entry><uri>{}</uri><display-text>{AV}</display-text><purpose>{AV}</purpose></entry>",
             escape(&c.av_uri())
@@ -2733,6 +2757,16 @@ fn full_roster(c: &Conference) -> String {
     } else {
         String::new()
     };
+    // [MS-CONFAS] §3.2.5.1.1 (p. 15): the client finds the MCU by the purpose.
+    let as_uri = c.share.then(|| c.as_uri());
+    if let Some(u) = &as_uri {
+        av_entry.push_str(&format!(
+            "<entry><uri>{}</uri><display-text>{}</display-text><purpose>{}</purpose></entry>",
+            escape(u),
+            av::APPSHARING,
+            av::APPSHARING
+        ));
+    }
     let mut doc = format!(
         "{}state=\"full\" version=\"{}\"><conference-description>{subject}<conf-uris><entry><uri>{}</uri><display-text>chat</display-text><purpose>chat</purpose></entry>{av_entry}</conf-uris>{}</conference-description><users state=\"full\">",
         roster_root(&focus),
@@ -2749,6 +2783,7 @@ fn full_roster(c: &Conference) -> String {
         c.locked,
         escape(&chat),
         if c.av { av::av_view_xml(&c.av_uri(), &c.av_rules) } else { String::new() }
+            + &as_uri.as_deref().map(av::as_view_xml).unwrap_or_default()
     ));
     doc
 }
