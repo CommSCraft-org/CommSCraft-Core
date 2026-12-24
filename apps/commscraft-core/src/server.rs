@@ -175,6 +175,10 @@ pub(crate) enum ToCore {
     Chats(Vec<commscraft_core_conf::ChatRecord>),
     /// The media of an A/V leg failed.
     AvFailed(u64),
+    /// A media node answered an A/V leg's offer (SDP, or the status to refuse with).
+    AvAnswered(u64, Result<String, u16>),
+    /// The media node of an A/V leg is lost.
+    AvLost(u64),
     /// The SSRC of a leg's audio (forwarding unit; the roster's `src-id`).
     AvSource(u64, u32),
     /// SRV-SR-38: the store's outcome for a change with a ticket (`true`: committed).
@@ -504,6 +508,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         if roles.edge {
             return crate::edge::run(cfg.clone(), shared.status.clone()).await;
         }
+        if roles.media {
+            return crate::medialink::serve(cfg.clone()).await;
+        }
         std::future::pending::<()>().await;
         return Ok(());
     }
@@ -699,30 +706,12 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             core
         }
     };
-    // The A/V MCU (SRV-SR-26): conference audio mixed on this node.
-    let core = match &cfg.av {
-        Some(a) => {
+    // The A/V MCU (SRV-SR-26): conference media on this node, or on the media nodes.
+    let remote = cfg.cluster.as_ref().filter(|c| !c.media.is_empty());
+    let core = match (&cfg.av, remote) {
+        (Some(_), _) => {
             let tx = core_tx.clone();
-            let address = a.address.ok_or("av: no address")?;
-            // Relayed candidates on this node's relay (checked: [relay] serves here).
-            let own = match (&cfg.relay, a.relay) {
-                (Some(r), true) => {
-                    let bind = r.bind_ip();
-                    let at = if bind.is_unspecified() {
-                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-                    } else {
-                        bind
-                    };
-                    Some(crate::avmcu::OwnRelay {
-                        server: std::net::SocketAddr::new(at, r.udp_port),
-                        keys: Arc::new(r.keys()?),
-                        minutes: r.lifetime_minutes,
-                        rfc8656: cfg.media.turn_rfc8656,
-                    })
-                }
-                _ => None,
-            };
-            let av = crate::avmcu::Av::start(address, a.ports, own, cfg.media.sfu, move |r| {
+            let (av, max_legs) = start_av(&cfg, move |r| {
                 // The media thread never waits on the core; a full queue drops the report
                 // (the dialog then ends with the conference or the endpoint; a source is
                 // reported again with its next packet).
@@ -730,19 +719,23 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     crate::avmcu::Report::Failed(leg) => ToCore::AvFailed(leg),
                     crate::avmcu::Report::Source(leg, ssrc) => ToCore::AvSource(leg, ssrc),
                 });
-            })?
-            .with_gcm(cfg.media.srtp_gcm)
-            .with_dtls(cfg.media.dtls_srtp);
-            audit::info(&format!(
-                "A/V MCU on: audio, media from {address} (ports {}), relay {}, at most {} legs",
-                a.ports
-                    .map_or("ephemeral".to_string(), |(l, h)| format!("{l}-{h}")),
-                if a.relay { "on" } else { "off" },
-                a.max_legs
-            ));
-            core.with_av(Box::new(av), a.max_legs)
+            })?;
+            core.with_av(Box::new(av), max_legs)
         }
-        None => core,
+        (None, Some(c)) => {
+            let media = crate::medialink::start_front_end(Arc::new(c.clone()), core_tx.clone())?;
+            audit::info(&format!(
+                "A/V MCU on the media nodes {}, at most {} legs",
+                c.media
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                c.media_legs
+            ));
+            core.with_av(Box::new(media), c.media_legs)
+        }
+        (None, None) => core,
     };
     // Sources the core has blocked: refused before the TLS handshake (GS++ BER.3.11).
     let blocked: Blocklist = Arc::new(Mutex::new(HashMap::new()));
@@ -1074,6 +1067,8 @@ async fn core_task(
                 Vec::new()
             }
             ToCore::AvFailed(leg) => core.av_failed(leg, now(), &mut rng),
+            ToCore::AvAnswered(leg, answer) => core.av_answered(leg, answer, now(), &mut rng),
+            ToCore::AvLost(leg) => core.av_lost(leg, now(), &mut rng),
             ToCore::AvSource(leg, ssrc) => core.av_source(leg, ssrc, now(), &mut rng),
             ToCore::Persisted(ticket, stored) => core.persisted(ticket, stored, now(), &mut rng),
             ToCore::Revoke(announce) => {
@@ -1573,4 +1568,43 @@ mod tests {
         assert!(drained(5, true, 160, Some(160)));
         assert!(!drained(5, true, 100, None));
     }
+}
+
+/// The A/V MCU of this node from `[av]` and `[media]` (SRV-SR-26), reporting with `report`:
+/// the MCU and its bound of legs.
+pub(crate) fn start_av(
+    cfg: &Config,
+    report: impl Fn(crate::avmcu::Report) + Send + 'static,
+) -> Result<(crate::avmcu::Av, usize), String> {
+    let a = cfg.av.as_ref().ok_or("av: not configured")?;
+    let address = a.address.ok_or("av: no address")?;
+    // Relayed candidates on this node's relay (checked: [relay] serves here).
+    let own = match (&cfg.relay, a.relay) {
+        (Some(r), true) => {
+            let bind = r.bind_ip();
+            let at = if bind.is_unspecified() {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+            } else {
+                bind
+            };
+            Some(crate::avmcu::OwnRelay {
+                server: std::net::SocketAddr::new(at, r.udp_port),
+                keys: Arc::new(r.keys()?),
+                minutes: r.lifetime_minutes,
+                rfc8656: cfg.media.turn_rfc8656,
+            })
+        }
+        _ => None,
+    };
+    let av = crate::avmcu::Av::start(address, a.ports, own, cfg.media.sfu, report)?
+        .with_gcm(cfg.media.srtp_gcm)
+        .with_dtls(cfg.media.dtls_srtp);
+    audit::info(&format!(
+        "A/V MCU on: audio, media from {address} (ports {}), relay {}, at most {} legs",
+        a.ports
+            .map_or("ephemeral".to_string(), |(l, h)| format!("{l}-{h}")),
+        if a.relay { "on" } else { "off" },
+        a.max_legs
+    ));
+    Ok((av, a.max_legs))
 }

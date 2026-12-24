@@ -151,8 +151,16 @@ media in the program (`avmcu.rs`: per leg the CommSCraft Connect client's call m
 
 Design (inference unless cited):
 - **Placement.** The A/V MCU runs on the conference's node (the organizer's home node), next
-  to the focus; there is no focus–MCU protocol (our own design, out of the specification's
-  scope). An MCU factory and media nodes come later.
+  to the focus, or on media nodes of its own (SRV-SR-56). The focus–MCU interface is our own
+  design, out of the specification's scope: a function call in-process, cluster protocol
+  version 5 to a media node (`AvJoin`, `AvReoffer`, `AvLeave`, `AvHeard` from the front end;
+  `AvAnswer`, `AvFailed`, `AvSource` from the media node).
+  - A front end with `[[cluster.media]]` dials each media node over mutual TLS. A conference's
+    first leg picks the connected media node with the fewest legs, and its other legs follow
+    it there.
+  - The INVITE gets 100 Trying and waits up to 10 s for the node's answer (else 503).
+  - When a media node is lost, the dialogs of its legs end with `Reason: SIP;cause=503`, and
+    the client dials in again on another node.
 - **Media.** The MCU answers the client's offer with host candidates on `[av].address`
   (UDP ports from `[av].ports`, else ephemeral) and, with `[av].relay`, relayed candidates
   on the node's own relay (reached over loopback, a token per leg; in Kubernetes the only

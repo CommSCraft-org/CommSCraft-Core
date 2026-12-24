@@ -27,9 +27,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 /// Time for the TLS handshake and the `Hello` exchange.
-const HANDSHAKE: Duration = Duration::from_secs(10);
+pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Longest pause between reconnection attempts.
-const MAX_BACKOFF: u64 = 10;
+pub(crate) const MAX_BACKOFF: u64 = 10;
 
 pub type Shared = Arc<Mutex<Membership>>;
 
@@ -479,7 +479,7 @@ pub(crate) fn report(changes: &[Change]) {
     }
 }
 
-async fn read_msg<R: AsyncRead + Unpin>(
+pub(crate) async fn read_msg<R: AsyncRead + Unpin>(
     r: &mut R,
     d: &mut Decoder,
     buf: &mut [u8],
@@ -497,7 +497,7 @@ async fn read_msg<R: AsyncRead + Unpin>(
     }
 }
 
-async fn send<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<(), String> {
+pub(crate) async fn send<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<(), String> {
     w.write_all(&proto::encode(m))
         .await
         .map_err(|e| e.to_string())?;
@@ -751,6 +751,8 @@ mod tests {
             down_after: 3,
             hand_over_per_second: 20,
             drain_seconds: 60,
+            media: Vec::new(),
+            media_legs: 500,
             nodes: ports
                 .iter()
                 .map(|(n, p)| ClusterNode {

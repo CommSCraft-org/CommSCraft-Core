@@ -556,7 +556,7 @@ impl Relay {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Cluster {
-    /// This node's id (one of `nodes`).
+    /// This node's id (one of `nodes`, or of `media` on a media node).
     pub node: String,
     /// Address for the other nodes.
     pub listen: SocketAddr,
@@ -579,7 +579,27 @@ pub struct Cluster {
     /// once).
     #[serde(default = "default_drain_seconds")]
     pub drain_seconds: u64,
+    /// The front ends (on a media node: those that may place legs here).
     pub nodes: Vec<ClusterNode>,
+    /// Media nodes (role `media` without `frontend`): a front end places the A/V legs of its
+    /// conferences there; a media node names itself here.
+    #[serde(default)]
+    pub media: Vec<MediaNode>,
+    /// A/V legs this front end places on the media nodes, at most (all conferences).
+    #[serde(default = "default_media_legs")]
+    pub media_legs: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MediaNode {
+    pub id: String,
+    /// `host:port` of the media node's cluster listener.
+    pub address: String,
+}
+
+fn default_media_legs() -> usize {
+    500
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -1315,8 +1335,19 @@ impl Config {
                 "roles: [av] needs the media role".into()
             });
         }
-        if r.media && !r.frontend {
-            return Err("roles: media runs on a front end for now (add frontend)".into());
+        let media_node = self.cluster.as_ref().is_some_and(Cluster::is_media_node);
+        let remote_media = self.cluster.as_ref().is_some_and(|c| !c.media.is_empty());
+        if r.media && !r.frontend && !media_node {
+            // A media node of its own is named in [[cluster.media]], where the front ends
+            // find it.
+            return Err("roles: media without frontend needs [cluster] naming this node in [[cluster.media]]".into());
+        }
+        if media_node && (r.frontend || r.web || r.edge || !r.media) {
+            return Err("roles: a node in [[cluster.media]] runs media (and relay) only".into());
+        }
+        if r.frontend && r.media && remote_media {
+            // One place for the legs: the A/V MCU here or on the media nodes.
+            return Err("roles: a front end with [[cluster.media]] runs no media itself".into());
         }
         if r.web != self.autodiscover.is_some() {
             return Err(if r.web {
@@ -1355,7 +1386,8 @@ impl Config {
         if !r.frontend {
             for (name, set) in [
                 ("websocket", self.websocket.is_some()),
-                ("cluster", self.cluster.is_some()),
+                // A media node's [cluster] names the front ends it serves.
+                ("cluster", self.cluster.is_some() && !media_node),
                 ("ldap", self.ldap.is_some()),
                 ("ntlm_test_mode", self.ntlm_test_mode.is_some()),
                 ("persistent_chat", self.persistent_chat.is_some()),
@@ -1950,8 +1982,18 @@ impl Directory {
 }
 
 impl Cluster {
+    /// Whether this node is one of the media nodes.
+    pub fn is_media_node(&self) -> bool {
+        self.media.iter().any(|m| m.id == self.node)
+    }
+
     fn check(&self) -> Result<(), String> {
-        let ids: Vec<&str> = self.nodes.iter().map(|n| n.id.as_str()).collect();
+        let ids: Vec<&str> = self
+            .nodes
+            .iter()
+            .map(|n| n.id.as_str())
+            .chain(self.media.iter().map(|m| m.id.as_str()))
+            .collect();
         if let Some(bad) = ids
             .iter()
             .find(|i| !commscraft_core_cluster::valid_node_id(i))
@@ -1973,6 +2015,9 @@ impl Cluster {
         if !unique.contains(self.node.as_str()) {
             return Err("cluster.node must be one of cluster.nodes".into());
         }
+        if !(1..=100_000).contains(&self.media_legs) {
+            return Err("cluster: media_legs 1 … 100000".into());
+        }
         if !(1..=10_000).contains(&self.hand_over_per_second) {
             return Err("cluster: hand_over_per_second 1 … 10000".into());
         }
@@ -1990,6 +2035,11 @@ impl Cluster {
             v.rsplit_once(':')
                 .is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok_and(|p| p > 0))
         };
+        for m in &self.media {
+            if !host_port(&m.address) {
+                return Err(format!("cluster: address of {:?} must be host:port", m.id));
+            }
+        }
         for n in &self.nodes {
             if !host_port(&n.address) {
                 return Err(format!("cluster: address of {:?} must be host:port", n.id));
@@ -2030,6 +2080,7 @@ impl Cluster {
     }
 
     /// The membership configuration.
+    /// The membership configuration (front ends only: media nodes hold no partitions).
     pub fn membership(&self) -> commscraft_core_cluster::membership::Config {
         commscraft_core_cluster::membership::Config {
             node: self.node.clone(),
@@ -2309,6 +2360,59 @@ sdes = false
             ("roles = [\"frontend\"]", web.to_string()),
             ("roles = [\"relay\"]", format!("{relay}{ws}")),
             ("roles = [\"web\"]", format!("{web}{ws}")),
+        ] {
+            assert!(with(roles, &rest).is_err(), "{roles} {rest}");
+        }
+    }
+
+    /// SRV-SR-56: a media node runs media (and relay) only, is named in [[cluster.media]],
+    /// and a front end with media nodes runs no MCU itself.
+    #[test]
+    fn media_nodes_stand_apart() {
+        let av = "[av]\naddress = \"192.0.2.51\"\n";
+        let cluster = |node: &str, extra: &str| {
+            format!(
+                "[cluster]\nnode = \"{node}\"\nlisten = \"0.0.0.0:5070\"\nca = \"/c\"\ncertificate = \"/n\"\nprivate_key = \"/k\"\n{extra}[[cluster.nodes]]\nid = \"fe-0\"\naddress = \"fe-0.fe:5070\"\nsip = \"fe-0.example.org:5061\"\n[[cluster.media]]\nid = \"media-0\"\naddress = \"media-0.media:5070\"\n"
+            )
+        };
+        let with = |roles: &str, rest: &str| Config::parse(&format!("{roles}\n{GOOD}\n{rest}"));
+        // The media node and the front end that places its legs there.
+        let m = with(
+            "roles = [\"media\"]",
+            &format!("{av}{}", cluster("media-0", "")),
+        )
+        .unwrap();
+        let c = m.cluster.as_ref().unwrap();
+        assert!(m.roles().media && !m.roles().frontend && c.is_media_node());
+        let f = with("roles = [\"frontend\"]", &cluster("fe-0", "")).unwrap();
+        let c = f.cluster.as_ref().unwrap();
+        assert!(!c.is_media_node());
+        assert_eq!((c.media.len(), c.media_legs), (1, 500));
+        assert!(with("", &cluster("fe-0", "media_legs = 20\n")).is_ok());
+        for (roles, rest) in [
+            // A media node without [cluster], or not named as one.
+            ("roles = [\"media\"]", av.to_string()),
+            (
+                "roles = [\"media\"]",
+                format!("{av}{}", cluster("fe-0", "")),
+            ),
+            // A media node is nothing else.
+            (
+                "roles = [\"frontend\", \"media\"]",
+                format!("{av}{}", cluster("media-0", "")),
+            ),
+            // One place for the legs.
+            (
+                "roles = [\"frontend\", \"media\"]",
+                format!("{av}{}", cluster("fe-0", "")),
+            ),
+            // Bounds and unique ids.
+            ("", cluster("fe-0", "media_legs = 0\n")),
+            ("", cluster("fe-0", "").replace("media-0", "fe-0")),
+            (
+                "",
+                cluster("fe-0", "").replace("media-0.media:5070", "media-0"),
+            ),
         ] {
             assert!(with(roles, &rest).is_err(), "{roles} {rest}");
         }
