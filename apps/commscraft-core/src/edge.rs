@@ -29,6 +29,7 @@ use commscraft_core_edge::{
     encode, AuthError, Decoder, Frame, Idp, WebReply, WebRequest, MAX_HEADERS, MAX_TEXT, MAX_VALUE,
     MAX_VALUES, VERSION,
 };
+use commscraft_core_frontend::lockout::Source;
 use commscraft_core_web::admin::Status;
 use commscraft_sip_msg::Limits;
 use futures_util::{SinkExt, StreamExt};
@@ -123,15 +124,35 @@ impl Tunnels {
     }
 }
 
-/// Client connections per source address.
+/// A listener on `addr`; on the unspecified IPv6 address (`[::]`) for IPv4 and IPv6 alike,
+/// with `IPV6_V6ONLY` off explicitly – not the system's default (`bindv6only`, other systems).
+fn listen_both(addr: SocketAddr) -> std::io::Result<TcpListener> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        s.set_only_v6(false)?;
+    }
+    // As tokio's own bind on Unix: a restart need not wait for TIME_WAIT.
+    #[cfg(unix)]
+    s.set_reuse_address(true)?;
+    s.set_nonblocking(true)?;
+    s.bind(&addr.into())?;
+    s.listen(1024)?;
+    TcpListener::from_std(s.into())
+}
+
+/// Client connections per source: an IPv4 address, or an IPv6 /64 – a client has the whole
+/// prefix to choose addresses from, so counting addresses would not bound it (the same rule as
+/// the front end's admission).
 #[derive(Default)]
-struct Sources(Mutex<HashMap<IpAddr, usize>>);
+struct Sources(Mutex<HashMap<Source, usize>>);
 
 /// Holds one connection of a source; frees it when dropped.
-struct SourceSlot(Arc<Sources>, IpAddr);
+struct SourceSlot(Arc<Sources>, Source);
 
 impl Sources {
     fn take(self: &Arc<Self>, ip: IpAddr, max: usize) -> Option<SourceSlot> {
+        let ip = Source::from(ip);
         let mut m = self.0.lock().ok()?;
         let n = m.entry(ip).or_insert(0);
         if *n >= max {
@@ -255,9 +276,7 @@ pub async fn run(
         turn_rfc8656: cfg.media.turn_rfc8656,
         sfu: cfg.media.sfu,
     });
-    let clients = TcpListener::bind(e.listen)
-        .await
-        .map_err(|x| format!("{}: {x}", e.listen))?;
+    let clients = listen_both(e.listen).map_err(|x| format!("{}: {x}", e.listen))?;
     let tunnels_at = TcpListener::bind(e.tunnel_listen)
         .await
         .map_err(|x| format!("{}: {x}", e.tunnel_listen))?;
@@ -287,6 +306,9 @@ pub async fn run(
             }
             r = clients.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
+                // On `[::]` IPv4 clients come as `::ffff:a.b.c.d`: as what they are, for the
+                // limits, the blocked list, the logs and the relay.
+                let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
                 let Some(slot) = sources.take(peer.ip(), max_per_source) else {
                     refused(&status, &format!("edge: {} has {max_per_source} connections; refused", peer.ip()));
                     continue;
