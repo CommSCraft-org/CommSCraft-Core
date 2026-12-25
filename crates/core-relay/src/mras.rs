@@ -25,7 +25,9 @@ pub const MAX_PER_REQUEST: usize = 8;
 pub const MAX_BODY: usize = 16 * 1024;
 const MAX_URI: usize = 512;
 
-/// Where the relay is reached. One interface (no edge yet): it is announced as `intranet`.
+/// Where a relay is reached: the intranet one (`Config::relay`) and, with an edge in the DMZ,
+/// the internet one (`Config::internet`), as the TURN server with two interfaces of
+/// [MS-AVEDGEA] 20250520 §1.5.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Relay {
     /// The name for load-balanced requests; the address when not set.
@@ -41,7 +43,11 @@ pub struct Relay {
 #[derive(Debug)]
 pub struct Config {
     pub keys: Keys,
+    /// The relay for clients inside (`intranet`).
     pub relay: Relay,
+    /// The relay for clients outside (`internet`), on the edge; `None`: no relay towards the
+    /// internet.
+    pub internet: Option<Relay>,
     /// The configured lifetime in minutes (at most [`DEFAULT_MINUTES`]·3 by configuration).
     pub minutes: u32,
 }
@@ -143,6 +149,24 @@ fn lower_version(v: &str) -> &'static str {
         3 => "2.0",
         _ => SERVER_VERSION,
     }
+}
+
+/// One `mediaRelay` (§2.2.4.4, p. 17): its location, the address (`directip`, §3.1.5.4) or
+/// the name, the UDP port and the TCP port when it serves TCP.
+fn media_relay(location: &str, r: &Relay, direct: bool) -> String {
+    let host = if direct {
+        format!("<directIPAddress>{}</directIPAddress>", r.address)
+    } else {
+        let h = r.host.clone().unwrap_or_else(|| r.address.to_string());
+        format!("<hostName>{}</hostName>", escape(&h))
+    };
+    format!(
+        "<mediaRelay><location>{location}</location>{host}<udpPort>{}</udpPort>{}</mediaRelay>",
+        r.udp_port,
+        r.tcp_port
+            .map(|p| format!("<tcpPort>{p}</tcpPort>"))
+            .unwrap_or_default()
+    )
 }
 
 fn media_type(msg: &Message) -> String {
@@ -390,12 +414,12 @@ pub fn answer(cfg: &Config, msg: &Message, aor: &str, now: u64) -> Answer {
     if req.creds.iter().any(|c| !same_user(&c.identity, aor)) {
         return refuse("identity is not the signed-in user");
     }
-    if req
-        .creds
-        .iter()
-        .any(|c| c.location.as_deref() == Some("internet"))
+    if cfg.internet.is_none()
+        && req
+            .creds
+            .iter()
+            .any(|c| c.location.as_deref() == Some("internet"))
     {
-        // No relay interface towards the internet before the edge role (P8).
         return refuse("no internet relay");
     }
     let mut out = response_xml(&version, version != "1.0", Some(&req), "OK");
@@ -414,25 +438,19 @@ pub fn answer(cfg: &Config, msg: &Message, aor: &str, now: u64) -> Answer {
         };
         let user = commscraft_sipae::base64::encode(t.username.as_bytes());
         let pass = zeroize::Zeroizing::new(commscraft_sipae::base64::encode(t.password.as_bytes()));
-        let host = if req.direct {
-            format!("<directIPAddress>{}</directIPAddress>", cfg.relay.address)
-        } else {
-            let h = cfg
-                .relay
-                .host
-                .clone()
-                .unwrap_or_else(|| cfg.relay.address.to_string());
-            format!("<hostName>{}</hostName>", escape(&h))
-        };
+        // §3.1.5.1 (p. 23): the relays of the location asked for, else both interfaces.
+        let relays: String = [
+            ("intranet", Some(&cfg.relay)),
+            ("internet", cfg.internet.as_ref()),
+        ]
+        .into_iter()
+        .filter(|(l, _)| c.location.as_deref().is_none_or(|w| w == *l))
+        .filter_map(|(l, r)| r.map(|r| media_relay(l, r, req.direct)))
+        .collect();
         out.push_str(&format!(
-            "<credentialsResponse credentialsRequestID=\"{}\"><credentials><username>{user}</username><password>{}</password><duration>{minutes}</duration></credentials><mediaRelayList><mediaRelay><location>intranet</location>{host}<udpPort>{}</udpPort>{}</mediaRelay></mediaRelayList></credentialsResponse>",
+            "<credentialsResponse credentialsRequestID=\"{}\"><credentials><username>{user}</username><password>{}</password><duration>{minutes}</duration></credentials><mediaRelayList>{relays}</mediaRelayList></credentialsResponse>",
             escape(&c.id),
             pass.as_str(),
-            cfg.relay.udp_port,
-            cfg.relay
-                .tcp_port
-                .map(|p| format!("<tcpPort>{p}</tcpPort>"))
-                .unwrap_or_default()
         ));
     }
     out.push_str("</response>");

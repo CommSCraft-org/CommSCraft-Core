@@ -20,6 +20,13 @@ fuzz_target!(|data: &[u8]| {
             udp_port: 3478,
             tcp_port: None,
         },
+        // Both interfaces when the first byte's second bit is set ([MS-AVEDGEA] §1.5).
+        internet: head.first().is_some_and(|b| b & 2 == 2).then(|| mras::Relay {
+            host: Some("edge.example.test".into()),
+            address: std::net::IpAddr::from([198, 51, 100, 51]),
+            udp_port: 3478,
+            tcp_port: Some(443),
+        }),
         minutes: 480,
     };
     let mut m = Message::request("SERVICE", &mras::uri(A));

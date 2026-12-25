@@ -354,8 +354,14 @@ fn start_directory_watch(cfg: &Config, shared: &Shared, core: Option<mpsc::Sende
     ));
 }
 
-/// Starts the media relay (TURN) of `[relay]` on this node.
-fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result<(), String> {
+/// Starts the media relay (TURN) of `[relay]` on this node. With the edge role on the same
+/// node and the relay's TCP port the edge's port, TURN over TLS shares the edge's port 443: the
+/// edge hands the connections over (returned sender).
+fn start_turn(
+    cfg: &Config,
+    r: &crate::config::Relay,
+    shared: &Shared,
+) -> Result<Option<mpsc::Sender<crate::relay::Handoff>>, String> {
     let service = cfg.service_ports();
     let mut nonce_key = [0u8; 32];
     getrandom::fill(&mut nonce_key).map_err(|_| "relay: no entropy")?;
@@ -364,13 +370,31 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
     // RFC 8656 over TLS on the relay's TCP port (§3.1, SRV-SR-33), with the server's certificate
     // (it must name the relay's host as well); silence ends a connection once the longest
     // allocation lifetime is over.
-    let tls = match (cfg.media.turn_rfc8656, r.tcp_port) {
-        (true, Some(port)) => Some((
-            port,
-            crate::tls::server_config(&cfg.server.certificate, &cfg.server.private_key)?,
-            Duration::from_secs(u64::from(turn_cfg.max_lifetime).saturating_add(60)),
-        )),
-        _ => None,
+    let idle = Duration::from_secs(u64::from(turn_cfg.max_lifetime).saturating_add(60));
+    // The edge's own socket: the same port on an overlapping address (either on all addresses,
+    // or both on the same one); on another address the relay keeps a listener of its own.
+    let edge_port = cfg
+        .edge
+        .as_ref()
+        .filter(|_| cfg.roles().edge)
+        .filter(|e| {
+            let (a, b) = (e.listen.ip(), r.bind_ip());
+            a.is_unspecified() || b.is_unspecified() || a == b
+        })
+        .map(|e| e.listen.port());
+    let (tls, handoff) = match (cfg.media.turn_rfc8656, r.tcp_port) {
+        (true, Some(port)) => {
+            let (from, handoff) = if Some(port) == edge_port {
+                let (tx, rx) = mpsc::channel(crate::relay::HANDOFF_QUEUE);
+                (crate::relay::TlsFrom::Edge(rx), Some(tx))
+            } else {
+                let config =
+                    crate::tls::server_config(&cfg.server.certificate, &cfg.server.private_key)?;
+                (crate::relay::TlsFrom::Listen(config), None)
+            };
+            (Some(crate::relay::Tls { port, idle, from }), handoff)
+        }
+        _ => (None, None),
     };
     let turn = commscraft_core_relay::turn::Turn::new(turn_cfg, r.keys()?, nonce_key);
     let media_node = cfg
@@ -390,9 +414,14 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
         "relay: TURN on {}:{}/udp{} (bound to {}), relay ports {}-{}, IPv6 {}",
         at.announce,
         at.udp_port,
-        at.tls
-            .as_ref()
-            .map_or_else(String::new, |(p, _, _)| format!(" and {p}/tls")),
+        at.tls.as_ref().map_or_else(String::new, |t| {
+            let shared = matches!(t.from, crate::relay::TlsFrom::Edge(_));
+            format!(
+                " and {}/tls{}",
+                t.port,
+                if shared { " (the edge's port)" } else { "" }
+            )
+        }),
         at.turn_bind,
         at.ports.0,
         at.ports.1,
@@ -409,7 +438,7 @@ fn start_turn(cfg: &Config, r: &crate::config::Relay, shared: &Shared) -> Result
             std::process::exit(1);
         }
     });
-    Ok(())
+    Ok(handoff)
 }
 
 pub async fn run(cfg: Config) -> Result<(), String> {
@@ -441,6 +470,12 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         oidc: Arc::default(),
         directory_events: Arc::default(),
         relay_revocations: Arc::default(),
+        edge_revocations: match (&cfg.edge_link, &cfg.relay) {
+            (Some(_), Some(r)) => Some(Arc::new(crate::directory::Recent::new(
+                u64::from(r.lifetime_minutes).saturating_mul(60),
+            ))),
+            _ => None,
+        },
         core_keys: Arc::new(core_keys.clone()),
     };
     let n = shared.reload().await.map_err(|e| format!("store: {e}"))?;
@@ -491,10 +526,13 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     if !roles.frontend {
         // No SIP listener, no Kerberos keytab, no core: only the relay and the web services
         // (started above) with the admin API and the health probes (SRV-SR-29).
-        if let Some(r) = cfg.relay.as_ref().filter(|r| r.serve) {
-            r.mras_config()?;
-            start_turn(&cfg, r, &shared)?;
-        }
+        let handoff = match cfg.relay.as_ref().filter(|r| r.serve) {
+            Some(r) => {
+                r.mras_config()?;
+                start_turn(&cfg, r, &shared)?
+            }
+            None => None,
+        };
         // The relay's revocations (SRV-SR-34) need the users here too.
         start_directory_watch(&cfg, &shared, None);
         if let Ok(mut s) = shared.status.lock() {
@@ -513,7 +551,9 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             }
         });
         if roles.edge {
-            return crate::edge::run(cfg.clone(), shared.status.clone()).await;
+            let revocations = shared.relay_revocations.get().cloned();
+            return crate::edge::run(cfg.clone(), shared.status.clone(), handoff, revocations)
+                .await;
         }
         if roles.media {
             return crate::medialink::serve(cfg.clone()).await;
@@ -688,7 +728,8 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 m.minutes
             ));
             if r.serve {
-                start_turn(&cfg, r, &shared)?;
+                // A front end serves no edge port: nothing is handed over.
+                let _ = start_turn(&cfg, r, &shared)?;
             }
             core.with_relay(m)
         }
@@ -880,6 +921,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     scope: o.scope.clone(),
                 }),
                 core_keys: core_keys.clone(),
+                revocations: shared.edge_revocations.clone(),
             },
         )?;
     }

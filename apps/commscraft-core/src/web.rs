@@ -54,6 +54,8 @@ pub struct Shared {
         Arc<std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::directory::Revocation>>>,
     /// Fingerprints of the Core keys of end-to-end meetings, the current first (SRV-SR-53).
     pub core_keys: Arc<Vec<[u8; 48]>>,
+    /// Revocations for the relays on the edges (SRV-SR-59), with `[edge_link]` and a relay.
+    pub edge_revocations: Option<Arc<crate::directory::Recent>>,
 }
 
 /// Issuer and HTTP Kerberos acceptor of the certificate service.

@@ -768,6 +768,7 @@ fn the_client_gets_relay_credentials_from_the_announced_service() {
                 udp_port: 3478,
                 tcp_port: None,
             },
+            internet: None,
             minutes: 60,
         });
     let (mut client, _) = client("alice@EXAMPLE.TEST");

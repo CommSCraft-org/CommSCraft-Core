@@ -52,6 +52,8 @@ const TUNNEL_QUEUE: usize = 8192;
 const CLIENT_QUEUE: usize = 256;
 /// Longest wait between two tries to reach an edge.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Revoke frames waiting for the relay (a whole list of 200 000 addresses takes about 200).
+const REVOCATION_QUEUE: usize = 1024;
 /// Connections a front end holds between Open and Auth at most.
 const MAX_OPENING: usize = 4096;
 
@@ -179,11 +181,37 @@ struct Site {
 
 /// Runs the edge: the external listener (SIP over secure WebSocket, `/.well-known/commscraft`,
 /// meeting links) and the tunnel listener.
-pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
+/// `turn`: where TURN over TLS on this port goes (the relay on this node), if anywhere.
+pub async fn run(
+    cfg: Arc<Config>,
+    status: StatusRef,
+    turn: Option<mpsc::Sender<crate::relay::Handoff>>,
+    revocations: Option<mpsc::Sender<crate::directory::Revocation>>,
+) -> Result<(), String> {
+    // SRV-SR-59: a queue of its own in front of the relay's, so a tunnel never waits for it.
+    let revocations = revocations.map(|relay| {
+        let (tx, mut rx) = mpsc::channel::<crate::directory::Revocation>(REVOCATION_QUEUE);
+        tokio::spawn(async move {
+            while let Some(r) = rx.recv().await {
+                if relay.send(r).await.is_err() {
+                    audit::warn("edge: the relay is gone; revocations not delivered");
+                    return;
+                }
+            }
+        });
+        tx
+    });
     let e = cfg.edge.as_ref().ok_or("no [edge]")?;
     let cert = e.certificate.as_ref().unwrap_or(&cfg.server.certificate);
     let key = e.private_key.as_ref().unwrap_or(&cfg.server.private_key);
-    let external = TlsAcceptor::from(crate::tls::https_config(cert, key, None)?);
+    let mut external = crate::tls::https_config(cert, key, None)?;
+    if turn.is_some() {
+        // RFC 7443 §2: TURN clients may name "stun.turn" in ALPN; HTTP stays the first choice.
+        let mut c = (*external).clone();
+        c.alpn_protocols.push(b"stun.turn".to_vec());
+        external = Arc::new(c);
+    }
+    let external = TlsAcceptor::from(external);
     let tcert = e
         .tunnel_certificate
         .as_ref()
@@ -231,9 +259,16 @@ pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
         tokio::select! {
             r = tunnels_at.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
-                let (inside, tunnels, site, status) =
-                    (inside.clone(), tunnels.clone(), site.clone(), status.clone());
-                tokio::spawn(async move { tunnel(tcp, peer, inside, tunnels, site, status).await });
+                let (inside, tunnels, site, status, revocations) = (
+                    inside.clone(),
+                    tunnels.clone(),
+                    site.clone(),
+                    status.clone(),
+                    revocations.clone(),
+                );
+                tokio::spawn(async move {
+                    tunnel(tcp, peer, inside, tunnels, site, status, revocations).await
+                });
             }
             r = clients.accept() => {
                 let Ok((tcp, peer)) = r else { continue };
@@ -246,10 +281,17 @@ pub async fn run(cfg: Arc<Config>, status: StatusRef) -> Result<(), String> {
                     continue;
                 };
                 let held = Arc::new((slot, permit));
-                let (external, site, tunnels, ids, status) =
-                    (external.clone(), site.clone(), tunnels.clone(), ids.clone(), status.clone());
+                let (external, site, tunnels, ids, status, turn) = (
+                    external.clone(),
+                    site.clone(),
+                    tunnels.clone(),
+                    ids.clone(),
+                    status.clone(),
+                    turn.clone(),
+                );
                 tokio::spawn(async move {
-                    external_connection(peer, tcp, external, site, tunnels, ids, status, held).await;
+                    external_connection(peer, tcp, external, site, tunnels, ids, status, held, turn)
+                        .await;
                 });
             }
         }
@@ -271,6 +313,7 @@ async fn external_connection(
     ids: Arc<AtomicU64>,
     status: StatusRef,
     held: Arc<(SourceSlot, OwnedSemaphorePermit)>,
+    turn: Option<mpsc::Sender<crate::relay::Handoff>>,
 ) {
     let _ = tcp.set_nodelay(true);
     let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
@@ -287,6 +330,37 @@ async fn external_connection(
             return;
         }
     };
+    // The first bytes tell TURN from HTTP: a STUN message starts with two zero bits (RFC 8489
+    // §5), an HTTP request with a method name (RFC 9112 §3). Without a relay here, all is HTTP
+    // and nothing is read ahead.
+    let mut stream = crate::relay::Prefixed {
+        first: Vec::new(),
+        inner: stream,
+    };
+    if let Some(turn) = turn {
+        let named_turn = stream.inner.get_ref().1.alpn_protocol() == Some(b"stun.turn");
+        let mut first = vec![0u8; 512];
+        let n = match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.inner.read(&mut first)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return,
+        };
+        first.truncate(n);
+        stream.first = first;
+        if named_turn || is_stun(&stream.first) {
+            let h = crate::relay::Handoff {
+                stream,
+                remote: peer,
+                held: Box::new(held),
+            };
+            if turn.try_send(h).is_err() {
+                refused(
+                    &status,
+                    &format!("edge: relay busy; TURN over TLS from {peer} refused"),
+                );
+            }
+            return;
+        }
+    }
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         let (site, tunnels, ids, status, held) = (
             site.clone(),
@@ -308,7 +382,7 @@ async fn external_connection(
                 let r = match crate::web::read(req).await {
                     Some(r) if commscraft_core_web::wellknown::is_service(&r) => {
                         let idp = site.idp.read().ok().and_then(|i| i.clone());
-                        commscraft_core_web::wellknown::handle(
+                        commscraft_core_web::wellknown::handle_external(
                             &r,
                             Some(&site.websocket_url),
                             idp.as_ref(),
@@ -429,6 +503,11 @@ async fn external_connection(
         .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
         .with_upgrades();
     let _ = tokio::time::timeout(HTTP_CONNECTION_TIMEOUT, serve).await;
+}
+
+/// A STUN message's first byte: the two most significant bits zero (RFC 8489 §5).
+fn is_stun(first: &[u8]) -> bool {
+    first.first().is_some_and(|b| b & 0xC0 == 0)
 }
 
 fn empty(code: u16) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
@@ -624,6 +703,7 @@ async fn tunnel(
     tunnels: Arc<Tunnels>,
     site: Arc<Site>,
     status: StatusRef,
+    revocations: Option<mpsc::Sender<crate::directory::Revocation>>,
 ) {
     let _ = tcp.set_nodelay(true);
     let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, tls.accept(tcp)).await {
@@ -719,6 +799,24 @@ async fn tunnel(
             Frame::CoreKeys { fingerprints } => {
                 if let Ok(mut s) = site.core_keys.write() {
                     *s = fingerprints;
+                }
+            }
+            // SRV-SR-59: to the relay on this node, which then refuses the users' tokens. The
+            // tunnel never waits for the relay: with the queue full it is closed, and the front
+            // end sends the whole list again when it reconnects.
+            Frame::Revoke { revoked, restored } => {
+                audit::info(&format!(
+                    "edge: front end {peer} revoked {} user(s), restored {}",
+                    revoked.len(),
+                    restored.len()
+                ));
+                if let Some(r) = &revocations {
+                    if r.try_send((revoked, restored)).is_err() {
+                        audit::warn(&format!(
+                            "edge: revocations from {peer} back up; tunnel closed"
+                        ));
+                        break;
+                    }
                 }
             }
             Frame::Ping => {
@@ -884,6 +982,8 @@ pub struct LinkContext {
     pub idp: Option<Idp>,
     /// The Core keys of end-to-end meetings named to the edges' clients (SRV-SR-53).
     pub core_keys: Vec<[u8; 48]>,
+    /// Revocations for the edges' relays (SRV-SR-59).
+    pub revocations: Option<Arc<crate::directory::Recent>>,
 }
 
 /// Starts one link per configured edge; each reconnects on its own.
@@ -1065,6 +1165,11 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
     if out.send(Frame::CoreKeys { fingerprints }).await.is_err() {
         return "closed".into();
     }
+    // SRV-SR-59: subscribed before the snapshot, so no change falls in between.
+    let mut changes = ctx.revocations.as_ref().map(|r| r.subscribe());
+    if send_all_revocations(&out, ctx).await.is_err() {
+        return "closed".into();
+    }
     let (ended_tx, mut ended) = mpsc::channel::<u64>(QUEUE);
     // SRV-SR-43: connections whose proof the store is asked about, and the answers.
     let mut claiming: HashSet<u64> = HashSet::new();
@@ -1171,6 +1276,7 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                     Frame::Hello { .. }
                     | Frame::Announce { .. }
                     | Frame::CoreKeys { .. }
+                    | Frame::Revoke { .. }
                     | Frame::Accept { .. }
                     | Frame::Refuse { .. } => break "the edge sent a frame only a front end sends".to_string(),
                 }
@@ -1193,6 +1299,27 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                     break why;
                 }
             }
+            r = async {
+                match changes.as_mut() {
+                    Some(c) => c.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let sent = match r {
+                    Ok((revoked, restored)) => send_revocations(&out, &revoked, &restored).await,
+                    // Missed changes: the whole list again.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        send_all_revocations(&out, ctx).await
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        changes = None;
+                        Ok(())
+                    }
+                };
+                if sent.is_err() {
+                    break "closed".to_string();
+                }
+            }
             _ = ping.tick() => {
                 if heard.elapsed() > DEAD_AFTER {
                     break "the edge is silent".to_string();
@@ -1207,6 +1334,33 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
         let _ = ctx.core.send(ToCore::Closed(entry.conn)).await;
     }
     why
+}
+
+/// All revocations that still matter (SRV-SR-59): when a tunnel comes up and when it lagged.
+async fn send_all_revocations(out: &mpsc::Sender<Frame>, ctx: &LinkContext) -> Result<(), ()> {
+    let Some(r) = &ctx.revocations else {
+        return Ok(());
+    };
+    let (revoked, restored) = r.snapshot(crate::server::now());
+    send_revocations(out, &revoked, &restored).await
+}
+
+/// Revocations into the tunnel (SRV-SR-59), split into frames of the control limit.
+async fn send_revocations(
+    out: &mpsc::Sender<Frame>,
+    revoked: &[String],
+    restored: &[String],
+) -> Result<(), ()> {
+    let (frames, skipped) = commscraft_core_edge::revoke_frames(revoked, restored);
+    if skipped > 0 {
+        audit::warn(&format!(
+            "edge link: {skipped} address(es) cannot travel in the tunnel; not revoked at the edge"
+        ));
+    }
+    for f in frames {
+        out.send(f).await.map_err(|_| ())?;
+    }
+    Ok(())
 }
 
 /// Checks the credentials of a handshake at the edge (SRV-SR-31): `Ok(None)` without a token

@@ -2,7 +2,10 @@
 //! sans-I/O state machine `commscraft_core_relay::turn`. One task owns the state; socket readers
 //! feed it through a bounded queue (full: packets are dropped, media tolerates loss).
 //! RFC 8656 also over TLS-over-TCP (§3.1, SRV-SR-33): one task per connection cuts the stream
-//! into messages; bounded connections, handshake and idle time, and write queue.
+//! into messages; bounded connections, handshake and idle time, and write queue. On an edge the
+//! TLS connections may come from the edge's HTTPS port instead (one port 443 for both, as
+//! clients behind firewalls that pass only TCP 443 reach it): the edge hands over each
+//! connection whose first bytes are a STUN message ([`Handoff`]).
 
 use crate::audit;
 use commscraft_core_relay::turn::{Client, Event, Out, Ports, Random, Turn};
@@ -11,7 +14,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -60,9 +63,91 @@ pub struct At {
     pub announce6: Option<IpAddr>,
     pub udp_port: u16,
     pub ports: (u16, u16),
-    /// RFC 8656 over TLS (§3.1): the TCP port, the server's TLS configuration, and how long a
-    /// connection may stay silent (longer than the longest allocation lifetime).
-    pub tls: Option<(u16, Arc<rustls::ServerConfig>, Duration)>,
+    /// RFC 8656 over TLS (§3.1).
+    pub tls: Option<Tls>,
+}
+
+/// TURN over TLS: the TCP port clients use, how long a connection may stay silent (longer than
+/// the longest allocation lifetime), and where the connections come from.
+pub struct Tls {
+    pub port: u16,
+    pub idle: Duration,
+    pub from: TlsFrom,
+}
+
+pub enum TlsFrom {
+    /// A listener of its own with the server's TLS configuration.
+    Listen(Arc<rustls::ServerConfig>),
+    /// The edge's HTTPS port: connections handed over after the TLS handshake.
+    Edge(mpsc::Receiver<Handoff>),
+}
+
+/// A TLS connection the edge hands over: its first bytes are a STUN message (RFC 8489 §5:
+/// the two most significant bits are zero; an HTTP request starts with a letter).
+pub struct Handoff {
+    /// The connection with the bytes the edge has read put back first.
+    pub stream: Prefixed<tokio_rustls::server::TlsStream<TcpStream>>,
+    pub remote: SocketAddr,
+    /// The edge's limits for this connection (per source, in all), held while it lasts.
+    pub held: Box<dyn std::any::Any + Send + Sync>,
+}
+
+/// Handovers waiting for the relay; full: the connection is closed.
+pub const HANDOFF_QUEUE: usize = 64;
+
+/// A stream whose first bytes were read already (to tell TURN from HTTP): they come first again.
+pub struct Prefixed<S> {
+    pub first: Vec<u8>,
+    pub inner: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.first.is_empty() {
+            return std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        }
+        let n = this.first.len().min(buf.remaining());
+        buf.put_slice(this.first.get(..n).unwrap_or_default());
+        this.first.drain(..n);
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
 }
 
 /// One TLS connection: messages in, the core's answers out. Ends on EOF, a TLS or framing
@@ -78,6 +163,14 @@ async fn tls_connection(
     let Ok(Ok(stream)) = tokio::time::timeout(TLS_FIRST, acceptor.accept(tcp)).await else {
         return;
     };
+    tls_stream(stream, remote, idle, tx).await;
+}
+
+/// One TLS connection after the handshake.
+async fn tls_stream<S>(stream: S, remote: SocketAddr, idle: Duration, tx: mpsc::Sender<In>)
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (mut rd, mut wr) = tokio::io::split(stream);
     let (otx, mut orx) = mpsc::channel::<Vec<u8>>(TLS_WRITE_QUEUE);
     if tx.send(In::TlsOpen(remote, otx)).await.is_err() {
@@ -300,31 +393,51 @@ pub async fn run(
     let tls_local = at
         .tls
         .as_ref()
-        .map(|(p, _, _)| SocketAddr::new(at.announce, *p));
-    let open = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    if let Some((port, config, idle)) = at.tls.clone() {
-        let bind = SocketAddr::new(at.bind, port);
-        let listener = TcpListener::bind(bind)
-            .await
-            .map_err(|e| format!("relay: TLS {bind}: {e}"))?;
-        let acceptor = tokio_rustls::TlsAcceptor::from(config);
-        let (ttx, open) = (ports.tx.clone(), open.clone());
-        tokio::spawn(async move {
-            loop {
-                let Ok((tcp, remote)) = listener.accept().await else {
-                    continue;
-                };
-                if open.load(std::sync::atomic::Ordering::Relaxed) >= MAX_TLS_CONNECTIONS {
-                    continue;
-                }
-                open.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let (acceptor, ttx, open) = (acceptor.clone(), ttx.clone(), open.clone());
+        .map(|t| SocketAddr::new(at.announce, t.port));
+    if let Some(Tls { port, idle, from }) = at.tls {
+        // At most MAX_TLS_CONNECTIONS at once; each holds its permit while it lasts.
+        let (ttx, open) = (
+            ports.tx.clone(),
+            Arc::new(tokio::sync::Semaphore::new(MAX_TLS_CONNECTIONS)),
+        );
+        match from {
+            TlsFrom::Listen(config) => {
+                let bind = SocketAddr::new(at.bind, port);
+                let listener = TcpListener::bind(bind)
+                    .await
+                    .map_err(|e| format!("relay: TLS {bind}: {e}"))?;
+                let acceptor = tokio_rustls::TlsAcceptor::from(config);
                 tokio::spawn(async move {
-                    tls_connection(acceptor, tcp, remote, idle, ttx).await;
-                    open.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    loop {
+                        let Ok((tcp, remote)) = listener.accept().await else {
+                            continue;
+                        };
+                        let Ok(slot) = open.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let (acceptor, ttx) = (acceptor.clone(), ttx.clone());
+                        tokio::spawn(async move {
+                            tls_connection(acceptor, tcp, remote, idle, ttx).await;
+                            drop(slot);
+                        });
+                    }
                 });
             }
-        });
+            TlsFrom::Edge(mut handoffs) => {
+                tokio::spawn(async move {
+                    while let Some(h) = handoffs.recv().await {
+                        let Ok(slot) = open.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let ttx = ttx.clone();
+                        tokio::spawn(async move {
+                            tls_stream(h.stream, h.remote, idle, ttx).await;
+                            drop((h.held, slot));
+                        });
+                    }
+                });
+            }
+        }
     }
     let mut conns: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
     let mut rng = OsRandom;
@@ -641,6 +754,17 @@ mod tests {
     /// TURN ends the connection.
     #[tokio::test(flavor = "current_thread")]
     async fn rfc_8656_over_tls_end_to_end() {
+        over_tls(false).await;
+    }
+
+    /// The same over the edge's port: the edge completes TLS, reads the first bytes and hands
+    /// the connection over (as `edge::external_connection` does for a STUN start).
+    #[tokio::test(flavor = "current_thread")]
+    async fn rfc_8656_over_tls_handed_over_by_the_edge() {
+        over_tls(true).await;
+    }
+
+    async fn over_tls(edge: bool) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata");
         let config =
             crate::tls::server_config(&dir.join("test-cert.pem"), &dir.join("test-key.pem"))
@@ -660,7 +784,38 @@ mod tests {
             announce6: None,
             udp_port: udp,
             ports: (base + 200, base + 299),
-            tls: Some((tcp, config, Duration::from_secs(60))),
+            tls: Some(Tls {
+                port: tcp,
+                idle: Duration::from_secs(60),
+                from: if edge {
+                    let (htx, hrx) = mpsc::channel(HANDOFF_QUEUE);
+                    let listener = TcpListener::bind(("127.0.0.1", tcp)).await.unwrap();
+                    let acceptor = tokio_rustls::TlsAcceptor::from(config);
+                    tokio::spawn(async move {
+                        loop {
+                            let (tcp, remote) = listener.accept().await.unwrap();
+                            let mut stream = acceptor.accept(tcp).await.unwrap();
+                            let mut first = vec![0u8; 4096];
+                            let n = stream.read(&mut first).await.unwrap();
+                            first.truncate(n);
+                            let stream = Prefixed {
+                                first,
+                                inner: stream,
+                            };
+                            let held = Box::new(());
+                            let h = Handoff {
+                                stream,
+                                remote,
+                                held,
+                            };
+                            htx.send(h).await.unwrap();
+                        }
+                    });
+                    TlsFrom::Edge(hrx)
+                } else {
+                    TlsFrom::Listen(config)
+                },
+            }),
         };
         let status = Arc::new(Mutex::new(Status::default()));
         let (_revoke, revocations) = mpsc::channel(1);
