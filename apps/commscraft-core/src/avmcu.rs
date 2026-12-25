@@ -556,22 +556,18 @@ impl Av {
         let mut local = video_local(&media, range);
         local.media.sframe = self.sfu;
         // The unit forwards one screen unchanged: every leg of a conference's screen in one
-        // codec (`screen_codecs`).
-        let codecs = screen_codecs(
-            self.screens
-                .values()
-                .filter(|s| s.conference == conference)
-                .map(|s| s.codec),
-        );
-        local.codecs = codecs.clone();
+        // codec, the first leg's (`screen_codecs`).
+        let current = self
+            .screens
+            .values()
+            .find(|s| s.conference == conference)
+            .map(|s| s.codec);
+        local.codecs = screen_codecs(current);
         let key = local.media.key.clone().ok_or(503u16)?;
         let (body, n) = sdp::screen::answer(&offer, &local, key, sdp::Encryption::Required)
             .map_err(|_| 488u16)?;
         // A leg without the conference's AV1 would see or send nothing (no transcoding).
-        if codecs.contains(&sdp::video::VideoCodec::Av1)
-            && n.codec != sdp::video::VideoCodec::Av1
-            && self.screens.values().any(|s| s.conference == conference)
-        {
+        if current == Some(sdp::video::VideoCodec::Av1) && n.codec != sdp::video::VideoCodec::Av1 {
             return Err(488);
         }
         if n.remote_key.is_none() && n.dtls.is_none() {
@@ -720,12 +716,13 @@ impl Av {
         // An application sharing leg: the same line again (same key, same candidates) in the
         // same role; switching roles in the dialog is refused ([MS-CONFAS] §3.3.5.2.3 allows
         // it; here the client dials in again).
-        // A re-offer that changes the peer's terms is refused too (the client dials in again):
-        // the media would not take them and the screen would stop.
+        // A re-offer that changes the peer's terms or the codec is refused too (the client dials
+        // in again): the media would not take them and the screen would stop.
         if let Some(Screen {
             local,
             sharer,
             peer,
+            codec,
             ..
         }) = self.screens.get(&leg)
         {
@@ -741,6 +738,7 @@ impl Av {
                 || !same_role
                 || n.sframe != local.media.sframe
                 || Peer::of(&n) != *peer
+                || n.codec != *codec
             {
                 return Err(488);
             }
@@ -794,18 +792,14 @@ struct Screen {
     codec: sdp::video::VideoCodec,
 }
 
-/// The codecs a screen leg is answered in besides H.264 UC, from the codecs of the
-/// conference's other screen legs: AV1 (with its screen content tools about a quarter of
-/// H.264's bit rate for text, measured) while every one of them is AV1 or there is none yet;
-/// H.264 UC only once one is. The unit does not transcode, so one codec per conference.
-fn screen_codecs(
-    others: impl Iterator<Item = sdp::video::VideoCodec>,
-) -> Vec<sdp::video::VideoCodec> {
-    let mut others = others;
-    if others.all(|c| c == sdp::video::VideoCodec::Av1) {
-        vec![sdp::video::VideoCodec::Av1]
-    } else {
-        Vec::new()
+/// The codecs a screen leg is answered in besides H.264 UC, from the codec of the conference's
+/// screen (`current`, its first leg's): AV1 (with its screen content tools about a quarter of
+/// H.264's bit rate for text, measured) while it is AV1 or there is no leg yet; H.264 UC only
+/// otherwise. The unit does not transcode, so one codec per conference.
+fn screen_codecs(current: Option<sdp::video::VideoCodec>) -> Vec<sdp::video::VideoCodec> {
+    match current {
+        None | Some(sdp::video::VideoCodec::Av1) => vec![sdp::video::VideoCodec::Av1],
+        Some(_) => Vec::new(),
     }
 }
 
@@ -2281,17 +2275,19 @@ mod tests {
         }
     }
 
-    /// One screen codec per conference: AV1 while every screen leg takes it, H.264 UC once one
-    /// does not; a leg without the conference's AV1 is refused (it would see or send nothing).
+    /// One screen codec per conference, the first leg's: AV1 while it takes it, H.264 UC
+    /// otherwise; a leg without the conference's AV1 is refused (it would see or send nothing),
+    /// as is a re-offer that changes a leg's codec.
     #[test]
     fn a_conference_screen_takes_one_codec() {
         use sdp::video::VideoCodec::{Av1, H264Uc};
-        assert_eq!(screen_codecs([].into_iter()), vec![Av1]);
-        assert_eq!(screen_codecs([Av1, Av1].into_iter()), vec![Av1]);
-        assert!(screen_codecs([Av1, H264Uc].into_iter()).is_empty());
+        assert_eq!(screen_codecs(None), vec![Av1]);
+        assert_eq!(screen_codecs(Some(Av1)), vec![Av1]);
+        assert!(screen_codecs(Some(H264Uc)).is_empty());
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         let mut av = Av::start(ip, None, None, false, |_| {}, |_| true).unwrap();
         let mut kept = Vec::new();
+        let mut lines = HashMap::new();
         let mut join = |av: &mut Av, leg: u64, conf: &str, sharer: bool, av1: bool| {
             let (v, _) = CallMedia::prepare_video(ip, None, now_ms()).unwrap();
             let mut l = video_local(&v, ssrc_range());
@@ -2299,6 +2295,7 @@ mod tests {
                 l.codecs = vec![Av1];
             }
             kept.push(v);
+            lines.insert(leg, l.clone());
             let offer = if sharer {
                 sdp::screen::sharer_offer(&l, sdp::Encryption::Required)
             } else {
@@ -2316,6 +2313,13 @@ mod tests {
         assert_eq!(join(&mut av, 3, "a", false, false), Err(488));
         assert_eq!(join(&mut av, 4, "b", false, false), Ok(false));
         assert_eq!(join(&mut av, 5, "b", true, true), Ok(false));
+        // A re-offer keeps the codec: the same line again is answered, without AV1 refused.
+        let mut line = lines.remove(&2).unwrap();
+        let again = sdp::screen::viewer_offer(&line, sdp::Encryption::Required).unwrap();
+        assert!(av.reoffer_now(2, again.as_bytes()).is_ok());
+        line.codecs.clear();
+        let h264 = sdp::screen::viewer_offer(&line, sdp::Encryption::Required).unwrap();
+        assert_eq!(av.reoffer_now(2, h264.as_bytes()), Err(488));
         for l in [1, 2, 4, 5] {
             av.leave(l);
         }
