@@ -241,11 +241,11 @@ sip = "sip:alice@example.org"
 
 # Edge in a DMZ (roles = ["edge"] or ["edge", "relay"]; see deploy/README.md, "Edge in a DMZ").
 # [edge]
-# listen = "0.0.0.0:443"                       # SIP over secure WebSocket from outside
+# listen = "[::]:443"                          # SIP over secure WebSocket from outside, IPv4 and IPv6
 # path = "/sip"
 # tunnel_listen = "0.0.0.0:5072"               # open only towards the front ends
 # tunnel_ca = "/etc/commscraft-core/tls/frontend-ca.pem"   # CA of the front ends' client certificates
-# max_per_source = 32
+# max_per_source = 32                          # per IPv4 address or IPv6 /64
 # public_url = "wss://sip.example.org/sip"    # what /.well-known/commscraft names; default from fqdn
 
 # On each front end: the tunnels to the edges (opened from inside only).

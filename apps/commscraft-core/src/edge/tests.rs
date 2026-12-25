@@ -1147,3 +1147,22 @@ async fn web_requests_are_aborted_bounded_and_checked_for_the_announced_origin()
         .unwrap();
     assert!(why.contains("credit beyond the window"), "{why}");
 }
+
+/// An IPv6 client counts by its /64 (it may pick any address in it), an IPv4 one by its address.
+#[test]
+fn sources_count_ipv6_by_the_prefix() {
+    let s = Arc::new(Sources::default());
+    let a = |t: &str| t.parse::<IpAddr>().unwrap();
+    let one = s.take(a("2001:db8:1:2::10"), 2).unwrap();
+    let _two = s.take(a("2001:db8:1:2:ffff::1"), 2).unwrap();
+    assert!(s.take(a("2001:db8:1:2::99"), 2).is_none());
+    // Another /64, and IPv4, are other sources.
+    assert!(s.take(a("2001:db8:1:3::10"), 2).is_some());
+    assert!(s.take(a("192.0.2.1"), 2).is_some());
+    let _v4 = s.take(a("192.0.2.2"), 1).unwrap();
+    assert!(s.take(a("192.0.2.2"), 1).is_none());
+    drop(one);
+    assert!(s.take(a("2001:db8:1:2::99"), 2).is_some());
+    // A mapped IPv4 address counts as that IPv4 address.
+    assert!(s.take(a("::ffff:192.0.2.2"), 1).is_none());
+}

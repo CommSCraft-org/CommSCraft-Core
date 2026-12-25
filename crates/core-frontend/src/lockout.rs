@@ -143,7 +143,10 @@ impl<K: Eq + Hash + Clone> Lockout<K> {
 }
 
 /// Where attempts come from: an IPv4 address or an IPv6 /64 prefix (inference: one subscriber
-/// usually holds a whole /64, RFC 6177 §2).
+/// usually holds a whole /64, RFC 6177 §2). An IPv6 address that carries an IPv4 one counts as
+/// that: mapped (`::ffff:0:0/96`), the NAT64 well-known prefix (`64:ff9b::/96`, RFC 6052 §2.1)
+/// and Teredo (`2001::/32`, the client's address inverted, RFC 4380 §4) – their users would
+/// otherwise share one /64.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Source {
     V4([u8; 4]),
@@ -154,8 +157,8 @@ impl From<IpAddr> for Source {
     fn from(ip: IpAddr) -> Self {
         match ip {
             IpAddr::V4(a) => Source::V4(a.octets()),
-            IpAddr::V6(a) => match a.to_ipv4_mapped() {
-                Some(v4) => Source::V4(v4.octets()),
+            IpAddr::V6(a) => match embedded_ipv4(a) {
+                Some(v4) => Source::V4(v4),
                 None => {
                     let o = a.octets();
                     let mut p = [0u8; 8];
@@ -167,6 +170,22 @@ impl From<IpAddr> for Source {
             },
         }
     }
+}
+
+/// The IPv4 address an IPv6 one carries (see [`Source`]).
+fn embedded_ipv4(a: std::net::Ipv6Addr) -> Option<[u8; 4]> {
+    if let Some(v4) = a.to_ipv4_mapped() {
+        return Some(v4.octets());
+    }
+    let n = u128::from(a);
+    let low = u32::try_from(n & u128::from(u32::MAX)).ok()?;
+    if n >> 32 == 0x0064_ff9b_0000_0000_0000_0000 {
+        return Some(low.to_be_bytes());
+    }
+    if n >> 96 == 0x2001_0000 {
+        return Some((!low).to_be_bytes());
+    }
+    None
 }
 
 impl fmt::Display for Source {
@@ -260,5 +279,22 @@ mod tests {
         assert_eq!(m, Source::V4([192, 0, 2, 7]));
         assert_eq!(m.to_string(), "192.0.2.7");
         assert_eq!(a.to_string(), "2001:db8:1:2::/64");
+    }
+
+    /// NAT64 (RFC 6052 §2.1) and Teredo (RFC 4380 §4) users count by the IPv4 address they
+    /// carry, not as one /64.
+    #[test]
+    fn sources_with_an_embedded_ipv4_count_as_it() {
+        let s = |t: &str| Source::from(t.parse::<IpAddr>().unwrap());
+        assert_eq!(s("64:ff9b::192.0.2.7"), Source::V4([192, 0, 2, 7]));
+        assert_ne!(s("64:ff9b::192.0.2.7"), s("64:ff9b::192.0.2.8"));
+        // Teredo: server 192.0.2.1, client 198.51.100.9 inverted (0x39cc9bf6).
+        assert_eq!(
+            s("2001:0:c000:201:0:0:39cc:9bf6"),
+            Source::V4([198, 51, 100, 9])
+        );
+        // Only those prefixes: others stay /64 prefixes.
+        assert_eq!(s("64:ff9b:1::1"), s("64:ff9b:1::2"));
+        assert!(matches!(s("2001:db8::c000:207"), Source::V6(_)));
     }
 }

@@ -397,8 +397,13 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   every frame by the SIP message limit before it is buffered; a malformed frame, an unknown
   kind, a connection number used twice or a frame only the other side may send closes the
   tunnel. The edge refuses a client when no front end is connected, beyond `max_per_source`
-  connections per source address or beyond `limits.max_connections`, closes a client that
+  connections per source (an IPv4 address, or an IPv6 /64: a client may pick any address of
+  its prefix, RFC 6177 §3; mapped, NAT64 and Teredo addresses count by the IPv4 address they
+  carry – the rule of the front end's limits) or beyond `limits.max_connections`, closes a client that
   sends anything but well-formed SIP or does not read its messages, and audits every refusal.
+  On `[::]` the listener takes IPv4 and IPv6 (`IPV6_V6ONLY` off, set explicitly, whatever
+  the system's default); an IPv4 client's mapped address `::ffff:a.b.c.d` counts, is checked and logged as the IPv4
+  address it is.
   The external listener speaks HTTP/1.1 first: a WebSocket upgrade must meet RFC 6455 §4.2.1
   (GET, `Connection: Upgrade`, version 13, a key of 16 octets) and RFC 7118 §4.1; other
   requests get only `/.well-known/commscraft` (SRV-SR-28, naming the edge's own `wss://` URL) and
