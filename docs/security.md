@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-25 (SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-25 (SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -937,6 +937,22 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     reverse proxy or WAF), so its sign-in pages, MFA and protections stay its own; the
     Core is a resource server only (SRV-SR-31).
   - Frameworks: see "Web services through the edge against the security frameworks".
+- **SRV-SR-61** The content of end-to-end meetings (whiteboards, polls) through the delivery
+  service (`core-conf::e2ee`).
+  - Technique: no content server for such meetings: the members send the content as MLS
+    application messages ([RFC 9420] §6: PrivateMessage) by INFO with the delivery-service
+    type (SRV-SR-54); the service forwards each, unread, to the other members it names (all
+    when none), only on the group's current epoch – a message of another epoch goes back to
+    its sender (Later, with the message) to be sent again. A participant that is no member
+    forwards nothing and gets nothing back (a Later would only be sent again on the same epoch). Nothing of the content is kept, logged or counted beyond its size.
+  - Bounds: a message within 960 KiB (413 beyond), at most 32 members (SRV-SR-54); per member
+    a token bucket of 1 MiB and 40 messages a second, bursts up to 16 MiB (a full board's
+    snapshot twice) and 400 messages; beyond it the INFO gets 503 with `Retry-After`, the seconds until it will hold it
+    ([RFC 3261] §21.5.4, p. 191) and nothing goes on. The bucket outlives leaving, so leaving
+    and coming back does not fill it again; buckets of users gone are forgotten only beyond
+    twice the member bound (64 per group).
+  - Frameworks: see "Meeting content of end-to-end meetings against the security
+    frameworks"; the client's side is its SR-106.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1296,6 +1312,18 @@ with its evidence E2-01 … E2-39.
 | draft-ietf-avtcore-rtp-sframe-03 §9.3, §9.4 (documented): exposed metadata, no trust in it | A forged I bit can only make a member ask for a key frame again: the member judges key frames by the decrypted picture (client SR-104) | The client's `media::e2ee_video_passes_a_unit_without_keys` |
 | RFC 6464 §3 (documented) | The switch hears an SFrame leg by its audio level, mapped to mean square energy | `core-avmcu::tests::audio_levels_on_the_energy_scale` |
 | draft-ietf-avtcore-rtp-sframe-03 §6 (documented). NIST SC-8(1) (High, documented). MST VK.2.2.01 footnote 23 (documented) | Shared screens of end-to-end meetings are SFrame (SRV-SR-57): forwarded as ciphertext to SFrame viewers only, never to a viewer without the keys | `avmcu::tests::an_end_to_end_shared_screen_reaches_only_members`; the client's SR-104 tests |
+
+## Meeting content of end-to-end meetings against the security frameworks
+
+Checked before the build (SRV-SR-61); the client's side is its SR-106 with its evidence
+E2-40 … E2-44.
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| RFC 9420 §6 (documented): application messages as PrivateMessage. MST VK.2.2.01 footnote 23 (documented): no key at the provider. NIST SC-8(1) (High, documented) | The Core runs no content server for end-to-end meetings and never sees the content: it forwards the members' PrivateMessages unread, keeps and logs nothing of them | `core-conf::tests::e2ee::content_goes_to_the_members_within_an_allowance` |
+| NIST AC-3 (control title). RFC 9420 §16.3 (documented): the delivery service routes | Only members' content goes on, to members only, on the current epoch; another epoch's goes back to its sender | `core-conf::tests::e2ee::content_goes_to_the_members_within_an_allowance` |
+| NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1 (inference). RFC 3261 §21.5.4, p. 191 (documented) | Messages within 960 KiB; a token bucket per member (1 MiB and 40 messages a second, bursts 16 MiB and 400), beyond it 503 with Retry-After (the seconds until it holds the message) and nothing forwarded, not refilled by leaving and coming back; at most 32 members, so a conference's content stays bounded; nothing back to a non-member | `core-conf::tests::e2ee::content_goes_to_the_members_within_an_allowance`, `core-conf::e2ee::allowance_tests::the_wait_is_what_the_allowance_lacks`; fuzz target `conf` |
+| NIST AU-2, AU-9 (control titles) | Never the content in logs or the audit: the service logs no delivery-service message | Named here |
 
 ## Application sharing against the security frameworks
 

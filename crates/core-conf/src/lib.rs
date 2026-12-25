@@ -1170,7 +1170,7 @@ impl Conferencing {
             return vec![Out::Reply(reply(msg, 403, "Forbidden", None))];
         }
         if e2ee::is_ds(msg) {
-            return self.ds_info(k, msg, who, rng);
+            return self.ds_info(k, msg, who, now, rng);
         }
         if msg.body.len() > c3p::MAX_BODY {
             return vec![Out::Reply(reply(
