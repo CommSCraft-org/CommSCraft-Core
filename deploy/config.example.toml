@@ -254,3 +254,5 @@ sip = "sip:alice@example.org"
 # ca = "/etc/commscraft-core/tls/edge-ca.pem"
 # certificate = "/etc/commscraft-core/tls/frontend-client.pem"
 # private_key = "/etc/commscraft-core/tls/frontend-client.key"
+# web_url = "https://edge1.example.org"   # the edges' public origin: clients outside reach the
+#                                         # address book services there (DPoP tokens only)

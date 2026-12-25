@@ -315,6 +315,30 @@ fn the_address_book_files_are_announced_when_served() {
     let g = parsed.group("ServerConfiguration").expect("group");
     assert_eq!(g.get("absInternalServerUrl"), Some(url));
     assert_eq!(g.get("absExternalServerUrl"), Some(url));
+    // Through an edge: the edge's URLs from outside, ours inside.
+    let edge = Config {
+        abs_url: Some(url.into()),
+        dlx_url: Some("https://pool.example.org:443/groupexpansion/service.svc".into()),
+        abs_external_url: Some("https://edge.example.org/abs/handler".into()),
+        dlx_external_url: Some("https://edge.example.org/groupexpansion/service.svc".into()),
+        ..Config::default()
+    };
+    let doc = document(
+        &edge,
+        "sip:alice@example.test",
+        &["ServerConfiguration".to_string()],
+    );
+    let parsed = client::parse(&doc).expect("well-formed");
+    let e = parsed.group("ServerConfiguration").expect("group");
+    assert_eq!(e.get("absInternalServerUrl"), Some(url));
+    assert_eq!(
+        e.get("absExternalServerUrl"),
+        Some("https://edge.example.org/abs/handler")
+    );
+    assert_eq!(
+        e.get("dlxExternalUrl"),
+        Some("https://edge.example.org/groupexpansion/service.svc")
+    );
     // CommSCraft takes it as its address book service.
     let sc = client::ServerConfiguration::from_group(g, "example.org");
     assert!(sc.abs_internal.is_some());

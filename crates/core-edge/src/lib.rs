@@ -31,6 +31,15 @@
 //! Revoke  (13)  conn 0, front end → edge, body: revoked:u16 restored:u16, then each address
 //!               (len:u16 octets, visible ASCII) – users the directory disabled or allowed
 //!               again, for the relay on the edge (SRV-SR-59)
+//! Request (14)  edge → front end, a web request from outside (SRV-SR-60), body: the client's
+//!               address (as in Open), method, path, query (may be empty; each len:u16
+//!               octets), count of headers:u8, each name and value (len:u16 octets), then the
+//!               request body
+//! Reply   (15)  front end → edge, the answer's head, body: status:u16, count of headers:u8,
+//!               each name and value (len:u16 octets), length of the answer's body:u64 – which
+//!               follows in Data frames of the same connection
+//! Credit  (16)  edge → front end, body: chunks:u32 – Data frames of an answer the edge takes
+//!               more (flow control after the model of HTTP/2, RFC 9113 §5.2)
 //! ```
 //!
 //! The edge never vouches for a user: it hands the credentials of the WebSocket handshake to the
@@ -43,7 +52,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The tunnel version this build speaks.
-pub const VERSION: u8 = 4;
+pub const VERSION: u8 = 5;
 /// Core key fingerprints in a CoreKeys frame, at most.
 pub const MAX_CORE_KEYS: usize = 4;
 /// Octets before the body: kind and connection number.
@@ -55,6 +64,55 @@ pub const MAX_TEXT: usize = 512;
 /// Credential values (of each header) at most, and the length of one.
 pub const MAX_VALUES: usize = 4;
 pub const MAX_VALUE: usize = 8 * 1024 + 16;
+/// Headers of a Request or Reply at most, and the length of a header name.
+pub const MAX_HEADERS: usize = 16;
+pub const MAX_HEADER_NAME: usize = 64;
+/// A method at most.
+const MAX_METHOD: usize = 16;
+
+/// A web request the edge carries in (SRV-SR-60).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebRequest {
+    pub peer: SocketAddr,
+    pub method: String,
+    /// Starting with `/`.
+    pub path: String,
+    /// Without `?`; may be empty.
+    pub query: String,
+    /// Lowercase names.
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl WebRequest {
+    /// Whether it fits a Request frame ([`MAX_CONTROL`]) – measured, not encoded.
+    pub fn fits(&self) -> bool {
+        let texts = [&self.method, &self.path, &self.query]
+            .iter()
+            .map(|t| 2usize.saturating_add(t.len()))
+            .chain(
+                self.headers
+                    .iter()
+                    .map(|(n, v)| 4usize.saturating_add(n.len()).saturating_add(v.len())),
+            )
+            .fold(0usize, usize::saturating_add);
+        // The address (at most 19 octets) and the header count.
+        19usize
+            .saturating_add(1)
+            .saturating_add(texts)
+            .saturating_add(self.body.len())
+            <= MAX_CONTROL
+    }
+}
+
+/// The head of the front end's answer to a [`WebRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebReply {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    /// Octets of the body that follow in Data frames.
+    pub length: u64,
+}
 
 /// The identity provider a front end names to clients of the edge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +212,18 @@ pub enum Frame {
         conn: u64,
         error: Option<AuthError>,
     },
+    Request {
+        conn: u64,
+        request: WebRequest,
+    },
+    Reply {
+        conn: u64,
+        reply: WebReply,
+    },
+    Credit {
+        conn: u64,
+        chunks: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,19 +244,26 @@ pub fn encode(f: &Frame) -> Vec<u8> {
         Frame::Hello { version } => (1, 0, vec![*version]),
         Frame::Open { conn, peer } => {
             let mut b = Vec::with_capacity(19);
-            match peer.ip() {
-                IpAddr::V4(a) => {
-                    b.push(4);
-                    b.extend_from_slice(&a.octets());
-                }
-                IpAddr::V6(a) => {
-                    b.push(6);
-                    b.extend_from_slice(&a.octets());
-                }
-            }
-            b.extend_from_slice(&peer.port().to_be_bytes());
+            put_peer(&mut b, peer);
             (2, *conn, b)
         }
+        Frame::Request { conn, request } => {
+            let mut b = Vec::new();
+            put_peer(&mut b, &request.peer);
+            put(&mut b, &request.method);
+            put(&mut b, &request.path);
+            put(&mut b, &request.query);
+            put_headers(&mut b, &request.headers);
+            b.extend_from_slice(&request.body);
+            (14, *conn, b)
+        }
+        Frame::Reply { conn, reply } => {
+            let mut b = reply.status.to_be_bytes().to_vec();
+            put_headers(&mut b, &reply.headers);
+            b.extend_from_slice(&reply.length.to_be_bytes());
+            (15, *conn, b)
+        }
+        Frame::Credit { conn, chunks } => (16, *conn, chunks.to_be_bytes().to_vec()),
         Frame::Data { conn, data } => (3, *conn, data.clone()),
         Frame::Close { conn } => (4, *conn, Vec::new()),
         Frame::Ping => (5, 0, Vec::new()),
@@ -287,6 +364,29 @@ pub fn revoke_frames(revoked: &[String], restored: &[String]) -> (Vec<Frame>, us
 
 const _: () = assert!(MAX_CONTROL / 3 < u16::MAX as usize);
 
+/// The client's address: family, octets, port.
+fn put_peer(b: &mut Vec<u8>, peer: &SocketAddr) {
+    match peer.ip() {
+        IpAddr::V4(a) => {
+            b.push(4);
+            b.extend_from_slice(&a.octets());
+        }
+        IpAddr::V6(a) => {
+            b.push(6);
+            b.extend_from_slice(&a.octets());
+        }
+    }
+    b.extend_from_slice(&peer.port().to_be_bytes());
+}
+
+fn put_headers(b: &mut Vec<u8>, headers: &[(String, String)]) {
+    b.push(u8::try_from(headers.len()).unwrap_or(u8::MAX));
+    for (n, v) in headers {
+        put(b, n);
+        put(b, v);
+    }
+}
+
 /// A text with its length in front.
 fn put(b: &mut Vec<u8>, t: &str) {
     b.extend_from_slice(&u16::try_from(t.len()).unwrap_or(u16::MAX).to_be_bytes());
@@ -363,32 +463,71 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
             _ => Err(Error::Body),
         },
         2 => {
-            let (&family, rest) = body.split_first().ok_or(Error::Body)?;
-            let ip = match (family, rest.len()) {
-                (4, 6) => {
-                    let o: [u8; 4] = rest
-                        .get(..4)
-                        .and_then(|s| s.try_into().ok())
-                        .ok_or(Error::Body)?;
-                    IpAddr::V4(Ipv4Addr::from(o))
+            let mut r = Reader(body);
+            let peer = r.peer()?;
+            r.end()?;
+            some(Frame::Open { conn, peer })
+        }
+        14 => {
+            let mut r = Reader(body);
+            let peer = r.peer()?;
+            let method = r.text(MAX_METHOD, false)?;
+            if !method.bytes().all(|c| c.is_ascii_uppercase()) {
+                return Err(Error::Body);
+            }
+            let path = r.text(MAX_TEXT, false)?;
+            if !path.starts_with('/') || path.contains('?') {
+                return Err(Error::Body);
+            }
+            let query = match r.take::<2>()? {
+                [0, 0] => String::new(),
+                len => {
+                    let (t, rest) =
+                        r.0.split_at_checked(usize::from(u16::from_be_bytes(len)))
+                            .ok_or(Error::Body)?;
+                    r.0 = rest;
+                    text(t, MAX_TEXT, false)?
                 }
-                (6, 18) => {
-                    let o: [u8; 16] = rest
-                        .get(..16)
-                        .and_then(|s| s.try_into().ok())
-                        .ok_or(Error::Body)?;
-                    IpAddr::V6(Ipv6Addr::from(o))
-                }
-                _ => return Err(Error::Body),
             };
-            let p = rest
-                .get(rest.len().saturating_sub(2)..)
-                .ok_or(Error::Body)?;
-            let port = u16::from_be_bytes(p.try_into().map_err(|_| Error::Body)?);
-            some(Frame::Open {
+            let headers = r.headers()?;
+            some(Frame::Request {
                 conn,
-                peer: SocketAddr::new(ip, port),
+                request: WebRequest {
+                    peer,
+                    method,
+                    path,
+                    query,
+                    headers,
+                    body: r.0.to_vec(),
+                },
             })
+        }
+        15 => {
+            let mut r = Reader(body);
+            let status = u16::from_be_bytes(r.take::<2>()?);
+            if !(100..=599).contains(&status) {
+                return Err(Error::Body);
+            }
+            let headers = r.headers()?;
+            let length = u64::from_be_bytes(r.take::<8>()?);
+            r.end()?;
+            some(Frame::Reply {
+                conn,
+                reply: WebReply {
+                    status,
+                    headers,
+                    length,
+                },
+            })
+        }
+        16 => {
+            let mut r = Reader(body);
+            let chunks = u32::from_be_bytes(r.take::<4>()?);
+            r.end()?;
+            if chunks == 0 {
+                return Err(Error::Body);
+            }
+            some(Frame::Credit { conn, chunks })
         }
         3 if !body.is_empty() => some(Frame::Data {
             conn,
@@ -522,6 +661,42 @@ impl Reader<'_> {
         let (t, rest) = rest.split_at_checked(len).ok_or(Error::Body)?;
         self.0 = rest;
         text(t, max, spaces)
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], Error> {
+        let (a, rest) = self.0.split_at_checked(N).ok_or(Error::Body)?;
+        self.0 = rest;
+        a.try_into().map_err(|_| Error::Body)
+    }
+
+    fn peer(&mut self) -> Result<SocketAddr, Error> {
+        let ip = match self.byte()? {
+            4 => IpAddr::V4(Ipv4Addr::from(self.take::<4>()?)),
+            6 => IpAddr::V6(Ipv6Addr::from(self.take::<16>()?)),
+            _ => return Err(Error::Body),
+        };
+        Ok(SocketAddr::new(ip, u16::from_be_bytes(self.take::<2>()?)))
+    }
+
+    /// Header names: lowercase token characters (RFC 9110 §5.1); values: visible ASCII and
+    /// inner spaces (§5.5, without obs-text).
+    fn headers(&mut self) -> Result<Vec<(String, String)>, Error> {
+        let n = usize::from(self.byte()?);
+        if n > MAX_HEADERS {
+            return Err(Error::Body);
+        }
+        (0..n)
+            .map(|_| {
+                let name = self.text(MAX_HEADER_NAME, false)?;
+                let token = name.bytes().all(|c| {
+                    c.is_ascii_lowercase() || c.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&c)
+                });
+                if !token {
+                    return Err(Error::Body);
+                }
+                Ok((name, self.text(MAX_VALUE, true)?))
+            })
+            .collect()
     }
 
     fn end(&self) -> Result<(), Error> {

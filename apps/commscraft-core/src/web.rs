@@ -326,12 +326,12 @@ async fn serve(
                                 (Service::Autodiscover, Some(_), _)
                                     if dlx::is_service(&r) && shared.books() =>
                                 {
-                                    book_request(r, &shared, peer, Book::Dlx).await
+                                    book_request(r, &shared, peer, Book::Dlx, None).await
                                 }
                                 (Service::Autodiscover, Some(_), _)
                                     if abs::is_service(&r) && shared.books() =>
                                 {
-                                    book_request(r, &shared, peer, Book::Abs).await
+                                    book_request(r, &shared, peer, Book::Abs, None).await
                                 }
                                 (Service::Autodiscover, Some(_), Some(svc))
                                     if certprov::is_service(&r) =>
@@ -433,14 +433,52 @@ enum Book {
     Abs,
 }
 
+impl Book {
+    fn of(r: &Request) -> Option<Self> {
+        if dlx::is_service(r) {
+            Some(Self::Dlx)
+        } else if abs::is_service(r) {
+            Some(Self::Abs)
+        } else {
+            None
+        }
+    }
+
+    /// The request is one the service takes (method), before any authentication.
+    fn accepts(self, r: &Request) -> Result<(), Response> {
+        match self {
+            Self::Dlx => dlx::accepts(r),
+            Self::Abs => abs::accepts(r),
+        }
+    }
+
+    fn handle(self, r: &Request, shared: &Shared) -> Response {
+        match self {
+            Self::Dlx => dlx::handle(r, &shared.dlx_index()),
+            Self::Abs => abs::handle(r, &shared.abs_file()),
+        }
+    }
+}
+
 /// The 401 of the address book services: every scheme they take (Negotiate, DPoP with the
 /// profile's algorithms and the error, RFC 9449 §7.1).
-fn book_challenge(shared: &Shared, error: Option<&str>) -> Response {
+fn book_challenge(shared: &Shared, error: Option<&str>, outside: bool) -> Response {
+    challenge(
+        shared.http_kerberos.is_some(),
+        shared.oidc.get().is_some(),
+        error,
+        outside,
+    )
+}
+
+/// 401 with the schemes the client may use; from outside (through an edge, SRV-SR-60) only
+/// DPoP: Kerberos needs the KDC inside, and the edge carries no Negotiate.
+fn challenge(kerberos: bool, oidc: bool, error: Option<&str>, outside: bool) -> Response {
     let mut r = Response::new(401, "text/plain", Vec::new());
-    if shared.http_kerberos.is_some() {
+    if kerberos && !outside {
         r.headers.push(("www-authenticate", "Negotiate".into()));
     }
-    if shared.oidc.get().is_some() {
+    if oidc {
         r.headers
             .push(("www-authenticate", crate::oidc::challenge(error)));
     }
@@ -448,7 +486,7 @@ fn book_challenge(shared: &Shared, error: Option<&str>) -> Response {
 }
 
 /// True if the request carries `Authorization: DPoP …` (RFC 9449 §7.1).
-fn names_dpop(r: &Request) -> bool {
+pub(crate) fn names_dpop(r: &Request) -> bool {
     r.headers.iter().any(|(n, v)| {
         n == "authorization"
             && v.trim()
@@ -460,19 +498,16 @@ fn names_dpop(r: &Request) -> bool {
 /// An address book request with an access token: the proof is for the request's method and
 /// the `https` URL the provisioning announces with the request's path (no query; RFC 9449
 /// §4.2–4.3). The user is the token's SIP address and must be an enabled user (SRV-SR-03).
+///
+/// `base`: the origin the client sent the request to – ours, or an edge's (`outside`).
 async fn book_with_token(
     r: &Request,
     shared: &Shared,
     verifier: &crate::oidc::Verifier,
     peer: SocketAddr,
+    base: &str,
+    outside: bool,
 ) -> Result<(), Response> {
-    let Some(base) = shared
-        .cfg
-        .dlx_url()
-        .map(|d| d.trim_end_matches(dlx::PATH).to_string())
-    else {
-        return Err(Response::new(404, "text/plain", Vec::new()));
-    };
     let values = |name: &str| -> Vec<&str> {
         r.headers
             .iter()
@@ -497,16 +532,16 @@ async fn book_with_token(
                     "address book service: access token refused: {} (peer {peer})",
                     refusal.reason
                 ));
-                return Err(book_challenge(shared, refusal.error));
+                return Err(book_challenge(shared, refusal.error, outside));
             }
         },
-        Ok(None) => return Err(book_challenge(shared, None)),
+        Ok(None) => return Err(book_challenge(shared, None, outside)),
         Err(refusal) => {
             audit::warn(&format!(
                 "address book service: access token refused: {} (peer {peer})",
                 refusal.reason
             ));
-            return Err(book_challenge(shared, refusal.error));
+            return Err(book_challenge(shared, refusal.error, outside));
         }
     };
     let allowed = shared
@@ -523,30 +558,57 @@ async fn book_with_token(
     Ok(())
 }
 
-async fn book_request(r: Request, shared: &Shared, peer: SocketAddr, which: Book) -> Response {
-    let accepted = match which {
-        Book::Dlx => dlx::accepts(&r),
-        Book::Abs => abs::accepts(&r),
-    };
-    if let Err(resp) = accepted {
+/// SRV-SR-60: a web request an edge carried in from `peer` outside, for the edge's origin
+/// `base`: only the address book services.
+pub(crate) async fn edge_request(
+    r: Request,
+    shared: &Shared,
+    base: &str,
+    peer: SocketAddr,
+) -> Response {
+    match Book::of(&r) {
+        Some(which) if shared.books() => book_request(r, shared, peer, which, Some(base)).await,
+        _ => Response::new(404, "text/plain", Vec::new()),
+    }
+}
+
+/// `edge`: the origin of the edge that carried the request in (SRV-SR-60) – then only an
+/// access token, its proof for that origin, and no Kerberos.
+async fn book_request(
+    r: Request,
+    shared: &Shared,
+    peer: SocketAddr,
+    which: Book,
+    edge: Option<&str>,
+) -> Response {
+    if let Err(resp) = which.accepts(&r) {
         return resp;
     }
+    let outside = edge.is_some();
     // An access token (SRV-SR-31) where the provider is configured.
-    if let (Some(v), true) = (shared.oidc.get(), names_dpop(&r)) {
-        if let Err(resp) = book_with_token(&r, shared, v, peer).await {
-            return resp;
+    match (shared.oidc.get(), names_dpop(&r)) {
+        (Some(v), true) => {
+            let Some(base) = edge
+                .map(str::to_string)
+                .or_else(|| shared.cfg.books_origin())
+            else {
+                return Response::new(404, "text/plain", Vec::new());
+            };
+            if let Err(resp) = book_with_token(&r, shared, v, peer, &base, outside).await {
+                return resp;
+            }
+            return which.handle(&r, shared);
         }
-        return match which {
-            Book::Dlx => dlx::handle(&r, &shared.dlx_index()),
-            Book::Abs => abs::handle(&r, &shared.abs_file()),
-        };
+        (None, _) if outside => return Response::new(404, "text/plain", Vec::new()),
+        _ if outside => return book_challenge(shared, None, true),
+        _ => {}
     }
     let Some(kerberos) = shared.http_kerberos.clone() else {
-        return book_challenge(shared, None);
+        return book_challenge(shared, None, false);
     };
     let token = match commscraft_core_web::negotiate_token(&r) {
         Ok(t) => t,
-        Err(_) => return book_challenge(shared, None),
+        Err(_) => return book_challenge(shared, None, false),
     };
     let accepted = tokio::task::spawn_blocking(move || {
         let mut acceptor = kerberos.lock().map_err(|_| "lock".to_string())?;
@@ -559,7 +621,7 @@ async fn book_request(r: Request, shared: &Shared, peer: SocketAddr, which: Book
             audit::warn(&format!(
                 "address book service: Kerberos token not accepted (peer {peer})"
             ));
-            return book_challenge(shared, None);
+            return book_challenge(shared, None, false);
         }
     };
     let allowed = shared
@@ -573,10 +635,7 @@ async fn book_request(r: Request, shared: &Shared, peer: SocketAddr, which: Book
         ));
         return Response::new(403, "text/plain", Vec::new());
     }
-    match which {
-        Book::Dlx => dlx::handle(&r, &shared.dlx_index()),
-        Book::Abs => abs::handle(&r, &shared.abs_file()),
-    }
+    which.handle(&r, shared)
 }
 
 async fn admin_request(
@@ -673,12 +732,16 @@ pub(crate) async fn read(req: hyper::Request<Incoming>) -> Option<Request> {
     })
 }
 
-pub(crate) fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
-    let mut b = hyper::Response::builder()
-        .status(r.status)
-        .header("content-type", r.content_type)
+/// The head of every answer: status and the hardening headers.
+pub(crate) fn head(status: u16) -> hyper::http::response::Builder {
+    hyper::Response::builder()
+        .status(status)
         .header("x-content-type-options", "nosniff")
-        .header("strict-transport-security", "max-age=31536000");
+        .header("strict-transport-security", "max-age=31536000")
+}
+
+pub(crate) fn to_hyper(r: Response) -> hyper::Response<Full<Bytes>> {
+    let mut b = head(r.status).header("content-type", r.content_type);
     for (n, v) in &r.headers {
         b = b.header(*n, v.as_str());
     }
@@ -710,7 +773,22 @@ pub fn meet_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{names_dpop, Request};
+    use super::{challenge, names_dpop, Request};
+
+    /// SRV-SR-60: from outside, only the DPoP challenge.
+    #[test]
+    fn only_dpop_is_offered_outside() {
+        let schemes = |outside| {
+            challenge(true, true, None, outside)
+                .headers
+                .iter()
+                .map(|(_, v)| v.split(' ').next().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(schemes(false), ["Negotiate", "DPoP"]);
+        assert_eq!(schemes(true), ["DPoP"]);
+        assert_eq!(challenge(true, true, None, true).status, 401);
+    }
     use commscraft_core_web::autodiscover::{AccessLocation, Config};
 
     /// The join links name the Autodiscover host, without the default port.

@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-25 (SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-25 (SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -898,6 +898,40 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     opens nothing towards the inside: the relay sends media to the inside only to peers the
     client has a permission for (SRV-SR-25), never a new TCP connection.
   - Frameworks: see "Edge media relay against the security frameworks".
+- **SRV-SR-60** The address book services from outside, through the edge.
+  - Technique: the edge serves the address book files (`/abs/handler/…`, GET) and group
+    expansion (`/groupexpansion/service.svc`, POST) by carrying each request through the
+    tunnel the front end opened (tunnel version 5, frames Request, Reply, Credit): the DMZ
+    still opens nothing towards the inside, holds no directory and no keys. Every other path
+    stays 404 (allow list). The provisioning names the edges' origin (`[edge_link] web_url`)
+    as `dlxExternalUrl` and `absExternalServerUrl` ([MS-SIPREGE] 20250819 §2.2.2.5.1,
+    pp. 26–28), its own URLs as the internal ones.
+  - Authentication: only a DPoP-bound access token (SRV-SR-31); a request without
+    `Authorization: DPoP` and a `DPoP` proof gets the DPoP challenge from the edge without
+    going inside, and the front end offers no Negotiate to it (Kerberos needs the KDC
+    inside; NTLM is not offered). The front end checks token and proof for the origin the
+    provisioning names (`web_url`, the `htu` the client signs, RFC 9449 §4.3; without it, the
+    edge's own from its WebSocket URL; an edge that serves another origin is reported in the
+    audit log) and that the user is enabled (SRV-SR-03), exactly as on its own listener; a proof is taken once by the
+    pool (SRV-SR-43). The edge never vouches for a user. Without an identity provider the
+    edge serves none of it (404). A client on the core's block list gets 403 (SRV-SR-07).
+  - Bounds: only GET and POST (the services' methods; anything else 405 at the edge, so no
+    request can break the tunnel's frame rules); a request whole within 32 KiB, its body
+    within 30 s (path and query 512 octets each, at most 16 headers of the
+    allow list `authorization`, `dpop`, `content-type`, `soapaction`); the answer passes
+    only `content-type`, `cache-control`, `www-authenticate` and `allow`, with its length.
+    The answer's body flows in 16 KiB chunks with credit after the model of HTTP/2 flow
+    control (RFC 9113 §5.2): the front end sends at most 16 chunks beyond what the edge took,
+    so the edge buffers at most 256 KiB per request, however large the address book or slow
+    the client; credit beyond the window (also in one frame) closes the tunnel. The front end
+    holds each answer whole while it is sent (as on its own listener), for at most 64 running
+    requests per tunnel; a Close (the client went) stops a request's work at once. An answer
+    or chunk that takes longer than 30 s ends the request on both sides; an external
+    connection serves one request and lasts at most an hour.
+  - Not carried: the identity provider. The operator publishes it by its own means (its own
+    reverse proxy or WAF), so its sign-in pages, MFA and protections stay its own; the
+    Core is a resource server only (SRV-SR-31).
+  - Frameworks: see "Web services through the edge against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1285,6 +1319,19 @@ Checked before the build (SRV-SR-58).
 | NIST AU-2 (control title). BSI OPS.1.1.5 (inference: logging) | Refused reports audited with user and code, never their content | `client_sign_in::the_client_reports_call_quality_to_the_announced_service` |
 | NIST SI-4 (control title: system monitoring). ISO/IEC 27001:2022 A.8.16 (inference: monitoring activities) | Jitter, loss and round trip of the calls as OpenMetrics histograms for the SIEM and monitoring | `admin::tests::status_and_metrics_carry_no_identities` |
 | NIST CM-7 (High, documented) | Off by default; `[provisioning] quality_reports = true` switches the service on | `client_sign_in::the_client_reports_call_quality_to_the_announced_service` (without it: 501) |
+
+## Web services through the edge against the security frameworks
+
+Checked before the build (SRV-SR-60).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| NIST SC-7, SC-7(5) (High, documented). ISO/IEC 27001:2022 A.8.22 (inference: segregation of networks). IEC 62443-3-3 SR 5.1, SR 5.2 (inference). ENS mp.com.1 (inference). BSI NET.1.1 (inference: DMZ) | Clients outside reach only the edge; the requests go inside only through the tunnel the front end opened; only the two address book paths, everything else 404 | `edge::tests::the_edge_carries_web_requests_and_gives_credit`, `edge::tests::web_requests_from_the_edge_flow_with_credit`; lab test from outside |
+| NIST IA-2, IA-2(1), AC-3 (High, documented). RFC 9449 §4.3, §7.1 (documented). BSI ORP.4 (inference) | Only DPoP-bound tokens, checked by the front end for the edge's origin, the user enabled; no Negotiate from outside; the edge never vouches | `web::tests::only_dpop_is_offered_outside`, `oidc::tests::address_book_requests_are_checked`, `edge::tests::the_edge_carries_web_requests_and_gives_credit` |
+| NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1 (inference). DORA RTS 2024/1774 (inference: resilience) | Requests within 32 KiB, answers with credit (at most 256 KiB in flight per request), 64 requests per tunnel, 30 s per answer and chunk | `edge::tests::web_requests_from_the_edge_flow_with_credit`, `commscraft-core-edge::tests::hostile_frames_are_refused_before_they_are_buffered`; fuzz target `edge` |
+| NIST SI-10 (documented). BSI APP.3.1 (inference: input validation). RFC 9110 §5.1, §5.5 (documented) | Header names lowercase tokens, values visible ASCII; headers in and out by allow list, so no internal host or cookie leaves | `edge::tests::the_edge_carries_web_requests_and_gives_credit`, `edge::tests::web_requests_from_the_edge_flow_with_credit`, `commscraft-core-edge::tests::hostile_frames_are_refused_before_they_are_buffered` |
+| NIST SC-8, SC-8(1) (High, documented). BSI TR-02102-2 (documented) | Client to edge and tunnel both TLS with the post-quantum profile (SRV-SR-01, SRV-SR-30) | the SRV-SR-30 tests |
+| NIST CM-7 (High, documented) | External URLs only with `[edge_link] web_url`; without, the provisioning names the internal ones as before | `config::tests` (web_url checks), `core-provisioning::the_address_book_files_are_announced_when_served` |
 
 ## Edge media relay against the security frameworks
 
