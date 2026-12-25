@@ -180,7 +180,8 @@ fn exchange(
             | Output::RoomsChanged
             | Output::UsersChanged(_)
             | Output::Cluster(..)
-            | Output::Persist(..) => {
+            | Output::Persist(..)
+            | Output::Quality(_) => {
                 panic!("closed, blocked, cluster or meeting")
             }
         }
@@ -890,6 +891,182 @@ fn without_a_relay_the_service_is_neither_announced_nor_answered() {
     );
     assert_eq!(replies[0].status_code(), Some(501));
     assert!(replies[0].body.is_empty());
+}
+
+/// A quality report of the client's own call as the CommSCraft Connect client writes it, its
+/// LocalPAI `pai`.
+fn quality_report(pai: &str) -> String {
+    let stream = commscraft_qoe::Stream {
+        ssrc: 7,
+        packets: 900,
+        jitter_avg_ms: Some(8),
+        jitter_max_ms: Some(20),
+        loss_avg_ppm: Some(2_000),
+        loss_max_ppm: Some(9_000),
+        rtt_avg_ms: Some(60),
+        rtt_max_ms: Some(90),
+    };
+    commscraft_qoe::report(&commscraft_qoe::Report {
+        endpoint: "laptop".into(),
+        dialog: commscraft_qoe::DialogInfo {
+            call_id: "call-1".into(),
+            from_tag: "f1".into(),
+            to_tag: "t1".into(),
+            start: NOW,
+            end: NOW + 60,
+            from_uri: "sip:alice@example.test".into(),
+            to_uri: "sip:bob@example.test".into(),
+            caller: true,
+            local_contact: "sip:alice@example.test;gruu".into(),
+            remote_contact: "sip:bob@example.test;gruu".into(),
+            local_user_agent: "CommSCraft/test".into(),
+            remote_user_agent: "CommSCraft/test".into(),
+            local_pai: pai.into(),
+        },
+        audio: commscraft_qoe::AudioLine {
+            encrypted: true,
+            offerer: true,
+            tcp: false,
+            local: "192.0.2.10:40000".parse().unwrap(),
+            remote: "192.0.2.20:40002".parse().unwrap(),
+            inbound: Some(stream),
+            outbound: None,
+            codec: "OPUS".into(),
+            sample_rate: 48_000,
+        },
+    })
+    .unwrap()
+}
+
+/// SRV-SR-58: provisioning announces the QoE service; the signed-in user's report is accepted
+/// with 202 and gives only its figures; a report naming another user gets 401, signed and
+/// audited; another method 405; without the service it is neither announced nor answered.
+#[test]
+fn the_client_reports_call_quality_to_the_announced_service() {
+    use commscraft_core_qoe::{Received, Stream, REPORT_TYPE};
+    let mut core = core()
+        .with_provisioning(Default::default(), 5061)
+        .with_quality_reports();
+    let (mut client, _) = client("alice@EXAMPLE.TEST");
+    let mut rng = Lcg(14);
+    let first = client.start(NOW);
+    let (events, _) = exchange(&mut core, &mut client, first, &mut rng);
+    let second = sent(&events).unwrap();
+    let (events, _) = exchange(&mut core, &mut client, second, &mut rng);
+    let gruu = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Registered(r) => r.gruu.clone(),
+            _ => None,
+        })
+        .unwrap();
+    // Provisioning announces the service ([MS-SIPREGE] 20250819 §2.2.2.5.1, p. 27).
+    let sub = commscraft_provisioning::subscribe(&commscraft_provisioning::Request {
+        aor: "sip:alice@example.test",
+        gruu: &gruu,
+        epid: "8248ca9ebb",
+        from_tag: "a1b2c3",
+        call_id: "prov-1",
+        cseq: 1,
+        via: "SIP/2.0/TLS 192.0.2.1:4320;branch=z9hG4bKprov1",
+        user_agent: "CommSCraft/test",
+        subnet: None,
+    });
+    let replies = signed_exchange(&mut core, &mut client, sub, &mut rng);
+    let doc = commscraft_provisioning::from_message(&replies[0])
+        .unwrap()
+        .unwrap();
+    let sc = commscraft_provisioning::ServerConfiguration::from_group(
+        doc.group("ServerConfiguration").unwrap(),
+        "example.test",
+    );
+    let uri = sc.qos_uri.unwrap();
+    assert_eq!(uri, commscraft_core_qoe::uri("sip:alice@example.test"));
+
+    let request = |body: String, n: u32, method: &str| {
+        let mut m = mras_request(&uri, body, n);
+        m.headers
+            .retain(|h| !h.name.eq_ignore_ascii_case("Content-Type"));
+        m.push_header("Content-Type", REPORT_TYPE);
+        if let commscraft_sip_msg::StartLine::Request { method: m0, .. } = &mut m.start {
+            *m0 = method.to_string();
+        }
+        m.headers.retain(|h| !h.name.eq_ignore_ascii_case("CSeq"));
+        m.push_header("CSeq", &format!("{n} {method}"));
+        m
+    };
+    let run = |core: &mut Core,
+               client: &mut ClientRegistrar<ClientRng>,
+               mut req: Message,
+               rng: &mut Lcg| {
+        client.sign_request(&mut req).unwrap();
+        let wire =
+            commscraft_sip_msg::parse(&req.to_bytes().unwrap(), &Default::default()).unwrap();
+        let mut env = Env {
+            acceptor: &mut ServerKerberos,
+            directory: &Dir,
+            rng,
+        };
+        core.on_message(1, &wire, NOW, &mut env)
+    };
+    let code = |out: &[Output]| {
+        out.iter().find_map(|o| match o {
+            Output::Send(_, m) => m.status_code(),
+            _ => None,
+        })
+    };
+    // The own report: 202 and its figures.
+    let out = run(
+        &mut core,
+        &mut client,
+        request(quality_report("sip:alice@example.test"), 2, "SERVICE"),
+        &mut rng,
+    );
+    assert_eq!(code(&out), Some(202));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::Quality(Received::Report(s)) if s == &vec![Stream {
+            inbound: true,
+            jitter_ms: Some(8),
+            loss_ppm: Some(2_000),
+            rtt_ms: Some(60),
+        }]
+    )));
+    // Another user's report: 401, audited with the code.
+    let out = run(
+        &mut core,
+        &mut client,
+        request(quality_report("sip:bob@example.test"), 3, "SERVICE"),
+        &mut rng,
+    );
+    assert_eq!(code(&out), Some(401));
+    assert!(!out.iter().any(|o| matches!(o, Output::Quality(_))));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::Audit(AuditEvent::QualityRefused { aor, code: 401, .. })
+            if aor == "sip:alice@example.test"
+    )));
+    // Another method: 405 with Allow.
+    let out = run(
+        &mut core,
+        &mut client,
+        request(String::new(), 4, "MESSAGE"),
+        &mut rng,
+    );
+    assert_eq!(code(&out), Some(405));
+
+    // Without the service: not announced, not answered.
+    let mut plain = self::core().with_provisioning(Default::default(), 5061);
+    let (mut other, _) = self::client("alice@EXAMPLE.TEST");
+    let mut rng = Lcg(15);
+    sign_in(&mut plain, &mut other, &mut rng);
+    let replies = signed_exchange(
+        &mut plain,
+        &mut other,
+        request(quality_report("sip:alice@example.test"), 2, "SERVICE"),
+        &mut rng,
+    );
+    assert_eq!(replies[0].status_code(), Some(501));
 }
 
 /// SRV-SR-53: a signed-in user gets a member credential for its own address only, with a

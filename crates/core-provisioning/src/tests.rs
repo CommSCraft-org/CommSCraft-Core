@@ -351,3 +351,31 @@ fn persistent_chat_is_announced_only_when_it_runs() {
     assert_eq!(g.get("DefaultPersistentChatPoolUri"), Some(pool));
     assert_eq!(g.get("PersistentChatPoolUris"), Some(pool));
 }
+
+/// SRV-SR-58: the QoE service is announced only when it runs, as the client reads it.
+#[test]
+fn the_quality_service_is_announced_when_it_runs() {
+    let groups = ["ServerConfiguration".to_string()];
+    let doc = document(&Config::default(), "sip:alice@example.test", &groups);
+    let parsed = client::parse(&doc).expect("well-formed");
+    assert_eq!(
+        parsed.group("ServerConfiguration").unwrap().get("qosUri"),
+        None
+    );
+    let cfg = Config {
+        qos: true,
+        ..Config::default()
+    };
+    let doc = document(&cfg, "sip:alice@example.test", &groups);
+    let parsed = client::parse(&doc).expect("well-formed");
+    let g = parsed.group("ServerConfiguration").expect("group");
+    assert_eq!(
+        g.get("qosUri"),
+        Some("sip:alice@example.test;gruu;opaque=srvr:QoS")
+    );
+    let sc = client::ServerConfiguration::from_group(g, "example.test");
+    assert_eq!(
+        sc.qos_uri.as_deref(),
+        Some("sip:alice@example.test;gruu;opaque=srvr:QoS")
+    );
+}

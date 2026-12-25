@@ -151,7 +151,8 @@ fn run(
                 | Output::RoomsChanged
                 | Output::UsersChanged(_)
                 | Output::Cluster(..)
-                | Output::Persist(..) => {
+                | Output::Persist(..)
+                | Output::Quality(_) => {
                     panic!("closed, blocked, cluster or meeting")
                 }
             }

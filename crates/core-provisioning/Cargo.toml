@@ -11,6 +11,7 @@ publish.workspace = true
 commscraft-sip-msg = { workspace = true }
 commscraft-xml = { workspace = true }
 commscraft-core-auth = { path = "../core-auth" }
+commscraft-core-qoe = { path = "../core-qoe" }
 
 [dev-dependencies]
 commscraft-provisioning = { workspace = true }

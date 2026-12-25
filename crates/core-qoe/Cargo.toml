@@ -1,0 +1,17 @@
+[package]
+name = "commscraft-core-qoe"
+description = "Quality report reception for CommSCraft clients (MS-QoE): checked reports, counted figures only"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+commscraft-xml = { workspace = true }
+
+[dev-dependencies]
+commscraft-qoe = { workspace = true }
+
+[lints]
+workspace = true

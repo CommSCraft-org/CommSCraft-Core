@@ -107,6 +107,13 @@ pub enum AuditEvent {
         aor: String,
         issued: bool,
     },
+    /// SRV-SR-58: a quality report or rating refused, with the response code (never its
+    /// content).
+    QualityRefused {
+        conn: ConnId,
+        aor: String,
+        code: u16,
+    },
     /// The Media Relay Authentication Service refused a request by policy (SRV-SR-24).
     RelayRefused {
         conn: ConnId,
@@ -207,6 +214,9 @@ pub enum Output {
     /// A presence message for another node (its connection).
     Cluster(ConnId, ClusterMsg),
     Audit(AuditEvent),
+    /// SRV-SR-58: what an accepted quality report or rating gives (figures and stars only);
+    /// the app counts it.
+    Quality(commscraft_core_qoe::Received),
     /// A meeting or room change for the store (the app writes these in order). With a ticket
     /// (SRV-SR-38) the app reports the outcome with [`Core::persisted`]: the answer to the user
     /// waits for it.
@@ -657,6 +667,13 @@ impl Core {
 
     /// The Media Relay Authentication Service ([MS-AVEDGEA], SRV-SR-24): announced by
     /// provisioning (`mrasUri`) and answered here, on the user's node.
+    /// Quality reports and ratings of the clients (SRV-SR-58): announced as `qosUri`, received
+    /// here.
+    pub fn with_quality_reports(mut self) -> Self {
+        self.provisioning.qos = true;
+        self
+    }
+
     pub fn with_relay(mut self, cfg: mras::Config) -> Self {
         self.relay = Some(cfg);
         self.provisioning.mras = true;
@@ -1202,6 +1219,46 @@ impl Core {
                         why,
                     }));
                 }
+                if self.sign(sa, &mut m, now, env).is_ok() {
+                    out.push(Output::Send(conn, m));
+                }
+                return out;
+            }
+        }
+        // SRV-SR-58: the QoE service of our domains ([MS-QoE] 20250520 §3.2, p. 79): a SERVICE
+        // gets 202 or the specification's error code, another method 405.
+        if self.provisioning.qos {
+            let ours = Uri::parse(&request_uri)
+                .filter(|u| commscraft_core_qoe::is_service_uri(&u.params))
+                .is_some_and(|u| self.domains.iter().any(|d| d.eq_ignore_ascii_case(&u.host)));
+            if ours {
+                let mut m = if method == "SERVICE" {
+                    let mut types = msg.header_values("Content-Type");
+                    let (first, second) = (types.next(), types.next());
+                    let got = match second {
+                        Some(_) => Err(400),
+                        None => commscraft_core_qoe::receive(first, &msg.body, &aor),
+                    };
+                    match got {
+                        Ok(r) => {
+                            out.push(Output::Quality(r));
+                            response(msg, 202, "Accepted", None)
+                        }
+                        Err(code) => {
+                            out.push(Output::Audit(AuditEvent::QualityRefused {
+                                conn,
+                                aor: aor.clone(),
+                                code,
+                            }));
+                            response(msg, code, qoe_reason(code), None)
+                        }
+                    }
+                } else {
+                    let mut m = response(msg, 405, "Method Not Allowed", None);
+                    m.push_header("Allow", "SERVICE");
+                    m
+                };
+                m.push_header("Server", "RTC/4.0");
                 if self.sign(sa, &mut m, now, env).is_ok() {
                     out.push(Output::Send(conn, m));
                 }
@@ -2005,6 +2062,18 @@ impl Core {
         let confs = self.conferencing.tick(now, rng);
         out.extend(self.conf_out(confs, ReplyTo::Nobody, now, rng));
         out
+    }
+}
+
+/// The reason phrase of a QoE error code (RFC 3261 §21; 606 RFC 3261 §21.6.4).
+fn qoe_reason(code: u16) -> &'static str {
+    match code {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        413 => "Request Entity Too Large",
+        415 => "Unsupported Media Type",
+        606 => "Not Acceptable",
+        _ => "Server Internal Error",
     }
 }
 

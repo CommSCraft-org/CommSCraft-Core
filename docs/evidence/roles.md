@@ -23,7 +23,7 @@ Labels as in the client: **documented**, **recomputed**, **inference**, **open**
 | IM-MCU (`core-imcu`) | P4 | [MS-CONFIM] §3.1.3 p. 18, §3.2.2 p. 21, §3.3.2 p. 23, §3.4.2 p. 26 |
 | Relay credentials, TURN (`core-relay`) | P5 | [MS-AVEDGEA] §3.1 server details p. 21; [MS-TURN] §3.3 server details p. 44 |
 | A/V-MCU (`core-avmcu`) | P5 | [MS-CONFAV] §3.2 server details p. 28; [MS-SDPEXT] §3.1 p. 19; [MS-ICE2] §3.1 p. 20; [MS-SRTP] §3.1 |
-| QoE reception | P7 | [MS-QoE] §3.3 SIP proxy details p. 81 |
+| QoE reception (`core-qoe`) | P7 | [MS-QoE] §3.2 SIP UAS details pp. 79–80 (202 and the error codes), §3.3 SIP proxy details p. 80; [MS-SIPREGE] 20250819 §2.2.2.5.1 `qosUri` p. 27 |
 | Application sharing MCU | P7 | [MS-CONFAS] §3.3 server details p. 17 |
 | Data MCU (whiteboard, polls) | P7 | [MS-PSOM] §3.3 server details p. 78, §3.4 proxy details p. 90 |
 | Persistent chat | P7 | [MS-XCCOSIP] v20240820 §3.2 server details p. 62 |
