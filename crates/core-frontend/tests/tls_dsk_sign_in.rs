@@ -229,7 +229,8 @@ fn sign_in(
                 | Output::UsersChanged(_)
                 | Output::Cluster(..)
                 | Output::Persist(..)
-                | Output::Quality(_) => {
+                | Output::Quality(_)
+                | Output::QualityOverBudget => {
                     panic!("closed, blocked or cluster")
                 }
             }

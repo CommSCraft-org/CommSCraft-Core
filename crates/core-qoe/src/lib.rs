@@ -11,6 +11,7 @@
 //! Sans-I/O: no sockets, no clock.
 
 use commscraft_xml::{Element, Limits};
+use std::collections::HashMap;
 
 /// `Content-Type` of a report (§2.2.1, p. 13).
 pub const REPORT_TYPE: &str = "application/vq-rtcpxr+xml";
@@ -76,11 +77,17 @@ pub enum Received {
     Rating(u8),
 }
 
-/// Checks a SERVICE body sent by the authenticated `sender` (its SIP address) and takes what
-/// the server keeps. The error is the response code of §3.2 (pp. 79–80):
-/// 415 another content type, 413 too large, 606 neither report nor rating, 400 not well-formed
-/// or an invalid value, 401 the report names another sender.
-pub fn receive(content_type: Option<&str>, body: &[u8], sender: &str) -> Result<Received, u16> {
+/// Checks a SERVICE body sent by the authenticated `sender` (its SIP address) with its
+/// `Content-Type` headers and takes what the server keeps. The error is the response code of
+/// §3.2 (pp. 79–80): 415 another (or no) content type, 413 too large, 606 neither report nor
+/// rating, 400 more than one content type, not well-formed or an invalid value, 401 the report
+/// names another sender.
+pub fn receive(content_types: &[&str], body: &[u8], sender: &str) -> Result<Received, u16> {
+    let content_type = match content_types {
+        [] => None,
+        [one] => Some(*one),
+        _ => return Err(400),
+    };
     let kind = content_type
         .and_then(|t| t.split(';').next())
         .map(|t| t.trim().to_ascii_lowercase());
@@ -109,20 +116,72 @@ pub fn receive(content_type: Option<&str>, body: &[u8], sender: &str) -> Result<
     }
 }
 
-/// The same SIP address (inference: scheme and host compare without case, RFC 3261 §19.1.4;
-/// the user part is compared as written).
-fn same_address(a: &str, b: &str) -> bool {
-    let split = |s: &str| {
-        let s = s.trim();
-        let (scheme, rest) = s.split_once(':')?;
-        let (user, host) = rest.rsplit_once('@')?;
-        Some((
-            scheme.to_ascii_lowercase(),
-            user.to_string(),
-            host.to_ascii_lowercase(),
-        ))
-    };
-    matches!((split(a), split(b)), (Some(x), Some(y)) if x == y)
+/// The reason phrase of an error code of [`receive`] (RFC 3261 §21; 606 §21.6.4).
+pub fn reason(code: u16) -> &'static str {
+    match code {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        413 => "Request Entity Too Large",
+        415 => "Unsupported Media Type",
+        606 => "Not Acceptable",
+        _ => "Server Internal Error",
+    }
+}
+
+/// The payload's address is the sender's: both as the authenticator keeps addresses
+/// (`normalise_aor`: lower case, no parameters), a name-addr's URI taken out of `<…>`.
+fn same_address(named: &str, sender: &str) -> bool {
+    let named = named.trim();
+    let named = named
+        .strip_prefix('<')
+        .and_then(|n| n.split('>').next())
+        .unwrap_or(named);
+    match (
+        commscraft_core_auth::normalise_aor(named),
+        commscraft_core_auth::normalise_aor(sender),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Reports and ratings one user may send per window (inference: a report and a rating per
+/// call, a few calls in ten minutes; more is a misuse that must not skew the figures).
+pub const BUDGET: u32 = 30;
+/// The window of [`BUDGET`], seconds.
+pub const BUDGET_WINDOW: u64 = 600;
+/// Users the budget follows at once (design bound: the largest deployment's users); beyond
+/// that, after dropping expired windows, a new user's report is not counted (fail closed).
+pub const BUDGET_USERS: usize = 100_000;
+
+/// SRV-SR-58: how many reports and ratings each user has sent in the current window. A
+/// request over the budget is answered 202 (accepted, not processed: §1.3) but neither counted
+/// nor audited, so a client in a loop can skew neither the figures nor the audit log.
+#[derive(Debug, Default)]
+pub struct Budget {
+    users: HashMap<String, (u64, u32)>,
+}
+
+impl Budget {
+    /// Whether `user` may send one more at `now` (seconds); takes it from the budget.
+    pub fn take(&mut self, user: &str, now: u64) -> bool {
+        if !self.users.contains_key(user) && self.users.len() >= BUDGET_USERS {
+            self.users
+                .retain(|_, (start, _)| now < start.saturating_add(BUDGET_WINDOW));
+            if self.users.len() >= BUDGET_USERS {
+                return false;
+            }
+        }
+        let (start, n) = self.users.entry(user.to_string()).or_insert((now, 0));
+        if now >= start.saturating_add(BUDGET_WINDOW) {
+            (*start, *n) = (now, 0);
+        }
+        if *n >= BUDGET {
+            return false;
+        }
+        *n += 1;
+        true
+    }
 }
 
 fn report_of(root: &Element, sender: &str) -> Result<Received, u16> {

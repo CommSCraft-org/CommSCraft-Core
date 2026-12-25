@@ -181,7 +181,8 @@ fn exchange(
             | Output::UsersChanged(_)
             | Output::Cluster(..)
             | Output::Persist(..)
-            | Output::Quality(_) => {
+            | Output::Quality(_)
+            | Output::QualityOverBudget => {
                 panic!("closed, blocked, cluster or meeting")
             }
         }
@@ -1054,6 +1055,29 @@ fn the_client_reports_call_quality_to_the_announced_service() {
         &mut rng,
     );
     assert_eq!(code(&out), Some(405));
+
+    // The user's budget (two taken above, the 405 took none): the rest is counted, then 202
+    // without counting or auditing.
+    for n in 0..commscraft_core_qoe::BUDGET - 2 {
+        let out = run(
+            &mut core,
+            &mut client,
+            request(quality_report("sip:alice@example.test"), 5 + n, "SERVICE"),
+            &mut rng,
+        );
+        assert!(out.iter().any(|o| matches!(o, Output::Quality(_))));
+    }
+    let out = run(
+        &mut core,
+        &mut client,
+        request(quality_report("sip:bob@example.test"), 100, "SERVICE"),
+        &mut rng,
+    );
+    assert_eq!(code(&out), Some(202));
+    assert!(out.iter().any(|o| matches!(o, Output::QualityOverBudget)));
+    assert!(!out
+        .iter()
+        .any(|o| matches!(o, Output::Quality(_) | Output::Audit(_))));
 
     // Without the service: not announced, not answered.
     let mut plain = self::core().with_provisioning(Default::default(), 5061);

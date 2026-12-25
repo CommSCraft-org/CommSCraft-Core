@@ -107,8 +107,10 @@ pub struct Counters {
     pub edge_refused: u64,
     /// Client connections the edge closed for malformed SIP or a failed handshake.
     pub edge_malformed: u64,
-    /// SRV-SR-58: quality reports and ratings refused (another sender, invalid, too large).
+    /// SRV-SR-58: quality reports and ratings refused (another sender, invalid, too large), and
+    /// those over their user's budget (answered, not counted).
     pub qoe_refused: u64,
+    pub qoe_over_budget: u64,
 }
 
 /// A snapshot of the running server.
@@ -951,6 +953,12 @@ pub fn metrics(s: &Status) -> String {
         "Quality reports and ratings refused (another sender, invalid, too large).",
         s.counters.qoe_refused,
     );
+    metric(
+        "commscraft_qoe_over_budget",
+        "counter",
+        "Quality reports and ratings over their user's budget (answered, not counted).",
+        s.counters.qoe_over_budget,
+    );
     out.push_str(
         "# TYPE commscraft_qoe_ratings counter\n# HELP commscraft_qoe_ratings Call ratings of the users, by stars.\n",
     );
@@ -960,25 +968,24 @@ pub fn metrics(s: &Status) -> String {
             "commscraft_qoe_ratings_total{{stars=\"{stars}\"}} {n}\n"
         ));
     }
-    for (name, help, h) in [
-        (
-            "commscraft_qoe_jitter_milliseconds",
-            "Inter-arrival jitter of the reported streams.",
-            &s.quality.jitter,
-        ),
-        (
-            "commscraft_qoe_loss_ppm",
-            "Packet loss rate of the reported streams, in parts per million.",
-            &s.quality.loss,
-        ),
-        (
-            "commscraft_qoe_round_trip_milliseconds",
-            "Network round trip of the reported streams.",
-            &s.quality.rtt,
-        ),
-    ] {
-        histogram(&mut out, name, help, h);
-    }
+    histogram(
+        &mut out,
+        "commscraft_qoe_jitter_milliseconds",
+        "Inter-arrival jitter of the reported streams.",
+        &s.quality.jitter,
+    );
+    histogram(
+        &mut out,
+        "commscraft_qoe_loss_ppm",
+        "Packet loss rate of the reported streams, in parts per million.",
+        &s.quality.loss,
+    );
+    histogram(
+        &mut out,
+        "commscraft_qoe_round_trip_milliseconds",
+        "Network round trip of the reported streams.",
+        &s.quality.rtt,
+    );
     if !s.sip_response_drops.is_empty() {
         out.push_str(
             "# TYPE commscraft_sip_responses_dropped counter\n# HELP commscraft_sip_responses_dropped Responses that changed nothing, by reason.\n",
@@ -999,7 +1006,10 @@ fn histogram(out: &mut String, name: &str, help: &str, h: &commscraft_core_qoe::
     let mut total = 0u64;
     for (i, n) in h.buckets.iter().enumerate() {
         total = total.saturating_add(*n);
-        let le = h.bounds.get(i).map_or("+Inf".to_string(), u32::to_string);
+        let le = h
+            .bounds
+            .get(i)
+            .map_or_else(|| "+Inf".to_string(), u32::to_string);
         out.push_str(&format!("{name}_bucket{{le=\"{le}\"}} {total}\n"));
     }
     out.push_str(&format!("{name}_count {}\n{name}_sum {}\n", h.count, h.sum));

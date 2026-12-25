@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 commscraft-xml = { workspace = true }
+commscraft-core-auth = { path = "../core-auth" }
 
 [dev-dependencies]
 commscraft-qoe = { workspace = true }

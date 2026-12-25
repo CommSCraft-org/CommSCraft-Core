@@ -1116,7 +1116,8 @@ pub struct Provisioning {
     /// `hd720p`, `vga` or `cif`.
     pub max_video: String,
     /// SRV-SR-58: announce the QoE service (`qosUri`) and take the clients' quality reports and
-    /// ratings; only counted figures are kept (`/metrics`).
+    /// ratings; only counted figures are kept (`/metrics`). Off unless chosen (least
+    /// functionality, NIST CM-7).
     pub quality_reports: bool,
 }
 
@@ -1126,7 +1127,7 @@ impl Default for Provisioning {
             organization: None,
             privacy_mode: false,
             max_video: "hd720p".into(),
-            quality_reports: true,
+            quality_reports: false,
         }
     }
 }

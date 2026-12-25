@@ -57,7 +57,7 @@ fn the_clients_report_gives_its_figures() {
         rtt_ms: Some(80),
     };
     assert_eq!(
-        receive(Some(REPORT_TYPE), report(ALICE).as_bytes(), ALICE),
+        receive(&[REPORT_TYPE], report(ALICE).as_bytes(), ALICE),
         Ok(Received::Report(vec![
             figures,
             Stream {
@@ -66,9 +66,24 @@ fn the_clients_report_gives_its_figures() {
             }
         ]))
     );
-    // The address compares without case in scheme and host (RFC 3261 §19.1.4).
+    // The address compares as the authenticator keeps it: without case, parameters or `<…>`.
+    for named in [
+        "sip:Alice@example.test",
+        "<sip:alice@example.test>",
+        "sip:alice@example.test;gruu",
+    ] {
+        assert!(
+            receive(&[REPORT_TYPE], report(named).as_bytes(), ALICE).is_ok(),
+            "{named}"
+        );
+    }
+    // More than one content type: 400.
+    assert_eq!(
+        receive(&[REPORT_TYPE, REPORT_TYPE], report(ALICE).as_bytes(), ALICE),
+        Err(400)
+    );
     assert!(receive(
-        Some("Application/VQ-RTCPXR+XML; charset=utf-8"),
+        &["Application/VQ-RTCPXR+XML; charset=utf-8"],
         report("SIP:alice@Example.Test").as_bytes(),
         ALICE
     )
@@ -80,20 +95,17 @@ fn the_clients_report_gives_its_figures() {
 fn the_clients_rating_gives_its_stars() {
     let r = client::rating("c1", "f1", "t1", ALICE, 4, Some("echo on the line")).unwrap();
     assert_eq!(
-        receive(Some(RATING_TYPE), r.as_bytes(), ALICE),
+        receive(&[RATING_TYPE], r.as_bytes(), ALICE),
         Ok(Received::Rating(4))
     );
     let other = client::rating("c1", "f1", "t1", "sip:bob@example.test", 4, None).unwrap();
-    assert_eq!(
-        receive(Some(RATING_TYPE), other.as_bytes(), ALICE),
-        Err(401)
-    );
+    assert_eq!(receive(&[RATING_TYPE], other.as_bytes(), ALICE), Err(401));
     let stars = |n: &str| {
         format!("<CallQualityFeedbackReport xmlns=\"ms-cqf\" CallId=\"c\" FromTag=\"f\" ToTag=\"t\"><ReportingUserURI>{ALICE}</ReportingUserURI><Rating>{n}</Rating></CallQualityFeedbackReport>")
     };
     for bad in ["0", "6", "-1", "x", ""] {
         assert_eq!(
-            receive(Some(RATING_TYPE), stars(bad).as_bytes(), ALICE),
+            receive(&[RATING_TYPE], stars(bad).as_bytes(), ALICE),
             Err(400),
             "{bad}"
         );
@@ -105,27 +117,24 @@ fn the_clients_rating_gives_its_stars() {
 #[test]
 fn reports_are_refused_with_the_codes_of_the_specification() {
     let ok = report(ALICE);
-    assert_eq!(receive(None, ok.as_bytes(), ALICE), Err(415));
-    assert_eq!(receive(Some("text/plain"), ok.as_bytes(), ALICE), Err(415));
+    assert_eq!(receive(&[], ok.as_bytes(), ALICE), Err(415));
+    assert_eq!(receive(&["text/plain"], ok.as_bytes(), ALICE), Err(415));
     let big = format!("{ok}{}", " ".repeat(MAX_BODY));
-    assert_eq!(receive(Some(REPORT_TYPE), big.as_bytes(), ALICE), Err(413));
+    assert_eq!(receive(&[REPORT_TYPE], big.as_bytes(), ALICE), Err(413));
     // A rating under the report's type, another root or namespace: 606.
     let r = client::rating("c1", "f1", "t1", ALICE, 3, None).unwrap();
-    assert_eq!(receive(Some(REPORT_TYPE), r.as_bytes(), ALICE), Err(606));
-    assert_eq!(receive(Some(RATING_TYPE), ok.as_bytes(), ALICE), Err(606));
+    assert_eq!(receive(&[REPORT_TYPE], r.as_bytes(), ALICE), Err(606));
+    assert_eq!(receive(&[RATING_TYPE], ok.as_bytes(), ALICE), Err(606));
     let foreign = ok.replace("xmlns=\"ms-rtcp-metrics\"", "xmlns=\"urn:other\"");
-    assert_eq!(
-        receive(Some(REPORT_TYPE), foreign.as_bytes(), ALICE),
-        Err(606)
-    );
+    assert_eq!(receive(&[REPORT_TYPE], foreign.as_bytes(), ALICE), Err(606));
     // Not well-formed, an entity declaration, not UTF-8: 400.
     for bad in [
         &ok[..ok.len() / 2],
         "<!DOCTYPE x [<!ENTITY e \"e\">]><VQReportEvent xmlns=\"ms-rtcp-metrics\"/>",
     ] {
-        assert_eq!(receive(Some(REPORT_TYPE), bad.as_bytes(), ALICE), Err(400));
+        assert_eq!(receive(&[REPORT_TYPE], bad.as_bytes(), ALICE), Err(400));
     }
-    assert_eq!(receive(Some(REPORT_TYPE), &[0xff, 0xfe], ALICE), Err(400));
+    assert_eq!(receive(&[REPORT_TYPE], &[0xff, 0xfe], ALICE), Err(400));
     // Invalid figures: 400.
     for (from, to) in [
         ("<InterArrival>12<", "<InterArrival>-3<"),
@@ -136,25 +145,22 @@ fn reports_are_refused_with_the_codes_of_the_specification() {
         let bad = ok.replacen(from, to, 1);
         assert_ne!(bad, ok);
         assert_eq!(
-            receive(Some(REPORT_TYPE), bad.as_bytes(), ALICE),
+            receive(&[REPORT_TYPE], bad.as_bytes(), ALICE),
             Err(400),
             "{to}"
         );
     }
     // No session, no dialog: 400.
     let empty = "<VQReportEvent xmlns=\"ms-rtcp-metrics\"/>";
-    assert_eq!(
-        receive(Some(REPORT_TYPE), empty.as_bytes(), ALICE),
-        Err(400)
-    );
+    assert_eq!(receive(&[REPORT_TYPE], empty.as_bytes(), ALICE), Err(400));
     // Another sender: 401 (LocalPAI first, FromURI without it).
     let bob = report("sip:bob@example.test");
-    assert_eq!(receive(Some(REPORT_TYPE), bob.as_bytes(), ALICE), Err(401));
+    assert_eq!(receive(&[REPORT_TYPE], bob.as_bytes(), ALICE), Err(401));
     let no_pai = ok.replace(&format!("<LocalPAI>{ALICE}</LocalPAI>"), "");
     assert_ne!(no_pai, ok);
-    assert!(receive(Some(REPORT_TYPE), no_pai.as_bytes(), ALICE).is_ok());
+    assert!(receive(&[REPORT_TYPE], no_pai.as_bytes(), ALICE).is_ok());
     assert_eq!(
-        receive(Some(REPORT_TYPE), no_pai.as_bytes(), "sip:bob@example.test"),
+        receive(&[REPORT_TYPE], no_pai.as_bytes(), "sip:bob@example.test"),
         Err(401)
     );
 }
@@ -167,7 +173,7 @@ fn a_report_counts_a_bounded_number_of_streams() {
     let end = ok.find("</VQSessionReport>").unwrap();
     let lines = ok[start..end].repeat(20);
     let many = format!("{}{lines}{}", &ok[..start], &ok[end..]);
-    match receive(Some(REPORT_TYPE), many.as_bytes(), ALICE) {
+    match receive(&[REPORT_TYPE], many.as_bytes(), ALICE) {
         Ok(Received::Report(s)) => assert_eq!(s.len(), MAX_STREAMS),
         other => panic!("{other:?}"),
     }
@@ -219,4 +225,20 @@ fn the_totals_count_figures_and_stars() {
         Some(&1),
         "above every bound: the open bucket"
     );
+}
+
+/// SRV-SR-58: each user has a budget per window; beyond it nothing is counted until the
+/// window ends, and other users keep theirs.
+#[test]
+fn each_user_has_a_budget_per_window() {
+    let mut b = Budget::default();
+    for _ in 0..BUDGET {
+        assert!(b.take(ALICE, 100));
+    }
+    assert!(!b.take(ALICE, 100));
+    assert!(!b.take(ALICE, 100 + BUDGET_WINDOW - 1));
+    assert!(b.take("sip:bob@example.test", 100));
+    assert!(b.take(ALICE, 100 + BUDGET_WINDOW));
+    assert_eq!(reason(401), "Unauthorized");
+    assert_eq!(reason(606), "Not Acceptable");
 }

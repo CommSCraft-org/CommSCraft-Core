@@ -15,7 +15,7 @@ fuzz_target!(|data: &[u8]| {
         REPORT_TYPE
     };
     let mut totals = Totals::default();
-    match receive(Some(ct), body, A) {
+    match receive(&[ct], body, A) {
         Ok(r) => {
             if let Received::Report(s) = &r {
                 assert!(s.len() <= MAX_STREAMS);

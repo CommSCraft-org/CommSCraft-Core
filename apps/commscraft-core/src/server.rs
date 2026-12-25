@@ -1187,6 +1187,12 @@ async fn core_task(
                             s.quality.add(&r);
                         }
                     }
+                    Output::QualityOverBudget => {
+                        if let Ok(mut s) = status.lock() {
+                            s.counters.qoe_over_budget =
+                                s.counters.qoe_over_budget.saturating_add(1);
+                        }
+                    }
                     Output::RoomsChanged => {
                         if let Ok(mut s) = status.lock() {
                             s.rooms_changed_elsewhere = s.rooms_changed_elsewhere.wrapping_add(1);

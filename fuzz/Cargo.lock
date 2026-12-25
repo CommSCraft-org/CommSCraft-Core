@@ -394,6 +394,7 @@ dependencies = [
 name = "commscraft-core-qoe"
 version = "0.1.0"
 dependencies = [
+ "commscraft-core-auth",
  "commscraft-xml",
 ]
 

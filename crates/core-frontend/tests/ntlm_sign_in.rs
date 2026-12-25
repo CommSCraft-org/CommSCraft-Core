@@ -152,7 +152,8 @@ fn run(
                 | Output::UsersChanged(_)
                 | Output::Cluster(..)
                 | Output::Persist(..)
-                | Output::Quality(_) => {
+                | Output::Quality(_)
+                | Output::QualityOverBudget => {
                     panic!("closed, blocked, cluster or meeting")
                 }
             }

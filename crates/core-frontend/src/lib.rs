@@ -217,6 +217,8 @@ pub enum Output {
     /// SRV-SR-58: what an accepted quality report or rating gives (figures and stars only);
     /// the app counts it.
     Quality(commscraft_core_qoe::Received),
+    /// SRV-SR-58: a report or rating over its user's budget, answered but not counted.
+    QualityOverBudget,
     /// A meeting or room change for the store (the app writes these in order). With a ticket
     /// (SRV-SR-38) the app reports the outcome with [`Core::persisted`]: the answer to the user
     /// waits for it.
@@ -358,6 +360,8 @@ pub struct Core {
     /// Focus factory, focus and IM MCU of the conferences at home here.
     conferencing: Conferencing,
     relay: Option<mras::Config>,
+    /// SRV-SR-58: the QoE service and its budget per user (`None`: not served).
+    qoe: Option<commscraft_core_qoe::Budget>,
     /// The issuer of member credentials of end-to-end meetings (SRV-SR-53).
     e2ee: Option<Box<commscraft_e2ee::service::Issuer>>,
 }
@@ -512,6 +516,7 @@ impl Core {
             remote_watchers: HashMap::new(),
             hand_over_per_tick: 0,
             relay: None,
+            qoe: None,
             e2ee: None,
         }
     }
@@ -665,15 +670,16 @@ impl Core {
         self.conferencing.av_legs()
     }
 
-    /// The Media Relay Authentication Service ([MS-AVEDGEA], SRV-SR-24): announced by
-    /// provisioning (`mrasUri`) and answered here, on the user's node.
     /// Quality reports and ratings of the clients (SRV-SR-58): announced as `qosUri`, received
-    /// here.
+    /// here within each user's budget.
     pub fn with_quality_reports(mut self) -> Self {
         self.provisioning.qos = true;
+        self.qoe = Some(commscraft_core_qoe::Budget::default());
         self
     }
 
+    /// The Media Relay Authentication Service ([MS-AVEDGEA], SRV-SR-24): announced by
+    /// provisioning (`mrasUri`) and answered here, on the user's node.
     pub fn with_relay(mut self, cfg: mras::Config) -> Self {
         self.relay = Some(cfg);
         self.provisioning.mras = true;
@@ -1226,20 +1232,26 @@ impl Core {
             }
         }
         // SRV-SR-58: the QoE service of our domains ([MS-QoE] 20250520 §3.2, p. 79): a SERVICE
-        // gets 202 or the specification's error code, another method 405.
-        if self.provisioning.qos {
+        // gets 202 or the specification's error code, another method 405; over the user's
+        // budget 202 without counting or auditing.
+        if self.qoe.is_some() {
             let ours = Uri::parse(&request_uri)
                 .filter(|u| commscraft_core_qoe::is_service_uri(&u.params))
                 .is_some_and(|u| self.domains.iter().any(|d| d.eq_ignore_ascii_case(&u.host)));
             if ours {
-                let mut m = if method == "SERVICE" {
-                    let mut types = msg.header_values("Content-Type");
-                    let (first, second) = (types.next(), types.next());
-                    let got = match second {
-                        Some(_) => Err(400),
-                        None => commscraft_core_qoe::receive(first, &msg.body, &aor),
-                    };
-                    match got {
+                // Only a SERVICE takes from the budget.
+                let within =
+                    method != "SERVICE" || self.qoe.as_mut().is_some_and(|b| b.take(&aor, now));
+                let mut m = if method != "SERVICE" {
+                    let mut m = response(msg, 405, "Method Not Allowed", None);
+                    m.push_header("Allow", "SERVICE");
+                    m
+                } else if !within {
+                    out.push(Output::QualityOverBudget);
+                    response(msg, 202, "Accepted", None)
+                } else {
+                    let types: Vec<&str> = msg.header_values("Content-Type").take(2).collect();
+                    match commscraft_core_qoe::receive(&types, &msg.body, &aor) {
                         Ok(r) => {
                             out.push(Output::Quality(r));
                             response(msg, 202, "Accepted", None)
@@ -1250,13 +1262,9 @@ impl Core {
                                 aor: aor.clone(),
                                 code,
                             }));
-                            response(msg, code, qoe_reason(code), None)
+                            response(msg, code, commscraft_core_qoe::reason(code), None)
                         }
                     }
-                } else {
-                    let mut m = response(msg, 405, "Method Not Allowed", None);
-                    m.push_header("Allow", "SERVICE");
-                    m
                 };
                 m.push_header("Server", "RTC/4.0");
                 if self.sign(sa, &mut m, now, env).is_ok() {
@@ -2062,18 +2070,6 @@ impl Core {
         let confs = self.conferencing.tick(now, rng);
         out.extend(self.conf_out(confs, ReplyTo::Nobody, now, rng));
         out
-    }
-}
-
-/// The reason phrase of a QoE error code (RFC 3261 §21; 606 RFC 3261 §21.6.4).
-fn qoe_reason(code: u16) -> &'static str {
-    match code {
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        413 => "Request Entity Too Large",
-        415 => "Unsupported Media Type",
-        606 => "Not Acceptable",
-        _ => "Server Internal Error",
     }
 }
 
