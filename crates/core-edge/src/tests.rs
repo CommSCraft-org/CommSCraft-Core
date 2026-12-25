@@ -75,7 +75,8 @@ fn all() -> Vec<Frame> {
             request: WebRequest {
                 peer: "[2001:db8::2]:50001".parse().unwrap(),
                 method: "GET".into(),
-                target: "/abs/handler/F-0001.lsabs".into(),
+                path: "/abs/handler/F-0001.lsabs".into(),
+                query: String::new(),
                 headers: vec![],
                 body: vec![],
             },
@@ -85,7 +86,8 @@ fn all() -> Vec<Frame> {
             request: WebRequest {
                 peer: "198.51.100.7:40000".parse().unwrap(),
                 method: "POST".into(),
-                target: "/groupexpansion/service.svc".into(),
+                path: "/groupexpansion/service.svc".into(),
+                query: "v=1&x".into(),
                 headers: vec![
                     ("authorization".into(), "DPoP eyJ.e30.c2ln".into()),
                     ("content-type".into(), "text/xml; charset=utf-8".into()),
@@ -237,6 +239,7 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     let request = |method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])]| {
         let mut b = vec![4, 192, 0, 2, 1, 0, 1];
         b.extend(texts(&[method, target]));
+        b.extend([0, 0]);
         b.push(u8::try_from(headers.len()).unwrap());
         for (n, v) in headers {
             b.extend(texts(&[n, v]));
@@ -247,6 +250,7 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     assert_eq!(bad(14, 0, &request(b"GET", b"/a", &[])), Err(Error::Conn));
     assert_eq!(bad(14, 1, &request(b"get", b"/a", &[])), Err(Error::Body));
     assert_eq!(bad(14, 1, &request(b"GET", b"a", &[])), Err(Error::Body));
+    assert_eq!(bad(14, 1, &request(b"GET", b"/a?q", &[])), Err(Error::Body));
     assert_eq!(
         bad(14, 1, &request(b"GET", b"/a", &[(b"Accept", b"x")])),
         Err(Error::Body)
@@ -270,6 +274,9 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     assert!(bad(15, 1, &reply).is_ok());
     assert_eq!(bad(15, 0, &reply), Err(Error::Conn));
     assert_eq!(bad(15, 1, &reply[..reply.len() - 1]), Err(Error::Body));
+    let mut long = reply.clone();
+    long.push(0);
+    assert_eq!(bad(15, 1, &long), Err(Error::Body));
     let mut odd = reply.clone();
     odd[1] = 99;
     assert_eq!(bad(15, 1, &odd), Err(Error::Body));
@@ -279,6 +286,36 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     assert_eq!(bad(16, 0, &[0, 0, 0, 1]), Err(Error::Conn));
     assert_eq!(bad(16, 1, &[0, 0, 1]), Err(Error::Body));
     assert_eq!(bad(17, 1, b""), Err(Error::Kind(17)));
+}
+
+/// A request's measured size is its encoded body's, and the limit holds.
+#[test]
+fn web_requests_measure_what_they_encode() {
+    let mut w = WebRequest {
+        peer: "[2001:db8::2]:50001".parse().unwrap(),
+        method: "POST".into(),
+        path: "/groupexpansion/service.svc".into(),
+        query: "a=1".into(),
+        headers: vec![("content-type".into(), "text/xml".into())],
+        body: vec![],
+    };
+    let size = |w: &WebRequest| {
+        encode(&Frame::Request {
+            conn: 1,
+            request: w.clone(),
+        })
+        .len()
+            - 13
+    };
+    w.body = vec![b'x'; MAX_CONTROL - size(&w)];
+    assert_eq!(size(&w), MAX_CONTROL);
+    assert!(w.fits());
+    w.body.push(b'x');
+    assert!(!w.fits());
+    // IPv4 takes fewer octets: the measure stays on the safe side.
+    w.peer = "192.0.2.1:1".parse().unwrap();
+    w.body.pop();
+    assert!(w.fits());
 }
 
 #[test]

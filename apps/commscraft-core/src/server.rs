@@ -620,6 +620,8 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     if let Ok(mut s) = shared.status.lock() {
         s.ready = true;
     }
+    // SRV-SR-60: the address book services as clients outside reach them.
+    let (dlx_external_url, abs_external_url) = cfg.external_books();
     let core = Core::new(
         AuthConfig {
             realm: cfg.server.realm.clone(),
@@ -643,8 +645,8 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         commscraft_core_frontend::ProvisioningConfig {
             dlx_url: cfg.dlx_url(),
             abs_url: cfg.abs_url(),
-            dlx_external_url: cfg.external_books().0,
-            abs_external_url: cfg.external_books().1,
+            dlx_external_url,
+            abs_external_url,
             ..cfg.provisioning.core_config()?
         },
         cfg.server.listen.port(),
@@ -924,6 +926,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 }),
                 core_keys: core_keys.clone(),
                 revocations: shared.edge_revocations.clone(),
+                web_origin: link.web_url.clone(),
                 web: Some({
                     let shared = shared.clone();
                     Arc::new(move |r, base, peer| {

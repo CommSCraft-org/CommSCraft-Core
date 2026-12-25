@@ -32,8 +32,9 @@
 //!               (len:u16 octets, visible ASCII) – users the directory disabled or allowed
 //!               again, for the relay on the edge (SRV-SR-59)
 //! Request (14)  edge → front end, a web request from outside (SRV-SR-60), body: the client's
-//!               address (as in Open), method, target (each len:u16 octets), count of
-//!               headers:u8, each name and value (len:u16 octets), then the request body
+//!               address (as in Open), method, path, query (may be empty; each len:u16
+//!               octets), count of headers:u8, each name and value (len:u16 octets), then the
+//!               request body
 //! Reply   (15)  front end → edge, the answer's head, body: status:u16, count of headers:u8,
 //!               each name and value (len:u16 octets), length of the answer's body:u64 – which
 //!               follows in Data frames of the same connection
@@ -74,11 +75,34 @@ const MAX_METHOD: usize = 16;
 pub struct WebRequest {
     pub peer: SocketAddr,
     pub method: String,
-    /// Path and query, starting with `/`.
-    pub target: String,
+    /// Starting with `/`.
+    pub path: String,
+    /// Without `?`; may be empty.
+    pub query: String,
     /// Lowercase names.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl WebRequest {
+    /// Whether it fits a Request frame ([`MAX_CONTROL`]) – measured, not encoded.
+    pub fn fits(&self) -> bool {
+        let texts = [&self.method, &self.path, &self.query]
+            .iter()
+            .map(|t| 2usize.saturating_add(t.len()))
+            .chain(
+                self.headers
+                    .iter()
+                    .map(|(n, v)| 4usize.saturating_add(n.len()).saturating_add(v.len())),
+            )
+            .fold(0usize, usize::saturating_add);
+        // The address (at most 19 octets) and the header count.
+        19usize
+            .saturating_add(1)
+            .saturating_add(texts)
+            .saturating_add(self.body.len())
+            <= MAX_CONTROL
+    }
 }
 
 /// The head of the front end's answer to a [`WebRequest`].
@@ -227,7 +251,8 @@ pub fn encode(f: &Frame) -> Vec<u8> {
             let mut b = Vec::new();
             put_peer(&mut b, &request.peer);
             put(&mut b, &request.method);
-            put(&mut b, &request.target);
+            put(&mut b, &request.path);
+            put(&mut b, &request.query);
             put_headers(&mut b, &request.headers);
             b.extend_from_slice(&request.body);
             (14, *conn, b)
@@ -450,17 +475,28 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
             if !method.bytes().all(|c| c.is_ascii_uppercase()) {
                 return Err(Error::Body);
             }
-            let target = r.text(MAX_TEXT, false)?;
-            if !target.starts_with('/') {
+            let path = r.text(MAX_TEXT, false)?;
+            if !path.starts_with('/') || path.contains('?') {
                 return Err(Error::Body);
             }
+            let query = match r.take::<2>()? {
+                [0, 0] => String::new(),
+                len => {
+                    let (t, rest) =
+                        r.0.split_at_checked(usize::from(u16::from_be_bytes(len)))
+                            .ok_or(Error::Body)?;
+                    r.0 = rest;
+                    text(t, MAX_TEXT, false)?
+                }
+            };
             let headers = r.headers()?;
             some(Frame::Request {
                 conn,
                 request: WebRequest {
                     peer,
                     method,
-                    target,
+                    path,
+                    query,
                     headers,
                     body: r.0.to_vec(),
                 },
@@ -468,12 +504,13 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
         }
         15 => {
             let mut r = Reader(body);
-            let status = u16::from_be_bytes([r.byte()?, r.byte()?]);
+            let status = u16::from_be_bytes(r.take::<2>()?);
             if !(100..=599).contains(&status) {
                 return Err(Error::Body);
             }
             let headers = r.headers()?;
-            let length = u64::from_be_bytes(r.0.try_into().map_err(|_| Error::Body)?);
+            let length = u64::from_be_bytes(r.take::<8>()?);
+            r.end()?;
             some(Frame::Reply {
                 conn,
                 reply: WebReply {
@@ -484,7 +521,9 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
             })
         }
         16 => {
-            let chunks = u32::from_be_bytes(body.try_into().map_err(|_| Error::Body)?);
+            let mut r = Reader(body);
+            let chunks = u32::from_be_bytes(r.take::<4>()?);
+            r.end()?;
             if chunks == 0 {
                 return Err(Error::Body);
             }

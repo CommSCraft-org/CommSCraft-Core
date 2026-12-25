@@ -1908,12 +1908,17 @@ impl Config {
         )
     }
 
-    pub fn abs_url(&self) -> Option<String> {
+    /// The origin of our address book services (`https://host:port`).
+    pub fn books_origin(&self) -> Option<String> {
         self.dlx_url().map(|d| {
             d.trim_end_matches(commscraft_core_web::dlx::PATH)
                 .to_string()
-                + commscraft_core_web::abs::PATH
         })
+    }
+
+    pub fn abs_url(&self) -> Option<String> {
+        self.books_origin()
+            .map(|o| o + commscraft_core_web::abs::PATH)
     }
 
     pub fn web_host(&self) -> Option<String> {

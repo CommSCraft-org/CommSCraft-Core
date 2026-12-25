@@ -35,6 +35,16 @@ impl Harness {
         revocations: Option<Arc<crate::directory::Recent>>,
         web: Option<WebHandler>,
     ) -> Self {
+        Self::start_origin(blocked, oidc, revocations, web, None)
+    }
+
+    fn start_origin(
+        blocked: IpAddr,
+        oidc: Option<Arc<crate::oidc::Verifier>>,
+        revocations: Option<Arc<crate::directory::Recent>>,
+        web: Option<WebHandler>,
+        web_origin: Option<String>,
+    ) -> Self {
         let (front, edge) = tokio::io::duplex(64 * 1024);
         let (core_tx, core) = mpsc::channel(64);
         let idp = oidc.as_ref().map(|_| Idp {
@@ -53,6 +63,7 @@ impl Harness {
             core_keys: vec![[7; 48]],
             revocations,
             web,
+            web_origin,
         };
         let link = tokio::spawn(async move { link(front, &ctx).await });
         Self {
@@ -764,7 +775,8 @@ async fn web_requests_from_the_edge_flow_with_credit() {
     let req = |peer: &str| WebRequest {
         peer: peer.parse().unwrap(),
         method: "GET".into(),
-        target: "/abs/handler/F-0001.lsabs?v=1".into(),
+        path: "/abs/handler/F-0001.lsabs".into(),
+        query: "v=1".into(),
         headers: vec![("authorization".into(), "DPoP t".into())],
         body: vec![],
     };
@@ -853,6 +865,10 @@ async fn web_requests_from_the_edge_flow_with_credit() {
         got += h.web_chunk(3).await;
     }
     assert_eq!(got, size);
+    // Credit for an answer that just ended: nothing happens, the tunnel stays.
+    h.send(Frame::Credit { conn: 3, chunks: 1 }).await;
+    h.send(Frame::Ping).await;
+    assert_eq!(h.recv().await, Frame::Pong);
     // A front end without the services answers 404.
     let mut h = Harness::start(blocked);
     h.hello().await;
@@ -958,6 +974,12 @@ async fn the_edge_carries_web_requests_and_gives_credit() {
         .to_str()
         .unwrap()
         .starts_with("DPoP"));
+    // Only the services' methods: anything else is not carried (nor could it be).
+    let mut put = get(&token);
+    put.method = "get".into();
+    let a = web(put, peer, &site, &tunnels, &ids).await;
+    assert!(!a.carried);
+    assert_eq!(a.response.status(), 405);
     // A target longer than the tunnel carries.
     let mut long = get(&token);
     long.path = format!("/abs/handler/{}", "a".repeat(MAX_TEXT));
@@ -1052,4 +1074,76 @@ async fn the_edge_carries_web_requests_and_gives_credit() {
     drop(r);
     assert_eq!(wire.recv().await, Some(Frame::Close { conn }));
     assert!(t.clients.lock().unwrap().is_empty());
+}
+
+/// SRV-SR-60, review: the origin the proofs are checked for is `[edge_link] web_url` where set;
+/// a Close aborts the request's work; credit beyond the window ends the tunnel.
+#[tokio::test]
+async fn web_requests_are_aborted_bounded_and_checked_for_the_announced_origin() {
+    let blocked: IpAddr = "192.0.2.66".parse().unwrap();
+    let (base_tx, mut bases) = mpsc::channel::<String>(4);
+    let (dropped_tx, mut dropped) = mpsc::channel::<()>(4);
+    struct Guard(mpsc::Sender<()>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.try_send(());
+        }
+    }
+    let handler: WebHandler = Arc::new(move |_r, base, _peer| {
+        let (bases, dropped) = (base_tx.clone(), dropped_tx.clone());
+        Box::pin(async move {
+            let _g = Guard(dropped);
+            let _ = bases.send(base).await;
+            std::future::pending::<()>().await;
+            commscraft_core_web::Response::new(200, "text/plain", Vec::new())
+        })
+    });
+    let mut h = Harness::start_origin(
+        blocked,
+        None,
+        None,
+        Some(handler),
+        Some("https://books.example.test".into()),
+    );
+    h.hello().await;
+    h.send(Frame::Site {
+        url: EDGE_WSS.into(),
+    })
+    .await;
+    let req = WebRequest {
+        peer: "198.51.100.7:4000".parse().unwrap(),
+        method: "GET".into(),
+        path: "/abs/handler/F-0001.lsabs".into(),
+        query: String::new(),
+        headers: vec![],
+        body: vec![],
+    };
+    h.send(Frame::Request {
+        conn: 4,
+        request: req.clone(),
+    })
+    .await;
+    assert_eq!(bases.recv().await.unwrap(), "https://books.example.test");
+    // The client went: the work stops.
+    h.send(Frame::Close { conn: 4 }).await;
+    tokio::time::timeout(Duration::from_secs(5), dropped.recv())
+        .await
+        .unwrap();
+    // Credit beyond the window, also in one frame.
+    h.send(Frame::Request {
+        conn: 5,
+        request: req,
+    })
+    .await;
+    bases.recv().await.unwrap();
+    h.send(Frame::Credit {
+        conn: 5,
+        chunks: WEB_WINDOW + 1,
+    })
+    .await;
+    let why = tokio::time::timeout(Duration::from_secs(5), &mut h.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(why.contains("credit beyond the window"), "{why}");
 }

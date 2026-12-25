@@ -909,20 +909,25 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Authentication: only a DPoP-bound access token (SRV-SR-31); a request without
     `Authorization: DPoP` and a `DPoP` proof gets the DPoP challenge from the edge without
     going inside, and the front end offers no Negotiate to it (Kerberos needs the KDC
-    inside; NTLM is not offered). The front end checks token and proof for the edge's origin
-    (the `htu` the client used, RFC 9449 §4.3; from the edge's WebSocket URL) and that the
-    user is enabled (SRV-SR-03), exactly as on its own listener; a proof is taken once by the
+    inside; NTLM is not offered). The front end checks token and proof for the origin the
+    provisioning names (`web_url`, the `htu` the client signs, RFC 9449 §4.3; without it, the
+    edge's own from its WebSocket URL; an edge that serves another origin is reported in the
+    audit log) and that the user is enabled (SRV-SR-03), exactly as on its own listener; a proof is taken once by the
     pool (SRV-SR-43). The edge never vouches for a user. Without an identity provider the
     edge serves none of it (404). A client on the core's block list gets 403 (SRV-SR-07).
-  - Bounds: a request whole within 32 KiB (target 512 octets, at most 16 headers of the
+  - Bounds: only GET and POST (the services' methods; anything else 405 at the edge, so no
+    request can break the tunnel's frame rules); a request whole within 32 KiB, its body
+    within 30 s (path and query 512 octets each, at most 16 headers of the
     allow list `authorization`, `dpop`, `content-type`, `soapaction`); the answer passes
     only `content-type`, `cache-control`, `www-authenticate` and `allow`, with its length.
     The answer's body flows in 16 KiB chunks with credit after the model of HTTP/2 flow
     control (RFC 9113 §5.2): the front end sends at most 16 chunks beyond what the edge took,
-    so neither side buffers more than 256 KiB per request, however large the address book or
-    slow the client; credit beyond the window closes the tunnel. A front end serves at most
-    64 web requests per tunnel; an answer or chunk that takes longer than 30 s, or a client
-    that goes away, ends the request on both sides (Close).
+    so the edge buffers at most 256 KiB per request, however large the address book or slow
+    the client; credit beyond the window (also in one frame) closes the tunnel. The front end
+    holds each answer whole while it is sent (as on its own listener), for at most 64 running
+    requests per tunnel; a Close (the client went) stops a request's work at once. An answer
+    or chunk that takes longer than 30 s ends the request on both sides; an external
+    connection serves one request and lasts at most an hour.
   - Not carried: the identity provider. The operator publishes it by its own means (its own
     reverse proxy or WAF), so its sign-in pages, MFA and protections stay its own; the
     Core is a resource server only (SRV-SR-31).

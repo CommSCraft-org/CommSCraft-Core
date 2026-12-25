@@ -26,8 +26,8 @@ use crate::config::{Config, EdgeLink};
 use crate::server::{ToConn, ToCore, CONNECTION_TIMER, HANDSHAKE_TIMEOUT, IDLE_TIMER, QUEUE};
 use commscraft_core_auth::ConnId;
 use commscraft_core_edge::{
-    encode, AuthError, Decoder, Frame, Idp, WebReply, WebRequest, MAX_CONTROL, MAX_HEADERS,
-    MAX_TEXT, MAX_VALUE, MAX_VALUES, VERSION,
+    encode, AuthError, Decoder, Frame, Idp, WebReply, WebRequest, MAX_HEADERS, MAX_TEXT, MAX_VALUE,
+    MAX_VALUES, VERSION,
 };
 use commscraft_core_web::admin::Status;
 use commscraft_sip_msg::Limits;
@@ -315,6 +315,9 @@ pub async fn run(
 
 /// How long one external HTTP connection may take before it is upgraded or closed.
 const HTTP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an external HTTP connection may take at most, a carried web answer included (its
+/// chunks each within [`WEB_TIMEOUT`]); one request per connection.
+const WEB_CONNECTION_MAX: Duration = Duration::from_secs(3600);
 
 /// One external connection: TLS, then HTTP/1.1 – a WebSocket upgrade for SIP (RFC 6455 §4.2,
 /// RFC 7118 §4.1) or a request for `/.well-known/commscraft` or a meeting link.
@@ -394,19 +397,25 @@ async fn external_connection(
                         .any(|t| t.trim().eq_ignore_ascii_case("websocket"))
                 });
             if !wants_upgrade {
-                let r = match crate::web::read(req).await {
+                let read =
+                    tokio::time::timeout(HTTP_CONNECTION_TIMEOUT, crate::web::read(req)).await;
+                let Ok(read) = read else {
+                    return Ok(boxed(empty(408)));
+                };
+                let r = match read {
                     // SRV-SR-60: the address book services, carried to a front end.
                     Some(r)
                         if commscraft_core_web::abs::is_service(&r)
                             || commscraft_core_web::dlx::is_service(&r) =>
                     {
                         let a = web(r, peer, &site, &tunnels, &ids).await;
-                        note(&status, |s| match a.carried {
-                            true => s.counters.edge_web = s.counters.edge_web.saturating_add(1),
-                            false => {
-                                s.counters.edge_web_refused =
-                                    s.counters.edge_web_refused.saturating_add(1)
-                            }
+                        note(&status, |s| {
+                            let c = if a.carried {
+                                &mut s.counters.edge_web
+                            } else {
+                                &mut s.counters.edge_web_refused
+                            };
+                            *c = c.saturating_add(1);
                         });
                         return Ok(a.response);
                     }
@@ -529,10 +538,13 @@ async fn external_connection(
     let serve = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(HANDSHAKE_TIMEOUT)
+        .keep_alive(false)
         .max_buf_size(64 * 1024)
         .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
         .with_upgrades();
-    let _ = tokio::time::timeout(HTTP_CONNECTION_TIMEOUT, serve).await;
+    // Headers within the handshake timeout, a body within 30 s; an address book answer may
+    // then take longer (SRV-SR-60), each of its chunks within 30 s.
+    let _ = tokio::time::timeout(WEB_CONNECTION_MAX, serve).await;
 }
 
 /// A STUN message's first byte: the two most significant bits zero (RFC 8489 §5).
@@ -564,13 +576,12 @@ async fn web(
     if site.idp.read().map_or(true, |i| i.is_none()) {
         return WebAnswer::refused(boxed(empty(404)));
     }
-    let dpop = r.headers.iter().any(|(n, v)| {
-        n == "authorization"
-            && v.trim()
-                .split_once(' ')
-                .is_some_and(|(s, _)| s.eq_ignore_ascii_case("DPoP"))
-    }) && r.header("dpop").is_some();
-    if !dpop {
+    // The two services take GET (files) and POST (group expansion); anything else would not
+    // fit the tunnel's method rule either.
+    if r.method != "GET" && r.method != "POST" {
+        return WebAnswer::refused(boxed(empty(405)));
+    }
+    if !crate::web::names_dpop(&r) || r.header("dpop").is_none() {
         return WebAnswer::refused(boxed(unauthorized(None)));
     }
     let headers: Vec<(String, String)> = r
@@ -579,35 +590,26 @@ async fn web(
         .filter(|(n, _)| WEB_IN.contains(&n.as_str()))
         .map(|(n, v)| (n.clone(), v.trim().to_string()))
         .collect();
-    let value_ok = |v: &str| {
-        !v.is_empty()
-            && v.len() <= MAX_VALUE
-            && v.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
-    };
-    if headers.len() > MAX_HEADERS || !headers.iter().all(|(_, v)| value_ok(v)) {
+    if headers.len() > MAX_HEADERS || !headers.iter().all(|(_, v)| token_value(v)) {
         return WebAnswer::refused(boxed(empty(400)));
     }
-    let target = if r.query.is_empty() {
-        r.path.clone()
-    } else {
-        format!("{}?{}", r.path, r.query)
-    };
-    if target.len() > MAX_TEXT || !target.bytes().all(|b| b.is_ascii_graphic()) {
+    let part_ok = |t: &str| t.len() <= MAX_TEXT && t.bytes().all(|b| b.is_ascii_graphic());
+    if !part_ok(&r.path) || !part_ok(&r.query) {
         return WebAnswer::refused(boxed(empty(414)));
     }
     let request = WebRequest {
         peer,
-        method: r.method.clone(),
-        target,
+        method: r.method,
+        path: r.path,
+        query: r.query,
         headers,
         body: r.body,
     };
-    let id = ids.fetch_add(1, Ordering::Relaxed);
-    let frame = Frame::Request { conn: id, request };
-    // Length, kind and connection number in front of the body.
-    if encode(&frame).len() > MAX_CONTROL.saturating_add(13) {
+    if !request.fits() {
         return WebAnswer::refused(boxed(empty(413)));
     }
+    let id = ids.fetch_add(1, Ordering::Relaxed);
+    let frame = Frame::Request { conn: id, request };
     let Some(t) = tunnels.pick() else {
         audit::warn(&format!(
             "edge: no front end connected; web request from {peer} refused"
@@ -627,8 +629,7 @@ async fn web(
         rx: drx,
         t,
         id,
-        left: 0,
-        whole: false,
+        left: None,
     };
     if answer.t.out.send(frame).await.is_err() {
         return WebAnswer::refused(boxed(empty(503)));
@@ -642,11 +643,7 @@ async fn web(
             return WebAnswer::refused(boxed(empty(504)));
         }
     };
-    let mut b = hyper::Response::builder()
-        .status(reply.status)
-        .header("x-content-type-options", "nosniff")
-        .header("strict-transport-security", "max-age=31536000")
-        .header("content-length", reply.length);
+    let mut b = crate::web::head(reply.status).header("content-length", reply.length);
     for (n, v) in reply
         .headers
         .iter()
@@ -654,12 +651,11 @@ async fn web(
     {
         b = b.header(n.as_str(), v.as_str());
     }
+    answer.left = Some(reply.length);
     let body = if reply.length == 0 {
-        answer.whole = true;
         drop(answer);
         Body::new(http_body_util::Empty::new())
     } else {
-        answer.left = reply.length;
         let s = futures_util::stream::unfold(answer, |mut a| async move {
             let chunk = a.next().await?;
             Some((
@@ -697,26 +693,22 @@ struct Answer {
     rx: mpsc::Receiver<Vec<u8>>,
     t: Arc<Tunnel>,
     id: u64,
-    /// Octets still to come.
-    left: u64,
-    /// All of it came.
-    whole: bool,
+    /// Octets still to come; `None` before the answer's head.
+    left: Option<u64>,
 }
 
 impl Answer {
     /// The next chunk, with credit for one more; `None` at the end (or when the front end
     /// stops or sends more than it announced).
     async fn next(&mut self) -> Option<Vec<u8>> {
-        if self.left == 0 {
-            return None;
-        }
+        let left = self.left.filter(|l| *l > 0)?;
         let chunk = tokio::time::timeout(WEB_TIMEOUT, self.rx.recv())
             .await
             .ok()??;
         let n = u64::try_from(chunk.len()).ok()?;
-        self.left = self.left.checked_sub(n)?;
-        self.whole = self.left == 0;
-        if !self.whole {
+        let left = left.checked_sub(n)?;
+        self.left = Some(left);
+        if left > 0 {
             let _ = self
                 .t
                 .out
@@ -736,7 +728,7 @@ impl Drop for Answer {
             m.remove(&self.id);
         }
         // Not all of it came (the client went, or the front end stopped): tell the front end.
-        if !self.whole {
+        if self.left != Some(0) {
             forget(&self.t, self.id);
         } else if let Ok(mut m) = self.t.clients.lock() {
             m.remove(&self.id);
@@ -768,6 +760,11 @@ fn unauthorized(
     r
 }
 
+/// A header value the tunnel carries: 1 … [`MAX_VALUE`] visible ASCII characters and spaces.
+fn token_value(t: &str) -> bool {
+    !t.is_empty() && t.len() <= MAX_VALUE && t.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+}
+
 /// The handshake's `Authorization` and `DPoP` values, bounded as the tunnel carries them.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Credentials {
@@ -790,10 +787,7 @@ impl Credentials {
                 .iter()
                 .map(|v| {
                     let t = v.to_str().map_err(|_| bad)?.trim();
-                    let ok = !t.is_empty()
-                        && t.len() <= MAX_VALUE
-                        && t.bytes().all(|b| b.is_ascii_graphic() || b == b' ');
-                    ok.then(|| t.to_string()).ok_or(bad)
+                    token_value(t).then(|| t.to_string()).ok_or(bad)
                 })
                 .collect()
         };
@@ -1022,12 +1016,7 @@ async fn tunnel(
                     m.remove(&conn);
                 }
             }
-            Frame::Reply { conn, reply } => {
-                let w = t.replies.lock().ok().and_then(|mut m| m.remove(&conn));
-                if let Some(w) = w {
-                    let _ = w.send(reply);
-                }
-            }
+            Frame::Reply { conn, reply } => deliver(&t.replies, conn, reply),
             Frame::Accept { conn, until } => answer(&t, conn, Verdict::Accept(until)),
             Frame::Refuse { conn, error } => answer(&t, conn, Verdict::Refuse(error)),
             Frame::Announce { idp } => {
@@ -1099,7 +1088,12 @@ async fn tunnel(
 
 /// Hands the front end's answer to the waiting handshake.
 fn answer(t: &Tunnel, conn: u64, v: Verdict) {
-    let w = t.pending.lock().ok().and_then(|mut m| m.remove(&conn));
+    deliver(&t.pending, conn, v);
+}
+
+/// Hands a front end's answer to whoever waits for it on `conn`.
+fn deliver<T>(waiting: &Mutex<HashMap<u64, oneshot::Sender<T>>>, conn: u64, v: T) {
+    let w = waiting.lock().ok().and_then(|mut m| m.remove(&conn));
     if let Some(w) = w {
         let _ = w.send(v);
     }
@@ -1238,6 +1232,9 @@ pub struct LinkContext {
     pub revocations: Option<Arc<crate::directory::Recent>>,
     /// The address book services for the edges' clients (SRV-SR-60).
     pub web: Option<WebHandler>,
+    /// `[edge_link] web_url`: the origin the provisioning names to clients outside, so the
+    /// `htu` of their proofs; without, the edge's own (from its WebSocket URL).
+    pub web_origin: Option<String>,
 }
 
 /// Answers a web request an edge carried in: the request, the edge's origin, the client.
@@ -1442,7 +1439,8 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
     let (claimed_tx, mut claimed) = mpsc::channel::<Claimed>(MAX_OPENING);
     let mut clients: HashMap<u64, Entry> = HashMap::new();
     // SRV-SR-60: web requests being answered, each with the way to its credit.
-    let mut web: HashMap<u64, mpsc::Sender<u32>> = HashMap::new();
+    // The map holds every running task, so MAX_WEB bounds them; a Close aborts one.
+    let mut web: HashMap<u64, (mpsc::Sender<u32>, tokio::task::AbortHandle)> = HashMap::new();
     let (web_done_tx, mut web_done) = mpsc::channel::<u64>(MAX_WEB);
     // Connections announced by Open whose credentials (Auth) are still to come.
     let mut opening: HashMap<u64, SocketAddr> = HashMap::new();
@@ -1460,9 +1458,12 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                     Err(e) => break e,
                 };
                 heard = tokio::time::Instant::now();
+                let in_use = |e: u64| {
+                    clients.contains_key(&e) || opening.contains_key(&e) || claiming.contains(&e) || web.contains_key(&e)
+                };
                 match f {
                     Frame::Open { conn: e, peer } => {
-                        if clients.contains_key(&e) || opening.contains_key(&e) || claiming.contains(&e) || web.contains_key(&e) {
+                        if in_use(e) {
                             break format!("connection {e} opened twice");
                         }
                         if opening.len() + claiming.len() >= MAX_OPENING {
@@ -1477,6 +1478,9 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                         }
                         if let Err(x) = commscraft_core_web::wellknown::check_url(&url) {
                             break format!("the edge named a bad URL: {x}");
+                        }
+                        if let Some(w) = ctx.web_origin.as_deref().filter(|w| *w != origin(&url)) {
+                            audit::warn(&format!("edge link: the edge serves {url}, but [edge_link] web_url names {w}: clients outside sign their address book requests for web_url"));
                         }
                         site = Some(url);
                     }
@@ -1534,38 +1538,41 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
                         }
                     }
                     Frame::Request { conn: e, request } => {
-                        if clients.contains_key(&e) || opening.contains_key(&e) || claiming.contains(&e) || web.contains_key(&e) {
+                        if in_use(e) {
                             break format!("connection {e} opened twice");
                         }
-                        let status = match (&ctx.web, site.as_deref()) {
-                            (None, _) => Some(404),
-                            (Some(_), None) => Some(503),
-                            _ if (ctx.blocked)(request.peer.ip()) => Some(403),
-                            _ if web.len() >= MAX_WEB => Some(503),
-                            _ => None,
+                        let refuse = |status| Frame::Reply { conn: e, reply: WebReply { status, headers: Vec::new(), length: 0 } };
+                        let (Some(handler), Some(url)) = (ctx.web.clone(), site.as_deref()) else {
+                            let _ = out.send(refuse(if ctx.web.is_none() { 404 } else { 503 })).await;
+                            continue;
                         };
-                        if let Some(status) = status {
-                            let reply = WebReply { status, headers: Vec::new(), length: 0 };
-                            let _ = out.send(Frame::Reply { conn: e, reply }).await;
+                        if (ctx.blocked)(request.peer.ip()) || web.len() >= MAX_WEB {
+                            let _ = out.send(refuse(if web.len() >= MAX_WEB { 503 } else { 403 })).await;
                             continue;
                         }
-                        let (Some(handler), Some(url)) = (ctx.web.clone(), site.as_deref()) else { continue };
                         let (credit_tx, credit) = mpsc::channel::<u32>(WEB_WINDOW as usize);
-                        web.insert(e, credit_tx);
-                        let (out, done, base) = (out.clone(), web_done_tx.clone(), origin(url));
-                        tokio::spawn(async move {
+                        let base = ctx.web_origin.clone().unwrap_or_else(|| origin(url));
+                        let (out, done) = (out.clone(), web_done_tx.clone());
+                        let task = tokio::spawn(async move {
                             serve_web(e, request, &handler, base, out, credit).await;
                             let _ = done.send(e).await;
                         });
+                        web.insert(e, (credit_tx, task.abort_handle()));
                     }
                     Frame::Credit { conn: e, chunks } => {
-                        // More credit than the window: the edge is out of step.
-                        if web.get(&e).is_some_and(|c| c.try_send(chunks).is_err()) {
+                        // More credit than the window: the edge is out of step. (An answer that
+                        // just ended may still get credit: nothing to do.)
+                        let full = web.get(&e).is_some_and(|(c, _)| {
+                            matches!(c.try_send(chunks), Err(mpsc::error::TrySendError::Full(_)))
+                        });
+                        if chunks > WEB_WINDOW || full {
                             break format!("credit beyond the window for web request {e}");
                         }
                     }
                     Frame::Close { conn: e } => {
-                        web.remove(&e);
+                        if let Some((_, task)) = web.remove(&e) {
+                            task.abort();
+                        }
                         opening.remove(&e);
                         claiming.remove(&e);
                         if let Some(entry) = clients.remove(&e) {
@@ -1638,6 +1645,9 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
     for (_, entry) in clients.drain() {
         let _ = ctx.core.send(ToCore::Closed(entry.conn)).await;
     }
+    for (_, (_, task)) in web.drain() {
+        task.abort();
+    }
     why
 }
 
@@ -1645,11 +1655,10 @@ async fn link<S: AsyncRead + AsyncWrite + Send + 'static>(stream: S, ctx: &LinkC
 /// where its clients send web requests, so the `htu` of their proofs.
 fn origin(websocket_url: &str) -> String {
     let https = crate::oidc::https_form(websocket_url);
-    let end = https
-        .get("https://".len()..)
-        .and_then(|rest| rest.find('/'))
-        .map_or(https.len(), |i| i.saturating_add("https://".len()));
-    https.get(..end).unwrap_or(&https).to_string()
+    match https.strip_prefix("https://") {
+        Some(rest) => format!("https://{}", rest.split_once('/').map_or(rest, |(a, _)| a)),
+        None => https,
+    }
 }
 
 /// SRV-SR-60: answers one web request of the edge and sends the answer back in chunks, each
@@ -1662,14 +1671,10 @@ async fn serve_web(
     out: mpsc::Sender<Frame>,
     mut credit: mpsc::Receiver<u32>,
 ) {
-    let (path, query) = match w.target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (w.target.clone(), String::new()),
-    };
     let r = commscraft_core_web::Request {
         method: w.method,
-        path,
-        query,
+        path: w.path,
+        query: w.query,
         headers: w.headers,
         body: w.body,
     };
@@ -1694,7 +1699,8 @@ async fn serve_web(
     for chunk in answer.body.chunks(WEB_CHUNK) {
         while window == 0 {
             match tokio::time::timeout(WEB_TIMEOUT, credit.recv()).await {
-                Ok(Some(n)) => window = window.saturating_add(n),
+                // Never more than the window: an edge that gives more is out of step.
+                Ok(Some(n)) if window.saturating_add(n) <= WEB_WINDOW => window += n,
                 // Closed by the edge, or no credit in time: the edge drops the answer.
                 _ => return,
             }
