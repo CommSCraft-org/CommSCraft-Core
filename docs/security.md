@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-24 (SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-25 (SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -824,6 +824,39 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     announces video-based screen sharing and desktop sharing (§3.3.5.7.3). The permission
     element `AttendeesCanShare` (§3.3.5.7.2) is not sent: its element syntax lies in
     [MS-CONFBAS] §2.2.2.2 and is not yet checked (open); the refusal itself is enforced.
+- **SRV-SR-58** Quality reports and call ratings of the clients ([MS-QoE] 20250520): taken
+  checked, kept only as counted figures.
+  - Technique: provisioning announces the QoE service as `qosUri` (`<aor>;gruu;opaque=srvr:QoS`,
+    [MS-SIPREGE] 20250819 §2.2.2.5.1, p. 27; the form of [MS-QoE] §4.1, p. 82). The front end
+    answers a SERVICE to it itself as the UAS of §3.2 (p. 79): 202 for an accepted report or
+    rating, another method 405. It runs only with `[provisioning] quality_reports = true`
+    (least functionality: off by default; without it neither announced nor answered, 501).
+  - Who: only a signed-in user, through the authenticated security association like every
+    request. A report must name its sender: `LocalPAI`, or `FromURI` without it, must be the
+    authenticated address (§3.2: 401), compared as the authenticator keeps addresses (lower
+    case, no parameters); a rating's `ReportingUserURI` likewise (inference from §3.2). So no
+    user can count in another's name.
+  - Budget: each user may send 30 reports and ratings per ten minutes (inference: a report
+    and a rating per call). Beyond that a SERVICE is answered 202 ("accepted, not processed",
+    §1.3) but neither counted nor audited, only the excess is counted
+    (`commscraft_qoe_over_budget`): a client in a loop skews neither the figures nor the audit
+    log. The budget follows at most 100 000 users; beyond that, after dropping ended windows,
+    a new user's report is not counted (fail closed). Whether a report belongs to a real call
+    is not checked (open: the front end does not keep the user's dialogs); the budget bounds
+    what one user can add.
+  - Hostile input: the error codes of §3.2 (pp. 79–80) – 415 another or more than one content
+    type, 413 above 64 KiB (our limit, below the 300 kilobytes of §3.2), 606 neither report
+    nor rating, 400 not well-formed, not UTF-8, a markup declaration, an invalid figure (a
+    loss rate outside 0…1, a negative or non-numeric time) or stars outside 1…5. The XML parser
+    resolves no entities and is bounded (depth 16, 8192 nodes, 32 attributes); of one report
+    at most 16 streams are counted.
+  - Data minimisation: of a report only the network figures of its streams (jitter, loss rate,
+    round trip), of a rating only its stars are kept, as counts and histograms per node in
+    `/metrics`. URIs, addresses, user agents, device names, call IDs and the feedback text
+    are read for the checks and dropped: they are personal data the operator does not need to
+    watch the service's quality. Our data model is our own (no Microsoft QoE schema).
+  - Audit: a refused report is audited with the user and the code (a report in another's name
+    is a misuse signal); never its content. Accepted ones are only counted.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1198,6 +1231,19 @@ Checked before the build (SRV-SR-57).
 | NIST SI-10, SC-5 (High, documented). IEC 62443-3-3 SR 3.5, SR 7.1 (inference) | Offers bounded as A/V offers (64 KiB on the link), the role parsed from one line, legs bounded | `core-conf::av_tests::sharing_offers_are_checked_and_kept_apart_from_audio`; fuzz target `conf` |
 | NIST AU-2 (control title). ENS op.exp.8 (inference) | Sharing, viewing, refusals, replaced sharers and ended sharing audited, never content or keys | `core-conf::av_tests::one_sharer_shares_its_screen_to_the_viewers` |
 | NIST SC-7 (High, documented). DORA RTS 2024/1774 (inference: resilience) | Media nodes: sharing legs only to nodes of protocol version 6 (503 else); a lost node ends them like A/V legs | `medialink::tests::sharing_legs_go_to_the_sharing_mcu_of_a_new_enough_node` |
+
+## Quality reports against the security frameworks
+
+Checked before the build (SRV-SR-58).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| GDPR Art. 5(1)(c) (documented: data minimisation). BSI CON.2 (inference). ENS op.exp.8 (inference) | Only figures and stars are kept, as counts and histograms; no URI, address, device or feedback text | `core-qoe::tests::the_clients_report_gives_its_figures`, `core-qoe::tests::the_totals_count_figures_and_stars`, `admin::tests::status_and_metrics_carry_no_identities` |
+| NIST IA-2, AC-3 (control titles). [MS-QoE] §3.2 (documented: 401) | Only signed-in users; a report or rating naming another sender gets 401 | `core-qoe::tests::reports_are_refused_with_the_codes_of_the_specification`, `client_sign_in::the_client_reports_call_quality_to_the_announced_service` |
+| NIST SI-10, SC-5 (High, documented). IEC 62443-3-3 SR 3.5, SR 7.1 (inference). [MS-QoE] §3.2 (documented: 400, 413, 415, 606) | 64 KiB, one content type, bounded XML without entities, invalid figures refused, 16 streams counted; 30 per user and ten minutes, the rest answered but not counted or audited | `core-qoe::tests::reports_are_refused_with_the_codes_of_the_specification`, `core-qoe::tests::a_report_counts_a_bounded_number_of_streams`, `core-qoe::tests::each_user_has_a_budget_per_window`, `client_sign_in::the_client_reports_call_quality_to_the_announced_service`; fuzz target `qoe` |
+| NIST AU-2 (control title). BSI OPS.1.1.5 (inference: logging) | Refused reports audited with user and code, never their content | `client_sign_in::the_client_reports_call_quality_to_the_announced_service` |
+| NIST SI-4 (control title: system monitoring). ISO/IEC 27001:2022 A.8.16 (inference: monitoring activities) | Jitter, loss and round trip of the calls as OpenMetrics histograms for the SIEM and monitoring | `admin::tests::status_and_metrics_carry_no_identities` |
+| NIST CM-7 (High, documented) | Off by default; `[provisioning] quality_reports = true` switches the service on | `client_sign_in::the_client_reports_call_quality_to_the_announced_service` (without it: 501) |
 
 ## Media rules against the security frameworks
 

@@ -107,6 +107,10 @@ pub struct Counters {
     pub edge_refused: u64,
     /// Client connections the edge closed for malformed SIP or a failed handshake.
     pub edge_malformed: u64,
+    /// SRV-SR-58: quality reports and ratings refused (another sender, invalid, too large), and
+    /// those over their user's budget (answered, not counted).
+    pub qoe_refused: u64,
+    pub qoe_over_budget: u64,
 }
 
 /// A snapshot of the running server.
@@ -142,6 +146,9 @@ pub struct Status {
     pub store: String,
     pub schema_version: i64,
     pub counters: Counters,
+    /// SRV-SR-58: what the clients' quality reports and ratings gave (only in `/metrics`).
+    #[serde(skip)]
+    pub quality: commscraft_core_qoe::Totals,
     /// Cluster nodes up, this one included (1 without a cluster).
     pub cluster_nodes_up: u64,
     /// Partitions this node is home for (of 4096).
@@ -934,6 +941,51 @@ pub fn metrics(s: &Status) -> String {
         "Front end: tunnels to edges that are up.",
         s.edge_links_up,
     );
+    metric(
+        "commscraft_qoe_reports",
+        "counter",
+        "Quality reports of the clients accepted.",
+        s.quality.reports,
+    );
+    metric(
+        "commscraft_qoe_refused",
+        "counter",
+        "Quality reports and ratings refused (another sender, invalid, too large).",
+        s.counters.qoe_refused,
+    );
+    metric(
+        "commscraft_qoe_over_budget",
+        "counter",
+        "Quality reports and ratings over their user's budget (answered, not counted).",
+        s.counters.qoe_over_budget,
+    );
+    out.push_str(
+        "# TYPE commscraft_qoe_ratings counter\n# HELP commscraft_qoe_ratings Call ratings of the users, by stars.\n",
+    );
+    for (i, n) in s.quality.ratings.iter().enumerate() {
+        let stars = i + 1;
+        out.push_str(&format!(
+            "commscraft_qoe_ratings_total{{stars=\"{stars}\"}} {n}\n"
+        ));
+    }
+    histogram(
+        &mut out,
+        "commscraft_qoe_jitter_milliseconds",
+        "Inter-arrival jitter of the reported streams.",
+        &s.quality.jitter,
+    );
+    histogram(
+        &mut out,
+        "commscraft_qoe_loss_ppm",
+        "Packet loss rate of the reported streams, in parts per million.",
+        &s.quality.loss,
+    );
+    histogram(
+        &mut out,
+        "commscraft_qoe_round_trip_milliseconds",
+        "Network round trip of the reported streams.",
+        &s.quality.rtt,
+    );
     if !s.sip_response_drops.is_empty() {
         out.push_str(
             "# TYPE commscraft_sip_responses_dropped counter\n# HELP commscraft_sip_responses_dropped Responses that changed nothing, by reason.\n",
@@ -946,6 +998,21 @@ pub fn metrics(s: &Status) -> String {
     }
     out.push_str("# EOF\n");
     out
+}
+
+/// An OpenMetrics histogram: cumulative buckets with their upper bound, then count and sum.
+fn histogram(out: &mut String, name: &str, help: &str, h: &commscraft_core_qoe::Histogram) {
+    out.push_str(&format!("# TYPE {name} histogram\n# HELP {name} {help}\n"));
+    let mut total = 0u64;
+    for (i, n) in h.buckets.iter().enumerate() {
+        total = total.saturating_add(*n);
+        let le = h
+            .bounds
+            .get(i)
+            .map_or_else(|| "+Inf".to_string(), u32::to_string);
+        out.push_str(&format!("{name}_bucket{{le=\"{le}\"}} {total}\n"));
+    }
+    out.push_str(&format!("{name}_count {}\n{name}_sum {}\n", h.count, h.sum));
 }
 
 const USERS: &str = "/v1/users";
@@ -1812,6 +1879,18 @@ mod tests {
                     ..Counters::default()
                 },
                 sip_response_drops: vec![("INVITE".into(), "no_transaction".into(), 2)],
+                quality: {
+                    use commscraft_core_qoe::{Received, Stream, Totals};
+                    let mut t = Totals::default();
+                    t.add(&Received::Report(vec![Stream {
+                        inbound: true,
+                        jitter_ms: Some(12),
+                        loss_ppm: Some(3_000),
+                        rtt_ms: Some(600),
+                    }]));
+                    t.add(&Received::Rating(4));
+                    t
+                },
                 ..Status::default()
             };
             let cx = Context {
@@ -1833,6 +1912,17 @@ mod tests {
             assert!(text.contains(
                 "commscraft_sip_responses_dropped_total{method=\"INVITE\",reason=\"no_transaction\"} 2\n"
             ));
+            // SRV-SR-58: quality figures as counts and histograms (cumulative buckets).
+            assert!(text.contains("commscraft_qoe_reports_total 1\n"));
+            assert!(text.contains("commscraft_qoe_ratings_total{stars=\"4\"} 1\n"));
+            assert!(text.contains("commscraft_qoe_ratings_total{stars=\"5\"} 0\n"));
+            assert!(text.contains("# TYPE commscraft_qoe_jitter_milliseconds histogram\n"));
+            assert!(text.contains("commscraft_qoe_jitter_milliseconds_bucket{le=\"10\"} 0\n"));
+            assert!(text.contains("commscraft_qoe_jitter_milliseconds_bucket{le=\"20\"} 1\n"));
+            assert!(text.contains("commscraft_qoe_jitter_milliseconds_bucket{le=\"+Inf\"} 1\n"));
+            assert!(text.contains("commscraft_qoe_loss_ppm_bucket{le=\"5000\"} 1\n"));
+            assert!(text.contains("commscraft_qoe_round_trip_milliseconds_bucket{le=\"500\"} 0\n"));
+            assert!(text.contains("commscraft_qoe_round_trip_milliseconds_sum 600\n"));
             assert!(text.ends_with("# EOF\n"));
             assert!(!text.contains('@'));
             let o = handle(&req("GET", "/v1/status", ""), &"aa".repeat(32), &cx).await;

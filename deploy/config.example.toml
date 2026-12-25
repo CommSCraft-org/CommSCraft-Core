@@ -31,6 +31,7 @@ max_unauthenticated_per_source = 64   # … per IPv4 address or IPv6 /64
 [provisioning]                       # in-band provisioning (MS-SIPREGE §2.2.2.5)
 # organization = "Example Org"       # shown by the client
 # privacy_mode = false               # presence privacy mode
+# quality_reports = false            # take the clients' quality reports and ratings (counted figures only, /metrics)
 # max_video = "hd720p"               # hd720p, vga or cif
 
 [store]                              # persistent data; exactly one of sqlite / postgres

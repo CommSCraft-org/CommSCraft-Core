@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/commscraft-core", "apps/commscraft-core-admin", "apps/commscraft-loadgen", "crates/core-auth", "crates/core-registrar", "crates/core-frontend", "crates/core-gssapi", "crates/core-provisioning", "crates/core-audit", "crates/core-store", "crates/core-web", "crates/core-certprov", "crates/core-tlsdsk", "crates/core-ntlm", "crates/core-proxy", "crates/core-presence", "crates/core-ldap", "crates/core-cluster", "crates/core-conf", "crates/core-relay", "crates/core-avmcu", "crates/core-edge", "crates/core-token"]
+members = ["apps/commscraft-core", "apps/commscraft-core-admin", "apps/commscraft-loadgen", "crates/core-auth", "crates/core-registrar", "crates/core-frontend", "crates/core-gssapi", "crates/core-provisioning", "crates/core-audit", "crates/core-store", "crates/core-web", "crates/core-certprov", "crates/core-tlsdsk", "crates/core-ntlm", "crates/core-proxy", "crates/core-presence", "crates/core-ldap", "crates/core-cluster", "crates/core-conf", "crates/core-relay", "crates/core-avmcu", "crates/core-edge", "crates/core-token", "crates/core-qoe"]
 
 # The CommSCraft client's crates (MIT OR Apache-2.0), pinned to a client release. Local
 # development against a client working tree: a [patch] in the untracked .cargo/config.toml.
@@ -31,6 +31,7 @@ commscraft-tlsdsk = { git = "https://github.com/CommSCraft-org/CommSCraft-Connec
 commscraft-turn = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
 commscraft-xccos = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
 commscraft-xml = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-qoe = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
 
 [workspace.package]
 version = "0.1.0"

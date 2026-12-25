@@ -608,6 +608,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         cfg.server.listen.port(),
     )
     .with_lockout(cfg.lockout.source_policy(), cfg.lockout.principal_policy());
+    let core = if cfg.provisioning.quality_reports {
+        core.with_quality_reports()
+    } else {
+        core
+    };
     let drain = membership.clone();
     let core = match (membership, &cfg.cluster) {
         // The core ticks once per second.
@@ -1177,6 +1182,17 @@ async fn core_task(
                             }
                         }
                     }
+                    Output::Quality(r) => {
+                        if let Ok(mut s) = status.lock() {
+                            s.quality.add(&r);
+                        }
+                    }
+                    Output::QualityOverBudget => {
+                        if let Ok(mut s) = status.lock() {
+                            s.counters.qoe_over_budget =
+                                s.counters.qoe_over_budget.saturating_add(1);
+                        }
+                    }
                     Output::RoomsChanged => {
                         if let Ok(mut s) = status.lock() {
                             s.rooms_changed_elsewhere = s.rooms_changed_elsewhere.wrapping_add(1);
@@ -1231,6 +1247,7 @@ fn count(status: &Mutex<Status>, a: &AuditEvent) {
         AuditEvent::Redirected { .. } => &mut c.redirects,
         AuditEvent::RelayIssued { .. } => &mut c.relay_tokens,
         AuditEvent::RelayRefused { .. } => &mut c.relay_refusals,
+        AuditEvent::QualityRefused { .. } => &mut c.qoe_refused,
         AuditEvent::E2eeCredential { issued: true, .. } => &mut c.e2ee_credentials,
         AuditEvent::E2eeCredential { issued: false, .. } => &mut c.e2ee_refusals,
         AuditEvent::SessionRevoked { .. } => &mut c.sessions_revoked,

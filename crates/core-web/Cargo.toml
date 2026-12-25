@@ -12,6 +12,7 @@ commscraft-sipae = { workspace = true }
 commscraft-core-auth = { path = "../core-auth" }
 commscraft-core-certprov = { version = "0.1.0", path = "../core-certprov" }
 commscraft-core-store = { path = "../core-store" }
+commscraft-core-qoe = { path = "../core-qoe" }
 commscraft-xml = { workspace = true }
 sha2 = "0.11.0"
 serde = { version = "1.0.230", features = ["derive"] }

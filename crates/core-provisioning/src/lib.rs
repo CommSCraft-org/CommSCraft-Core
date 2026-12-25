@@ -94,6 +94,9 @@ pub struct Config {
     /// Announce the Media Relay Authentication Service (`mrasUri`, §2.2.2.5.1, p. 27) as
     /// `<aor>;gruu;opaque=srvr:MRAS` (the form of [MS-AVEDGEA] 20250520 §4.2.2, p. 27).
     pub mras: bool,
+    /// Announce the QoE service (`qosUri`, §2.2.2.5.1, p. 27) as `<aor>;gruu;opaque=srvr:QoS`
+    /// (SRV-SR-58; the form of [MS-QoE] 20250520 §4.1, p. 82).
+    pub qos: bool,
 }
 
 impl Default for Config {
@@ -109,6 +112,7 @@ impl Default for Config {
             conferencing: true,
             persistent_chat: false,
             mras: false,
+            qos: false,
         }
     }
 }
@@ -239,6 +243,9 @@ fn group_xml(cfg: &Config, aor: &str, name: &str, out: &mut String) {
             }
             if cfg.mras {
                 el("mrasUri", &format!("{aor};gruu;opaque=srvr:MRAS"));
+            }
+            if cfg.qos {
+                el("qosUri", &commscraft_core_qoe::uri(aor));
             }
             out.push_str("</provisionGroup>");
         }

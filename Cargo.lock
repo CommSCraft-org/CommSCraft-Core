@@ -527,6 +527,7 @@ dependencies = [
  "commscraft-core-presence",
  "commscraft-core-provisioning",
  "commscraft-core-proxy",
+ "commscraft-core-qoe",
  "commscraft-core-registrar",
  "commscraft-core-relay",
  "commscraft-core-tlsdsk",
@@ -534,6 +535,7 @@ dependencies = [
  "commscraft-ocauthws",
  "commscraft-presence",
  "commscraft-provisioning",
+ "commscraft-qoe",
  "commscraft-register",
  "commscraft-session",
  "commscraft-sip-identity",
@@ -598,6 +600,7 @@ name = "commscraft-core-provisioning"
 version = "0.1.0"
 dependencies = [
  "commscraft-core-auth",
+ "commscraft-core-qoe",
  "commscraft-provisioning",
  "commscraft-sip-msg",
  "commscraft-xml",
@@ -609,6 +612,15 @@ version = "0.1.0"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-sip-msg",
+]
+
+[[package]]
+name = "commscraft-core-qoe"
+version = "0.1.0"
+dependencies = [
+ "commscraft-core-auth",
+ "commscraft-qoe",
+ "commscraft-xml",
 ]
 
 [[package]]
@@ -683,6 +695,7 @@ dependencies = [
  "commscraft-conf",
  "commscraft-core-auth",
  "commscraft-core-certprov",
+ "commscraft-core-qoe",
  "commscraft-core-store",
  "commscraft-discovery",
  "commscraft-dlx",

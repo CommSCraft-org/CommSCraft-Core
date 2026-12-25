@@ -17,9 +17,11 @@ commscraft-core-conf = { path = "../core-conf" }
 commscraft-core-provisioning = { path = "../core-provisioning" }
 commscraft-core-proxy = { version = "0.1.0", path = "../core-proxy" }
 commscraft-core-relay = { path = "../core-relay" }
+commscraft-core-qoe = { path = "../core-qoe" }
 commscraft-core-registrar = { path = "../core-registrar" }
 
 [dev-dependencies]
+commscraft-qoe = { workspace = true }
 commscraft-avedgea = { workspace = true }
 commscraft-conf = { workspace = true }
 commscraft-ocauthws = { workspace = true }

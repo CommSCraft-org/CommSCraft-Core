@@ -363,6 +363,7 @@ impl World {
                         }
                     }
                     Output::RoomsChanged => self.rooms_changed += 1,
+                    Output::Quality(_) | Output::QualityOverBudget => {}
                     // As the app: load the directory, then revoke.
                     Output::UsersChanged(rev) => {
                         self.users_changed[n].push(rev);

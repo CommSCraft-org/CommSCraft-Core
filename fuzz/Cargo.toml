@@ -33,6 +33,7 @@ commscraft-core-conf = { path = "../crates/core-conf" }
 commscraft-core-relay = { path = "../crates/core-relay" }
 commscraft-core-edge = { path = "../crates/core-edge" }
 commscraft-core-token = { path = "../crates/core-token" }
+commscraft-core-qoe = { path = "../crates/core-qoe" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 zeroize = "1"
@@ -130,3 +131,10 @@ name = "token"
 path = "fuzz_targets/token.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "qoe"
+path = "fuzz_targets/qoe.rs"
+test = false
+doc = false
+bench = false

@@ -187,6 +187,7 @@ pub fn conn_of(a: &AuditEvent) -> Option<ConnId> {
         | AuditEvent::Redirected { conn, .. }
         | AuditEvent::RelayIssued { conn, .. }
         | AuditEvent::RelayRefused { conn, .. }
+        | AuditEvent::QualityRefused { conn, .. }
         | AuditEvent::E2eeCredential { conn, .. }
         | AuditEvent::SessionRevoked { conn, .. }
         | AuditEvent::PeerRefused { conn, .. } => Some(*conn),
@@ -301,6 +302,16 @@ pub fn event(a: &AuditEvent, peer: Option<SocketAddr>) {
                     .into(),
                 ),
                 ("aor", aor.clone()),
+                ("peer", peer),
+            ],
+        ),
+        // SRV-SR-58: a quality report or rating refused, with its code; never its content.
+        AuditEvent::QualityRefused { aor, code, .. } => line(
+            "audit",
+            &[
+                ("event", "quality-report-refused".into()),
+                ("aor", aor.clone()),
+                ("code", code.to_string()),
                 ("peer", peer),
             ],
         ),
