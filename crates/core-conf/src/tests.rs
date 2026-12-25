@@ -1905,11 +1905,136 @@ mod e2ee {
         tag: &str,
         body: Vec<u8>,
     ) -> Vec<Out> {
+        ds_at(e, aor, epid, call, tag, body, NOW)
+    }
+
+    fn ds_at(
+        e: &mut Conferencing,
+        aor: &str,
+        epid: &str,
+        call: &str,
+        tag: &str,
+        body: Vec<u8>,
+        now: u64,
+    ) -> Vec<Out> {
         let mut m = request("INFO", &focus(e), aor, call, Some(tag));
         m.push_header("Content-Type", DS_TYPE);
         m.body = body;
         let t = e.target(&focus(e)).unwrap();
-        e.on_request(&t, &m, &who(aor, epid), NOW, &mut Lcg(9))
+        e.on_request(&t, &m, &who(aor, epid), now, &mut Lcg(9))
+    }
+
+    /// SRV-SR-61: a member's content goes unread to the other members of the current epoch;
+    /// one of another epoch is answered with Later; a participant that is no member forwards
+    /// nothing; a member beyond its allowance gets 503 with Retry-After until it refills.
+    #[test]
+    fn content_goes_to_the_members_within_an_allowance() {
+        use crate::e2ee::{CONTENT_BURST_MESSAGES, CONTENT_RATE};
+        use commscraft_e2ee::wire::MAX_DS_MESSAGE;
+        let mut e = engine();
+        e.enable_e2ee();
+        create_plain(&mut e);
+        let ta = joined(&mut e, ALICE, "ea", "ca");
+        let join = |n: u8| DsMessage::Join {
+            key_package: vec![n; 8],
+        };
+        ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
+        ds(
+            &mut e,
+            ALICE,
+            "ea",
+            "ca",
+            &ta,
+            &DsMessage::Created { epoch: 0 },
+        );
+        let tb = joined(&mut e, BOB, "eb", "cb");
+        ds(&mut e, BOB, "eb", "cb", &tb, &join(2));
+        let commit = DsMessage::Commit {
+            epoch: 0,
+            commit: vec![3; 4],
+            added: vec![BOB.into()],
+            removed: vec![],
+            welcome: vec![4; 4],
+        };
+        ds(&mut e, ALICE, "ea", "ca", &ta, &commit);
+        let content = |epoch, size: usize| DsMessage::Application {
+            epoch,
+            to: vec![],
+            message: vec![7; size],
+        };
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &content(1, 16));
+        assert_eq!(status(&out), 200);
+        assert_eq!(got(&out, BOB, "cb"), vec![content(1, 16)]);
+        assert!(got(&out, ALICE, "ca").is_empty());
+        // Of an epoch the group left: back to the sender, to send again.
+        let out = ds(&mut e, BOB, "eb", "cb", &tb, &content(0, 16));
+        assert_eq!(
+            got(&out, BOB, "cb"),
+            vec![DsMessage::Later {
+                epoch: 1,
+                message: vec![7; 16]
+            }]
+        );
+        assert!(got(&out, ALICE, "ca").is_empty());
+        // Carol is in the meeting, not in the group: nothing goes on.
+        let tc = joined(&mut e, CAROL, "ec", "cc");
+        let out = ds(&mut e, CAROL, "ec", "cc", &tc, &content(1, 16));
+        assert!(got(&out, ALICE, "ca").is_empty() && got(&out, BOB, "cb").is_empty());
+        // Nor anything back that could be sent again.
+        assert!(got(&out, CAROL, "cc").is_empty());
+        // Large messages until the octets run out, then 503 with Retry-After.
+        let big = content(1, MAX_DS_MESSAGE - 64).encode();
+        let mut sent = 0;
+        let refused = loop {
+            let out = ds_at(&mut e, ALICE, "ea", "ca", &ta, big.clone(), NOW);
+            if status(&out) != 200 {
+                break out;
+            }
+            sent += 1;
+            assert!(sent < 100, "never refused");
+        };
+        assert!(sent >= 16, "a full board's snapshot fits: {sent}");
+        assert_eq!(status(&refused), 503);
+        assert_eq!(reply_of(&refused).single("Retry-After").unwrap(), Some("1"));
+        assert!(got(&refused, BOB, "cb").is_empty());
+        // A second later, a second's worth fits again.
+        assert!(u64::try_from(big.len()).unwrap() <= CONTENT_RATE);
+        let at =
+            |e: &mut Conferencing| status(&ds_at(e, ALICE, "ea", "ca", &ta, big.clone(), NOW + 1));
+        assert_eq!(at(&mut e), 200);
+        assert_eq!(at(&mut e), 503);
+        // Bob's own allowance: many small messages until the count runs out.
+        let small = content(1, 8).encode();
+        let mut n = 0;
+        while status(&ds_at(&mut e, BOB, "eb", "cb", &tb, small.clone(), NOW)) == 200 {
+            n += 1;
+            assert!(n <= CONTENT_BURST_MESSAGES, "never refused");
+        }
+        // The one answered with Later counted too.
+        assert_eq!(n, CONTENT_BURST_MESSAGES - 1);
+        // Leaving and coming back does not fill the allowance again.
+        leave_focus(&mut e, BOB, "eb", "cb", &tb);
+        let remove = DsMessage::Commit {
+            epoch: 1,
+            commit: vec![5; 4],
+            added: vec![],
+            removed: vec![BOB.into()],
+            welcome: vec![],
+        };
+        ds(&mut e, ALICE, "ea", "ca", &ta, &remove);
+        let tb = joined(&mut e, BOB, "eb", "cb2");
+        ds(&mut e, BOB, "eb", "cb2", &tb, &join(6));
+        let add = DsMessage::Commit {
+            epoch: 2,
+            commit: vec![6; 4],
+            added: vec![BOB.into()],
+            removed: vec![],
+            welcome: vec![7; 4],
+        };
+        ds(&mut e, ALICE, "ea", "ca", &ta, &add);
+        let out = ds_at(&mut e, BOB, "eb", "cb2", &tb, content(3, 8).encode(), NOW);
+        assert_eq!(status(&out), 503);
+        assert!(got(&out, ALICE, "ca").is_empty());
     }
 
     /// The delivery-service messages for `aor`, each an INFO in its focus dialog.

@@ -14,10 +14,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
-commscraft-sip-msg = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.7" }
-commscraft-sipae = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.7" }
-commscraft-conf = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.7" }
-commscraft-e2ee = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.7" }
+commscraft-sip-msg = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.8" }
+commscraft-sipae = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.8" }
+commscraft-conf = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.8" }
+commscraft-e2ee = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.8" }
 commscraft-core-auth = { path = "../crates/core-auth" }
 commscraft-core-frontend = { path = "../crates/core-frontend" }
 commscraft-core-presence = { path = "../crates/core-presence" }

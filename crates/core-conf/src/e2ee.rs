@@ -10,6 +10,13 @@
 //! - Whoever leaves the focus, goes to the lobby or is ejected is removed from the group on the
 //!   next roster change, so it gets no key of a later epoch.
 //! - Off unless the node issues credentials (`[e2ee]`): then such an INFO gets 488.
+//! - The meeting's content (SRV-SR-61): MLS application messages of members, forwarded unread
+//!   to the other members on the group's current epoch only (the service checks both). Each
+//!   member's content is bounded by a token bucket ([`CONTENT_RATE`] octets and
+//!   [`CONTENT_MESSAGES`] messages a second, bursts up to [`CONTENT_BURST`] and
+//!   [`CONTENT_BURST_MESSAGES`]); beyond it the INFO gets 503 with Retry-After
+//!   ([RFC 3261] §21.5.4) and nothing goes on; the bucket outlives leaving. Nothing of the
+//!   content is kept.
 
 use crate::{in_dialog_request, random_hex, reply, Conferencing, Key, Out, Requester, BRANCH};
 use commscraft_core_auth::Random;
@@ -18,11 +25,85 @@ use commscraft_e2ee::wire::{DsMessage, DS_TYPE, MAX_DS_MESSAGE};
 use commscraft_sip_msg::Message;
 use std::collections::BTreeMap;
 
+/// Octets of content one member may send a second, on average (SRV-SR-61).
+pub const CONTENT_RATE: u64 = 1024 * 1024;
+/// Octets of content one member may send at once: a snapshot of a full board (8 MiB) twice.
+pub const CONTENT_BURST: u64 = 16 * 1024 * 1024;
+/// Content messages one member may send a second, on average, and at once.
+pub const CONTENT_MESSAGES: u64 = 40;
+pub const CONTENT_BURST_MESSAGES: u64 = 400;
+
+/// One token bucket: `level` tokens, `rate` more a second up to `burst`.
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    level: u64,
+    rate: u64,
+    burst: u64,
+}
+
+impl Bucket {
+    fn full(rate: u64, burst: u64) -> Self {
+        Self {
+            level: burst,
+            rate,
+            burst,
+        }
+    }
+
+    fn refill(&mut self, secs: u64) {
+        self.level = self
+            .level
+            .saturating_add(secs.saturating_mul(self.rate))
+            .min(self.burst);
+    }
+
+    /// Seconds until `n` tokens are there (0: now).
+    fn wait(&self, n: u64) -> u64 {
+        n.saturating_sub(self.level).div_ceil(self.rate.max(1))
+    }
+}
+
+/// A member's content allowance: a token bucket in octets and one in messages.
+#[derive(Debug, Clone, Copy)]
+struct Allowance {
+    at: u64,
+    octets: Bucket,
+    messages: Bucket,
+}
+
+impl Allowance {
+    fn full(now: u64) -> Self {
+        Self {
+            at: now,
+            octets: Bucket::full(CONTENT_RATE, CONTENT_BURST),
+            messages: Bucket::full(CONTENT_MESSAGES, CONTENT_BURST_MESSAGES),
+        }
+    }
+
+    /// Takes `octets` and one message if the buckets hold them (refilled for the seconds
+    /// since); else the seconds until they will (at least 1).
+    fn take(&mut self, octets: u64, now: u64) -> Result<(), u64> {
+        let secs = now.saturating_sub(self.at);
+        self.at = self.at.max(now);
+        self.octets.refill(secs);
+        self.messages.refill(secs);
+        let wait = self.octets.wait(octets).max(self.messages.wait(1));
+        if wait > 0 {
+            return Err(wait);
+        }
+        self.octets.level -= octets;
+        self.messages.level -= 1;
+        Ok(())
+    }
+}
+
 /// The group of one conference: the service and which endpoint of each user is the member.
 #[derive(Debug, Default)]
 pub(crate) struct Group {
     ds: Ds,
     endpoints: BTreeMap<String, String>,
+    /// Content allowances by member.
+    content: BTreeMap<String, Allowance>,
 }
 
 /// The request carries a delivery-service message.
@@ -46,6 +127,7 @@ impl Conferencing {
         k: &Key,
         msg: &Message,
         who: &Requester<'_>,
+        now: u64,
         rng: &mut dyn Random,
     ) -> Vec<Out> {
         if !self.e2ee {
@@ -81,6 +163,22 @@ impl Conferencing {
         {
             return vec![Out::Reply(reply(msg, 403, "Forbidden", None))];
         }
+        // SRV-SR-61: a member's content within its allowance (members only: the service
+        // answers others without forwarding).
+        if matches!(message, DsMessage::Application { .. }) && member.is_some() {
+            let octets = u64::try_from(msg.body.len()).unwrap_or(u64::MAX);
+            let taken = group
+                .content
+                .entry(aor.clone())
+                .or_insert_with(|| Allowance::full(now))
+                .take(octets, now);
+            if let Err(wait) = taken {
+                // When the allowance will hold it ([RFC 3261] §20.33: delta-seconds).
+                let mut r = reply(msg, 503, "Service Unavailable", None);
+                r.push_header("Retry-After", &wait.to_string());
+                return vec![Out::Reply(r)];
+            }
+        }
         let is_join = matches!(message, DsMessage::Join { .. });
         let Some(received) = group.ds.receive(&aor, message) else {
             return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
@@ -114,6 +212,12 @@ impl Conferencing {
         for aor in gone {
             group.endpoints.remove(&aor);
             outs.extend(group.ds.leave(&aor));
+        }
+        // A member's allowance outlives its leaving, so leaving and coming back does not fill
+        // it again; only beyond twice the members are those of users gone forgotten.
+        if group.content.len() > 2 * commscraft_e2ee::MAX_MEMBERS {
+            let endpoints = &group.endpoints;
+            group.content.retain(|aor, _| endpoints.contains_key(aor));
         }
         if group.endpoints.is_empty() || conf.is_none() {
             self.groups.remove(k);
@@ -162,5 +266,23 @@ impl Conferencing {
             });
         }
         sent
+    }
+}
+
+#[cfg(test)]
+mod allowance_tests {
+    use super::*;
+
+    /// SRV-SR-61: Retry-After names the seconds until the allowance holds the message.
+    #[test]
+    fn the_wait_is_what_the_allowance_lacks() {
+        let mut a = Allowance::full(0);
+        a.octets.level = 0;
+        assert_eq!(a.take(3 * CONTENT_RATE, 0), Err(3));
+        assert_eq!(a.take(3 * CONTENT_RATE + 1, 0), Err(4));
+        assert_eq!(a.take(CONTENT_RATE, 1), Ok(()));
+        a.messages.level = 0;
+        assert_eq!(a.take(0, 1), Err(1));
+        assert_eq!(a.take(0, 2), Ok(()));
     }
 }
