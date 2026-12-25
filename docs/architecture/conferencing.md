@@ -39,7 +39,11 @@ comes back (responses with the requester's SA, requests with the SA of the recei
   reaches the conference's node without dialog state in the proxy. In a cluster that is the home
   node of the organizer (next step).
 - **MCU types:** `chat`, and with the A/V MCU (`[av]`) `audio-video` and `applicationsharing`
-  (video-based screen sharing, [MS-CONFAS]; SRV-SR-57). An addConference asking for others gets `mcuTypeNotAvailable` in a
+  (video-based screen sharing, [MS-CONFAS]; SRV-SR-57). A conference's screen goes in one codec, as
+  the unit forwards it unchanged: AV1 while every screen leg offers it (the CommSCraft Connect
+  client encodes it with SVT-AV1's screen content tools, measured at about a quarter of H.264's
+  bit rate for text), H.264 UC once one leg takes only H.264; a leg without the conference's AV1
+  is refused with 488, as it would see or send nothing. An addConference asking for others gets `mcuTypeNotAvailable` in a
   200 OK with a C3P failure: the CommSCraft Connect client reads the reason only there and asks again with
   fewer MCU types ([MS-CONFPRO] §3.1.5.1, p. 34, allows a body with other codes; the client's
   behaviour PV-12 decides the code).

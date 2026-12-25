@@ -5,32 +5,32 @@ members = ["apps/commscraft-core", "apps/commscraft-core-admin", "apps/commscraf
 # The CommSCraft client's crates (MIT OR Apache-2.0), pinned to a client release. Local
 # development against a client working tree: a [patch] in the untracked .cargo/config.toml.
 [workspace.dependencies]
-commscraft-abs = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-avedgea = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-call-media = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-conf = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-e2ee = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-sframe = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-discovery = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-dlx = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-h264uc = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-media = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-ntlm = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-ocauthws = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-presence = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-provisioning = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-register = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-rtp = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-sdp = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-session = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-sip-identity = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-sip-msg = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-sipae = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-stun = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-tlsdsk = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-turn = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-xccos = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
-commscraft-xml = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.1" }
+commscraft-abs = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-avedgea = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-call-media = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-conf = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-e2ee = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-sframe = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-discovery = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-dlx = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-h264uc = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-media = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-ntlm = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-ocauthws = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-presence = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-provisioning = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-register = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-rtp = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-sdp = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-session = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-sip-identity = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-sip-msg = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-sipae = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-stun = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-tlsdsk = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-turn = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-xccos = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
+commscraft-xml = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.0.5" }
 
 [workspace.package]
 version = "0.1.0"
