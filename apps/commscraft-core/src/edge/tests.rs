@@ -26,6 +26,15 @@ impl Harness {
         oidc: Option<Arc<crate::oidc::Verifier>>,
         revocations: Option<Arc<crate::directory::Recent>>,
     ) -> Self {
+        Self::start_web(blocked, oidc, revocations, None)
+    }
+
+    fn start_web(
+        blocked: IpAddr,
+        oidc: Option<Arc<crate::oidc::Verifier>>,
+        revocations: Option<Arc<crate::directory::Recent>>,
+        web: Option<WebHandler>,
+    ) -> Self {
         let (front, edge) = tokio::io::duplex(64 * 1024);
         let (core_tx, core) = mpsc::channel(64);
         let idp = oidc.as_ref().map(|_| Idp {
@@ -43,6 +52,7 @@ impl Harness {
             idp,
             core_keys: vec![[7; 48]],
             revocations,
+            web,
         };
         let link = tokio::spawn(async move { link(front, &ctx).await });
         Self {
@@ -121,6 +131,14 @@ impl Harness {
         assert_eq!(p, peer);
         assert_eq!(self.recv().await, Frame::Accept { conn, until: 0 });
         (c, tx)
+    }
+
+    /// The length of the next Data frame of web request `conn`.
+    async fn web_chunk(&mut self, conn: u64) -> usize {
+        match self.recv().await {
+            Frame::Data { conn: c, data } if c == conn => data.len(),
+            f => panic!("{f:?}"),
+        }
     }
 
     async fn core(&mut self) -> ToCore {
@@ -446,6 +464,7 @@ async fn the_edge_waits_for_the_front_ends_answer() {
         out,
         clients: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
+        replies: Mutex::new(HashMap::new()),
     });
     let peer: SocketAddr = "192.0.2.10:50000".parse().unwrap();
     let c = Credentials {
@@ -508,6 +527,7 @@ fn per_source_limit_and_round_robin() {
             out,
             clients: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            replies: Mutex::new(HashMap::new()),
         })
     };
     let (x, y) = (mk(), mk());
@@ -709,4 +729,327 @@ async fn revocations_reach_the_edge_whole_and_as_they_happen() {
     })
     .await;
     assert!(h.link.await.unwrap().contains("only a front end sends"));
+}
+
+/// What a fake address book service saw: path, query, headers, the edge's origin, the client.
+type Seen = (String, String, Vec<(String, String)>, String, SocketAddr);
+
+/// SRV-SR-60 at the front end: a web request from the edge reaches the service with the
+/// client's address and the edge's origin (the `htu` base); the answer's head passes only the
+/// allowed headers, its body comes in chunks only as far as the edge's credit goes. Without a
+/// service, without the edge's URL or for a blocked client: answered at once, nothing served.
+#[tokio::test]
+async fn web_requests_from_the_edge_flow_with_credit() {
+    let blocked: IpAddr = "192.0.2.66".parse().unwrap();
+    let size = 20 * WEB_CHUNK + 1;
+    let (seen_tx, mut seen) = mpsc::channel::<Seen>(4);
+    let handler: WebHandler = Arc::new(move |r, base, peer| {
+        let seen = seen_tx.clone();
+        Box::pin(async move {
+            let _ = seen.send((r.path, r.query, r.headers, base, peer)).await;
+            let mut a = commscraft_core_web::Response::new(
+                200,
+                "application/octet-stream",
+                vec![7u8; size],
+            );
+            a.headers
+                .push(("cache-control", "private, max-age=3600".into()));
+            a.headers
+                .push(("x-internal-host", "pool.example.test".into()));
+            a
+        })
+    });
+    let mut h = Harness::start_web(blocked, None, None, Some(handler));
+    h.hello().await;
+    let req = |peer: &str| WebRequest {
+        peer: peer.parse().unwrap(),
+        method: "GET".into(),
+        target: "/abs/handler/F-0001.lsabs?v=1".into(),
+        headers: vec![("authorization".into(), "DPoP t".into())],
+        body: vec![],
+    };
+    let refused = |status| Frame::Reply {
+        conn: 0,
+        reply: WebReply {
+            status,
+            headers: vec![],
+            length: 0,
+        },
+    };
+    let with = |f: Frame, c: u64| match f {
+        Frame::Reply { reply, .. } => Frame::Reply { conn: c, reply },
+        f => f,
+    };
+    // Before the edge named its URL there is no origin to check proofs for.
+    h.send(Frame::Request {
+        conn: 1,
+        request: req("198.51.100.7:4000"),
+    })
+    .await;
+    assert_eq!(h.recv().await, with(refused(503), 1));
+    h.send(Frame::Site {
+        url: "wss://edge.example.test:8443/sip".into(),
+    })
+    .await;
+    h.send(Frame::Request {
+        conn: 2,
+        request: req("192.0.2.66:4000"),
+    })
+    .await;
+    assert_eq!(h.recv().await, with(refused(403), 2));
+    h.send(Frame::Request {
+        conn: 3,
+        request: req("198.51.100.7:4000"),
+    })
+    .await;
+    let (path, query, headers, base, peer) = seen.recv().await.unwrap();
+    assert_eq!(
+        (path.as_str(), query.as_str()),
+        ("/abs/handler/F-0001.lsabs", "v=1")
+    );
+    assert_eq!(
+        headers,
+        [("authorization".to_string(), "DPoP t".to_string())]
+    );
+    assert_eq!(base, "https://edge.example.test:8443");
+    assert_eq!(peer, "198.51.100.7:4000".parse::<SocketAddr>().unwrap());
+    let Frame::Reply { conn: 3, reply } = h.recv().await else {
+        panic!("no reply")
+    };
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.length, size as u64);
+    assert_eq!(
+        reply.headers,
+        [
+            (
+                "content-type".to_string(),
+                "application/octet-stream".to_string()
+            ),
+            (
+                "cache-control".to_string(),
+                "private, max-age=3600".to_string()
+            )
+        ]
+    );
+    let mut got = 0usize;
+    // The first window, then nothing more until the edge gives credit.
+    for _ in 0..WEB_WINDOW {
+        got += h.web_chunk(3).await;
+    }
+    let more = tokio::time::timeout(
+        Duration::from_millis(300),
+        read_frame(&mut h.edge, &mut h.dec),
+    )
+    .await;
+    assert!(
+        matches!(more, Err(_) | Ok(Ok(Some(Frame::Ping)))),
+        "no data without credit: {more:?}"
+    );
+    h.send(Frame::Credit { conn: 3, chunks: 2 }).await;
+    got += h.web_chunk(3).await;
+    got += h.web_chunk(3).await;
+    h.send(Frame::Credit { conn: 3, chunks: 8 }).await;
+    while got < size {
+        got += h.web_chunk(3).await;
+    }
+    assert_eq!(got, size);
+    // A front end without the services answers 404.
+    let mut h = Harness::start(blocked);
+    h.hello().await;
+    h.send(Frame::Site {
+        url: EDGE_WSS.into(),
+    })
+    .await;
+    h.send(Frame::Request {
+        conn: 9,
+        request: req("198.51.100.7:4000"),
+    })
+    .await;
+    assert_eq!(h.recv().await, with(refused(404), 9));
+    // Only an edge sends Request and Credit: a front end that sends Reply ends the tunnel.
+    h.send(Frame::Reply {
+        conn: 9,
+        reply: WebReply {
+            status: 200,
+            headers: vec![],
+            length: 0,
+        },
+    })
+    .await;
+    let why = tokio::time::timeout(Duration::from_secs(5), &mut h.link)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(why.contains("only a front end"), "{why}");
+}
+
+/// SRV-SR-60 at the edge: only with a DPoP token and an identity provider; only the allowed
+/// headers go in and come out; the answer is taken with credit, and an answer that ends early
+/// is told to the front end.
+#[tokio::test]
+async fn the_edge_carries_web_requests_and_gives_credit() {
+    use http_body_util::BodyExt;
+    let (out, mut wire) = mpsc::channel(64);
+    let t = Arc::new(Tunnel {
+        out,
+        clients: Mutex::new(HashMap::new()),
+        pending: Mutex::new(HashMap::new()),
+        replies: Mutex::new(HashMap::new()),
+    });
+    let tunnels = Tunnels::default();
+    tunnels.add(t.clone());
+    let site = Site {
+        path: "/sip".into(),
+        websocket_url: EDGE_WSS.into(),
+        meet: commscraft_core_web::meet::Config {
+            base: "https://edge.example.test".into(),
+            domains: vec!["example.test".into()],
+        },
+        idp: RwLock::new(None),
+        core_keys: RwLock::new(Vec::new()),
+        dtls_srtp: false,
+        srtp_gcm: false,
+        turn_rfc8656: false,
+        sfu: false,
+    };
+    let ids = AtomicU64::new(1);
+    let peer: SocketAddr = "198.51.100.7:4000".parse().unwrap();
+    let get = |headers: &[(&str, &str)]| commscraft_core_web::Request {
+        method: "GET".into(),
+        path: "/abs/handler/F-0001.lsabs".into(),
+        query: String::new(),
+        headers: headers
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+            .collect(),
+        body: vec![],
+    };
+    let token = [
+        ("authorization", "DPoP t"),
+        ("dpop", "p"),
+        ("cookie", "s=1"),
+    ];
+    // No identity provider named: nothing to sign in with from outside.
+    assert_eq!(
+        web(get(&token), peer, &site, &tunnels, &ids)
+            .await
+            .response
+            .status(),
+        404
+    );
+    *site.idp.write().unwrap() = Some(commscraft_core_web::wellknown::Oidc {
+        issuer: "https://idp.example.test".into(),
+        client_id: "c".into(),
+        scope: "openid".into(),
+    });
+    // Without DPoP (Kerberos does not reach inside from here): the DPoP challenge.
+    let r = web(
+        get(&[("authorization", "Negotiate YII")]),
+        peer,
+        &site,
+        &tunnels,
+        &ids,
+    )
+    .await;
+    assert!(!r.carried);
+    let r = r.response;
+    assert_eq!(r.status(), 401);
+    assert!(r.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .starts_with("DPoP"));
+    // A target longer than the tunnel carries.
+    let mut long = get(&token);
+    long.path = format!("/abs/handler/{}", "a".repeat(MAX_TEXT));
+    assert_eq!(
+        web(long, peer, &site, &tunnels, &ids)
+            .await
+            .response
+            .status(),
+        414
+    );
+    assert!(wire.try_recv().is_err(), "nothing went inside");
+    // A good one: in with the allowed headers only, out with the answer's.
+    let size = 3 * WEB_CHUNK;
+    let fe = tokio::spawn(async move {
+        let Some(Frame::Request { conn, request }) = wire.recv().await else {
+            panic!("no request")
+        };
+        assert_eq!(request.peer, peer);
+        assert_eq!(
+            request.headers,
+            [
+                ("authorization".to_string(), "DPoP t".to_string()),
+                ("dpop".to_string(), "p".to_string())
+            ]
+        );
+        (conn, wire)
+    });
+    let edge = {
+        let (site, tunnels, ids) = (&site, &tunnels, &ids);
+        async move { web(get(&token), peer, site, tunnels, ids).await.response }
+    };
+    let answer = async {
+        let (conn, wire) = fe.await.unwrap();
+        // Wait until the edge waits for the reply.
+        while !t.replies.lock().unwrap().contains_key(&conn) {
+            tokio::task::yield_now().await;
+        }
+        let w = t.replies.lock().unwrap().remove(&conn).unwrap();
+        w.send(WebReply {
+            status: 200,
+            headers: vec![
+                ("content-type".into(), "application/octet-stream".into()),
+                ("set-cookie".into(), "inside=1".into()),
+            ],
+            length: size as u64,
+        })
+        .unwrap();
+        (conn, wire)
+    };
+    let (r, (conn, mut wire)) = tokio::join!(edge, answer);
+    assert_eq!(r.status(), 200);
+    assert!(r.headers().get("set-cookie").is_none());
+    assert_eq!(r.headers()["content-length"], size.to_string().as_str());
+    let data = t.clients.lock().unwrap().get(&conn).cloned().unwrap();
+    for _ in 0..3 {
+        data.send(vec![1u8; WEB_CHUNK]).await.unwrap();
+    }
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.len(), size);
+    // Credit for each chunk but the last; the whole answer leaves nothing behind.
+    for _ in 0..2 {
+        assert_eq!(wire.recv().await, Some(Frame::Credit { conn, chunks: 1 }));
+    }
+    assert!(t.clients.lock().unwrap().is_empty());
+    assert!(wire.try_recv().is_err(), "no Close after a whole answer");
+    // An answer whose client goes away early: the front end is told.
+    let fe = tokio::spawn(async move {
+        let Some(Frame::Request { conn, .. }) = wire.recv().await else {
+            panic!("no request")
+        };
+        (conn, wire)
+    });
+    let edge = {
+        let (site, tunnels, ids) = (&site, &tunnels, &ids);
+        async move { web(get(&token), peer, site, tunnels, ids).await.response }
+    };
+    let answer = async {
+        let (conn, wire) = fe.await.unwrap();
+        while !t.replies.lock().unwrap().contains_key(&conn) {
+            tokio::task::yield_now().await;
+        }
+        let w = t.replies.lock().unwrap().remove(&conn).unwrap();
+        w.send(WebReply {
+            status: 200,
+            headers: vec![],
+            length: 10,
+        })
+        .unwrap();
+        (conn, wire)
+    };
+    let (r, (conn, mut wire)) = tokio::join!(edge, answer);
+    drop(r);
+    assert_eq!(wire.recv().await, Some(Frame::Close { conn }));
+    assert!(t.clients.lock().unwrap().is_empty());
 }

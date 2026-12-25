@@ -1274,6 +1274,10 @@ pub struct EdgeLink {
     /// The front end's client certificate and key for the tunnels.
     pub certificate: PathBuf,
     pub private_key: PathBuf,
+    /// The edges' public origin (`https://host[:port]`, no path): clients outside reach the
+    /// address book services there (SRV-SR-60); without, the provisioning names ours.
+    #[serde(default)]
+    pub web_url: Option<String>,
 }
 
 impl EdgeLink {
@@ -1452,6 +1456,14 @@ impl Config {
         }
         if let Some(l) = &self.edge_link {
             l.targets()?;
+            if let Some(u) = &l.web_url {
+                let authority = u
+                    .strip_prefix("https://")
+                    .filter(|a| !a.contains(['/', '?', '#']))
+                    .ok_or("edge_link.web_url: https://host[:port] without a path expected")?;
+                commscraft_core_web::wellknown::check_url(&format!("wss://{authority}/"))
+                    .map_err(|e| format!("edge_link.web_url: {e}"))?;
+            }
         }
         if !r.frontend {
             for (name, set) in [
@@ -1884,6 +1896,16 @@ impl Config {
             "https://{host}:{port}{}",
             commscraft_core_web::dlx::PATH
         ))
+    }
+
+    /// The address book services as clients outside reach them through the edges.
+    pub fn external_books(&self) -> (Option<String>, Option<String>) {
+        let base = self.edge_link.as_ref().and_then(|l| l.web_url.as_ref());
+        let at = |path: &str| base.map(|b| format!("{b}{path}"));
+        (
+            self.dlx_url().and(at(commscraft_core_web::dlx::PATH)),
+            self.abs_url().and(at(commscraft_core_web::abs::PATH)),
+        )
     }
 
     pub fn abs_url(&self) -> Option<String> {
@@ -2595,6 +2617,28 @@ sdes = false
                 ("edge2.example.test".to_string(), 5072)
             ]
         );
+        // The edges' public origin: https, a DNS name, no path.
+        assert!(Config::parse(&format!(
+            "{GOOD}\n{}web_url = \"https://edge.example.test:8443\"\n",
+            link("\"edge.example.test:5072\"")
+        ))
+        .is_ok());
+        for u in [
+            "http://edge.example.test",
+            "https://edge.example.test/abs",
+            "https://192.0.2.1",
+            "https://edge.example.test?x",
+            "https://edge.example.test:0",
+        ] {
+            assert!(
+                Config::parse(&format!(
+                    "{GOOD}\n{}web_url = \"{u}\"\n",
+                    link("\"edge.example.test:5072\"")
+                ))
+                .is_err(),
+                "{u}"
+            );
+        }
         for edges in [
             "",
             "\"edge.example.test\"",

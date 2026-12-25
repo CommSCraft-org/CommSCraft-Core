@@ -85,6 +85,10 @@ pub struct Config {
     /// HTTPS URL of the virtual directory of the address book files ([MS-ABS]); announced as
     /// `absInternalServerUrl` and `absExternalServerUrl` (§2.2.2.5.1, p. 26) only when served.
     pub abs_url: Option<String>,
+    /// The same services as reached from outside, through an edge (SRV-SR-60):
+    /// `dlxExternalUrl` and `absExternalServerUrl`; without, the internal URLs.
+    pub dlx_external_url: Option<String>,
+    pub abs_external_url: Option<String>,
     /// Announce the user's focus factory (`focusFactoryUri`, §2.2.2.5.1, p. 28: "required for
     /// creating conferences"), in the form of [MS-CONFPRO] 20250520 §4.1 (p. 41).
     pub conferencing: bool,
@@ -109,6 +113,8 @@ impl Default for Config {
             note_history_depth: 3,
             dlx_url: None,
             abs_url: None,
+            dlx_external_url: None,
+            abs_external_url: None,
             conferencing: true,
             persistent_chat: false,
             mras: false,
@@ -218,19 +224,25 @@ fn group_xml(cfg: &Config, aor: &str, name: &str, out: &mut String) {
             el("ucPC2PCAVEncryption", "RequireEncryption");
             el("ucMaxVideoRateAllowed", cfg.max_video_rate.as_str());
             el("ucEnableSIPSecurityMode", "High");
-            // The group expansion service runs with the directory import ([ldap]). Internal
-            // and external URL are the same until an edge/reverse proxy exists (inference).
+            // The group expansion service runs with the directory import ([ldap]); from
+            // outside through an edge where one carries it (SRV-SR-60), else at the same URL.
             match &cfg.dlx_url {
                 Some(u) => {
                     el("dlxInternalUrl", u);
-                    el("dlxExternalUrl", u);
+                    el(
+                        "dlxExternalUrl",
+                        cfg.dlx_external_url.as_deref().unwrap_or(u),
+                    );
                     el("dlxEnabled", "true");
                 }
                 None => el("dlxEnabled", "false"),
             }
             if let Some(u) = &cfg.abs_url {
                 el("absInternalServerUrl", u);
-                el("absExternalServerUrl", u);
+                el(
+                    "absExternalServerUrl",
+                    cfg.abs_external_url.as_deref().unwrap_or(u),
+                );
             }
             // No fixed port ranges yet.
             el("ucPortRangeEnabled", "false");

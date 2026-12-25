@@ -70,6 +70,49 @@ fn all() -> Vec<Frame> {
             conn: 7,
             error: Some(AuthError::InvalidDpopProof),
         },
+        Frame::Request {
+            conn: 8,
+            request: WebRequest {
+                peer: "[2001:db8::2]:50001".parse().unwrap(),
+                method: "GET".into(),
+                target: "/abs/handler/F-0001.lsabs".into(),
+                headers: vec![],
+                body: vec![],
+            },
+        },
+        Frame::Request {
+            conn: 9,
+            request: WebRequest {
+                peer: "198.51.100.7:40000".parse().unwrap(),
+                method: "POST".into(),
+                target: "/groupexpansion/service.svc".into(),
+                headers: vec![
+                    ("authorization".into(), "DPoP eyJ.e30.c2ln".into()),
+                    ("content-type".into(), "text/xml; charset=utf-8".into()),
+                ],
+                body: b"<s:Envelope/>".to_vec(),
+            },
+        },
+        Frame::Reply {
+            conn: 9,
+            reply: WebReply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/xml".into())],
+                length: 13,
+            },
+        },
+        Frame::Reply {
+            conn: 8,
+            reply: WebReply {
+                status: 401,
+                headers: vec![],
+                length: 0,
+            },
+        },
+        Frame::Credit {
+            conn: 8,
+            chunks: u32::MAX,
+        },
     ]
 }
 
@@ -190,7 +233,52 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     assert_eq!(bad(12, 1, b""), Err(Error::Conn));
     assert_eq!(bad(13, 1, &[0, 0, 0, 0]), Err(Error::Conn));
     assert_eq!(bad(13, 0, &[0, 1, 0, 0, 0, 1, b' ']), Err(Error::Body));
-    assert_eq!(bad(14, 1, b""), Err(Error::Kind(14)));
+    // Request: an address, an uppercase method, a target from the root, token header names.
+    let request = |method: &[u8], target: &[u8], headers: &[(&[u8], &[u8])]| {
+        let mut b = vec![4, 192, 0, 2, 1, 0, 1];
+        b.extend(texts(&[method, target]));
+        b.push(u8::try_from(headers.len()).unwrap());
+        for (n, v) in headers {
+            b.extend(texts(&[n, v]));
+        }
+        b
+    };
+    assert!(bad(14, 1, &request(b"GET", b"/abs/handler/x", &[])).is_ok());
+    assert_eq!(bad(14, 0, &request(b"GET", b"/a", &[])), Err(Error::Conn));
+    assert_eq!(bad(14, 1, &request(b"get", b"/a", &[])), Err(Error::Body));
+    assert_eq!(bad(14, 1, &request(b"GET", b"a", &[])), Err(Error::Body));
+    assert_eq!(
+        bad(14, 1, &request(b"GET", b"/a", &[(b"Accept", b"x")])),
+        Err(Error::Body)
+    );
+    assert_eq!(
+        bad(14, 1, &request(b"GET", b"/a", &[(b"a:b", b"x")])),
+        Err(Error::Body)
+    );
+    assert_eq!(
+        bad(14, 1, &request(b"GET", b"/a", &[(b"accept", b"x\r\n")])),
+        Err(Error::Body)
+    );
+    let mut many = request(b"GET", b"/a", &[]);
+    if let Some(n) = many.last_mut() {
+        *n = u8::try_from(MAX_HEADERS + 1).unwrap();
+    }
+    assert_eq!(bad(14, 1, &many), Err(Error::Body));
+    // Reply: a status code, headers, exactly eight octets of length.
+    let mut reply = vec![0, 200, 0];
+    reply.extend_from_slice(&5u64.to_be_bytes());
+    assert!(bad(15, 1, &reply).is_ok());
+    assert_eq!(bad(15, 0, &reply), Err(Error::Conn));
+    assert_eq!(bad(15, 1, &reply[..reply.len() - 1]), Err(Error::Body));
+    let mut odd = reply.clone();
+    odd[1] = 99;
+    assert_eq!(bad(15, 1, &odd), Err(Error::Body));
+    // Credit: four octets, never zero.
+    assert!(bad(16, 1, &[0, 0, 0, 1]).is_ok());
+    assert_eq!(bad(16, 1, &[0, 0, 0, 0]), Err(Error::Body));
+    assert_eq!(bad(16, 0, &[0, 0, 0, 1]), Err(Error::Conn));
+    assert_eq!(bad(16, 1, &[0, 0, 1]), Err(Error::Body));
+    assert_eq!(bad(17, 1, b""), Err(Error::Kind(17)));
 }
 
 #[test]

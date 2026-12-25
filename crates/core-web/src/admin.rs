@@ -107,6 +107,10 @@ pub struct Counters {
     pub edge_refused: u64,
     /// Client connections the edge closed for malformed SIP or a failed handshake.
     pub edge_malformed: u64,
+    /// SRV-SR-60: web requests the edge carried to a front end, and those it answered itself
+    /// (no token, no identity provider, no front end, out of bounds).
+    pub edge_web: u64,
+    pub edge_web_refused: u64,
     /// SRV-SR-58: quality reports and ratings refused (another sender, invalid, too large), and
     /// those over their user's budget (answered, not counted).
     pub qoe_refused: u64,
@@ -934,6 +938,18 @@ pub fn metrics(s: &Status) -> String {
         "counter",
         "Edge: client connections closed for a failed handshake or malformed SIP.",
         s.counters.edge_malformed,
+    );
+    metric(
+        "commscraft_edge_web_requests",
+        "counter",
+        "Edge: address book requests carried to a front end.",
+        s.counters.edge_web,
+    );
+    metric(
+        "commscraft_edge_web_refused",
+        "counter",
+        "Edge: address book requests answered at the edge (no token, no front end, bounds).",
+        s.counters.edge_web_refused,
     );
     metric(
         "commscraft_edge_links_up",
