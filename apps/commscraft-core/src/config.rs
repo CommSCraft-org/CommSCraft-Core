@@ -243,6 +243,12 @@ pub struct Relay {
     /// Per-node values (Kubernetes: each pod its own ports), chosen with `--node`.
     #[serde(default)]
     pub nodes: Vec<RelayNode>,
+    /// The relay of an edge in the DMZ for clients outside: this front end's media relay
+    /// service announces it as the `internet` interface next to this one (`intranet`), as the
+    /// TURN server with two interfaces of [MS-AVEDGEA] 20250520 §1.5. The edge's relay checks
+    /// the tokens with the same `secret_file`.
+    #[serde(default)]
+    pub internet: Option<InternetRelay>,
     /// The relay's DNS name for clients.
     pub host: Option<String>,
     #[serde(default = "default_turn_udp")]
@@ -343,6 +349,40 @@ impl Av {
     }
 }
 
+/// An IPv4 address clients can reach (not unspecified, not loopback).
+fn public_v4(a: std::net::IpAddr) -> bool {
+    a.is_ipv4() && !a.is_unspecified() && !a.is_loopback()
+}
+
+/// A relay as the media relay service names it (the host name in lower case).
+fn mras_relay(
+    host: Option<&str>,
+    address: std::net::IpAddr,
+    udp_port: u16,
+    tcp_port: Option<u16>,
+) -> commscraft_core_relay::mras::Relay {
+    commscraft_core_relay::mras::Relay {
+        host: host.map(str::to_ascii_lowercase),
+        address,
+        udp_port,
+        tcp_port,
+    }
+}
+
+/// The edge's relay for clients outside (`[relay.internet]`).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InternetRelay {
+    /// Its DNS name for clients (load-balanced requests); the address when not set.
+    pub host: Option<String>,
+    /// Its public IPv4 address (`directip` requests).
+    pub address: std::net::IpAddr,
+    #[serde(default = "default_turn_udp")]
+    pub udp_port: u16,
+    /// Its TCP port (TURN over TLS), when it serves one.
+    pub tcp_port: Option<u16>,
+}
+
 /// One node's relay ports (`[[relay.nodes]]`).
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -396,6 +436,16 @@ impl Relay {
         if self.udp_port == 0 || self.tcp_port == Some(0) {
             return Err("relay: ports must not be 0".into());
         }
+        if let Some(i) = &self.internet {
+            if i.udp_port == 0 || i.tcp_port == Some(0) {
+                return Err("relay.internet: ports must not be 0".into());
+            }
+            if !public_v4(i.address) {
+                return Err(
+                    "relay.internet.address: the IPv4 address clients outside reach".into(),
+                );
+            }
+        }
         if self.ports.0 < 1024 || self.ports.1 <= self.ports.0 {
             return Err("relay.ports: 1024 … 65535, the first below the last".into());
         }
@@ -406,7 +456,7 @@ impl Relay {
             return Err("relay: max_allocations, max_per_user ≥ 1, kbps ≥ 64".into());
         }
         match self.address {
-            Some(a) if a.is_ipv4() && !a.is_unspecified() && !a.is_loopback() => {}
+            Some(a) if public_v4(a) => {}
             _ => return Err("relay.address: the IPv4 address clients reach".into()),
         }
         if let Some(b) = self.bind {
@@ -551,12 +601,16 @@ impl Relay {
         let keys = self.keys()?;
         Ok(commscraft_core_relay::mras::Config {
             keys,
-            relay: commscraft_core_relay::mras::Relay {
-                host: self.host.as_ref().map(|h| h.to_ascii_lowercase()),
-                address: self.ip(),
-                udp_port: self.udp_port,
-                tcp_port: self.tcp_port,
-            },
+            relay: mras_relay(
+                self.host.as_deref(),
+                self.ip(),
+                self.udp_port,
+                self.tcp_port,
+            ),
+            internet: self
+                .internet
+                .as_ref()
+                .map(|i| mras_relay(i.host.as_deref(), i.address, i.udp_port, i.tcp_port)),
             minutes: self.lifetime_minutes,
         })
     }

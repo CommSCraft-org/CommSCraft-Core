@@ -36,6 +36,17 @@ fn all() -> Vec<Frame> {
         Frame::CoreKeys {
             fingerprints: vec![[1; 48], [2; 48]],
         },
+        Frame::Revoke {
+            revoked: vec![],
+            restored: vec![],
+        },
+        Frame::Revoke {
+            revoked: vec![
+                "sip:alice@example.test".into(),
+                "sip:bob@example.test".into(),
+            ],
+            restored: vec!["sip:carol@example.test".into()],
+        },
         Frame::Auth {
             conn: 7,
             authorization: vec![],
@@ -177,7 +188,9 @@ fn hostile_frames_are_refused_before_they_are_buffered() {
     assert_eq!(bad(11, 1, &[4]), Err(Error::Body));
     assert_eq!(bad(11, 1, &[]), Err(Error::Body));
     assert_eq!(bad(12, 1, b""), Err(Error::Conn));
-    assert_eq!(bad(13, 1, b""), Err(Error::Kind(13)));
+    assert_eq!(bad(13, 1, &[0, 0, 0, 0]), Err(Error::Conn));
+    assert_eq!(bad(13, 0, &[0, 1, 0, 0, 0, 1, b' ']), Err(Error::Body));
+    assert_eq!(bad(14, 1, b""), Err(Error::Kind(14)));
 }
 
 #[test]
@@ -242,4 +255,46 @@ fn core_keys_are_whole_and_bounded() {
             fingerprints: vec![[3; 48], [3; 48]]
         })
     );
+}
+
+/// SRV-SR-59: revocations travel in frames within the control limit; addresses that cannot
+/// travel are counted, not sent; counts beyond the body are refused.
+#[test]
+fn revocations_are_split_and_bounded() {
+    let many: Vec<String> = (0..5000)
+        .map(|i| format!("sip:user{i}@example.test"))
+        .collect();
+    let (frames, skipped) =
+        revoke_frames(&many, &["sip:back@example.test".into(), "bad name".into()]);
+    assert_eq!(skipped, 1);
+    assert!(frames.len() > 1);
+    let (mut revoked, mut restored) = (Vec::new(), Vec::new());
+    let mut d = Decoder::new(1024);
+    for f in &frames {
+        let bytes = encode(f);
+        assert!(bytes.len() <= 4 + 9 + MAX_CONTROL);
+        d.push(&bytes);
+        match d.next_frame().unwrap() {
+            Some(Frame::Revoke {
+                revoked: v,
+                restored: s,
+            }) => {
+                revoked.extend(v);
+                restored.extend(s);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(revoked, many);
+    assert_eq!(restored, vec!["sip:back@example.test".to_string()]);
+    assert!(revoke_frames(&[], &[]).0.is_empty());
+    // A count of 65535 addresses in a body of four octets.
+    let mut f = Vec::new();
+    f.extend_from_slice(&13u32.to_be_bytes());
+    f.push(13);
+    f.extend_from_slice(&0u64.to_be_bytes());
+    f.extend_from_slice(&[0xFF, 0xFF, 0, 0]);
+    let mut d = Decoder::new(1024);
+    d.push(&f);
+    assert_eq!(d.next_frame(), Err(Error::Body));
 }

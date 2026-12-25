@@ -18,6 +18,14 @@ impl Harness {
     }
 
     fn start_with(blocked: IpAddr, oidc: Option<Arc<crate::oidc::Verifier>>) -> Self {
+        Self::start_full(blocked, oidc, None)
+    }
+
+    fn start_full(
+        blocked: IpAddr,
+        oidc: Option<Arc<crate::oidc::Verifier>>,
+        revocations: Option<Arc<crate::directory::Recent>>,
+    ) -> Self {
         let (front, edge) = tokio::io::duplex(64 * 1024);
         let (core_tx, core) = mpsc::channel(64);
         let idp = oidc.as_ref().map(|_| Idp {
@@ -34,6 +42,7 @@ impl Harness {
             oidc,
             idp,
             core_keys: vec![[7; 48]],
+            revocations,
         };
         let link = tokio::spawn(async move { link(front, &ctx).await });
         Self {
@@ -623,4 +632,81 @@ async fn a_proof_through_one_front_end_is_refused_at_the_other() {
     assert!(matches!(b.recv().await, Frame::Accept { conn: 2, .. }));
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir(&dir);
+}
+
+/// TURN and HTTP on one port: a STUN message starts with two zero bits (RFC 8489 §5), an HTTP
+/// request with its method; the bytes read to tell them apart come first again.
+#[tokio::test(flavor = "current_thread")]
+async fn the_edge_tells_turn_from_http_and_keeps_the_first_bytes() {
+    assert!(is_stun(&[0x00, 0x03, 0x00, 0x00]));
+    assert!(is_stun(&[0x01, 0x01]));
+    for http in [
+        &b"GET / HTTP/1.1"[..],
+        b"POST",
+        b"\x40channel",
+        b"\x80rtp",
+        b"",
+    ] {
+        assert!(!is_stun(http));
+    }
+    let (a, mut b) = tokio::io::duplex(64);
+    let mut p = crate::relay::Prefixed {
+        first: b"GET ".to_vec(),
+        inner: a,
+    };
+    b.write_all(b"/ HTTP/1.1").await.unwrap();
+    drop(b);
+    let mut got = Vec::new();
+    p.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"GET / HTTP/1.1");
+}
+
+/// SRV-SR-59: the edge's relay learns the revocations without a store: the ones still within a
+/// token lifetime when the tunnel comes up (made while it was down), then each change.
+#[tokio::test]
+async fn revocations_reach_the_edge_whole_and_as_they_happen() {
+    let now = crate::server::now();
+    let recent = Arc::new(crate::directory::Recent::new(600));
+    recent.note(
+        &["sip:old@example.test".into()],
+        &[],
+        now.saturating_sub(700),
+    );
+    recent.note(&["sip:alice@example.test".into()], &[], now);
+    let mut h = Harness::start_full("198.51.100.66".parse().unwrap(), None, Some(recent.clone()));
+    h.hello().await;
+    // The expired one is not sent again.
+    assert_eq!(
+        h.recv().await,
+        Frame::Revoke {
+            revoked: vec!["sip:alice@example.test".into()],
+            restored: vec![]
+        }
+    );
+    recent.note(
+        &["sip:bob@example.test".into()],
+        &["sip:alice@example.test".into()],
+        now,
+    );
+    assert_eq!(
+        h.recv().await,
+        Frame::Revoke {
+            revoked: vec!["sip:bob@example.test".into()],
+            restored: vec!["sip:alice@example.test".into()]
+        }
+    );
+    assert_eq!(
+        recent.snapshot(now),
+        (
+            vec!["sip:bob@example.test".to_string()],
+            vec!["sip:alice@example.test".to_string()]
+        )
+    );
+    // The edge never sends one.
+    h.send(Frame::Revoke {
+        revoked: vec![],
+        restored: vec![],
+    })
+    .await;
+    assert!(h.link.await.unwrap().contains("only a front end sends"));
 }

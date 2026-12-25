@@ -28,6 +28,9 @@
 //! CoreKeys (12) conn 0, front end → edge, body: 0 … 4 SHA-384 fingerprints (48 octets each)
 //!               of the keys that sign member credentials of end-to-end meetings – for the
 //!               edge's `/.well-known/commscraft` (SRV-SR-53)
+//! Revoke  (13)  conn 0, front end → edge, body: revoked:u16 restored:u16, then each address
+//!               (len:u16 octets, visible ASCII) – users the directory disabled or allowed
+//!               again, for the relay on the edge (SRV-SR-59)
 //! ```
 //!
 //! The edge never vouches for a user: it hands the credentials of the WebSocket handshake to the
@@ -40,7 +43,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The tunnel version this build speaks.
-pub const VERSION: u8 = 3;
+pub const VERSION: u8 = 4;
 /// Core key fingerprints in a CoreKeys frame, at most.
 pub const MAX_CORE_KEYS: usize = 4;
 /// Octets before the body: kind and connection number.
@@ -134,6 +137,10 @@ pub enum Frame {
     CoreKeys {
         fingerprints: Vec<[u8; 48]>,
     },
+    Revoke {
+        revoked: Vec<String>,
+        restored: Vec<String>,
+    },
     Auth {
         conn: u64,
         authorization: Vec<String>,
@@ -218,6 +225,16 @@ pub fn encode(f: &Frame) -> Vec<u8> {
                 .copied()
                 .collect(),
         ),
+        Frame::Revoke { revoked, restored } => {
+            let count = |v: &Vec<String>| u16::try_from(v.len()).unwrap_or(u16::MAX);
+            let mut b = Vec::new();
+            b.extend_from_slice(&count(revoked).to_be_bytes());
+            b.extend_from_slice(&count(restored).to_be_bytes());
+            for v in revoked.iter().chain(restored) {
+                put(&mut b, v);
+            }
+            (13, 0, b)
+        }
     };
     let len = HEAD.saturating_add(body.len());
     let mut out = Vec::with_capacity(4usize.saturating_add(len));
@@ -227,6 +244,48 @@ pub fn encode(f: &Frame) -> Vec<u8> {
     out.extend_from_slice(&body);
     out
 }
+
+/// Revocations as Revoke frames, each within [`MAX_CONTROL`]; addresses that cannot travel in
+/// the tunnel (empty, longer than [`MAX_TEXT`], not visible ASCII) are left out and counted.
+pub fn revoke_frames(revoked: &[String], restored: &[String]) -> (Vec<Frame>, usize) {
+    let mut frames = Vec::new();
+    let mut skipped = 0usize;
+    let (mut rv, mut rs, mut size) = (Vec::new(), Vec::new(), 4usize);
+    let all = revoked
+        .iter()
+        .map(|a| (true, a))
+        .chain(restored.iter().map(|a| (false, a)));
+    for (is_revoked, a) in all {
+        if text(a.as_bytes(), MAX_TEXT, false).is_err() {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        let add = 2usize.saturating_add(a.len());
+        // The control limit ends a frame long before its u16 counts could (≥ 3 octets each).
+        if size.saturating_add(add) > MAX_CONTROL {
+            frames.push(Frame::Revoke {
+                revoked: std::mem::take(&mut rv),
+                restored: std::mem::take(&mut rs),
+            });
+            size = 4;
+        }
+        size = size.saturating_add(add);
+        if is_revoked {
+            rv.push(a.clone());
+        } else {
+            rs.push(a.clone());
+        }
+    }
+    if !rv.is_empty() || !rs.is_empty() {
+        frames.push(Frame::Revoke {
+            revoked: rv,
+            restored: rs,
+        });
+    }
+    (frames, skipped)
+}
+
+const _: () = assert!(MAX_CONTROL / 3 < u16::MAX as usize);
 
 /// A text with its length in front.
 fn put(b: &mut Vec<u8>, t: &str) {
@@ -407,6 +466,26 @@ fn parse(frame: &[u8]) -> Result<Frame, Error> {
             none(Frame::CoreKeys {
                 fingerprints: fingerprints.to_vec(),
             })
+        }
+        13 => {
+            let mut r = Reader(body);
+            let count = |r: &mut Reader<'_>| -> Result<usize, Error> {
+                Ok(usize::from(u16::from_be_bytes([r.byte()?, r.byte()?])))
+            };
+            let (nv, ns) = (count(&mut r)?, count(&mut r)?);
+            // Each address takes at least three octets: counts beyond the body are refused
+            // before anything is allocated.
+            if nv.saturating_add(ns).saturating_mul(3) > body.len() {
+                return Err(Error::Body);
+            }
+            let revoked = (0..nv)
+                .map(|_| r.text(MAX_TEXT, false))
+                .collect::<Result<Vec<_>, _>>()?;
+            let restored = (0..ns)
+                .map(|_| r.text(MAX_TEXT, false))
+                .collect::<Result<Vec<_>, _>>()?;
+            r.end()?;
+            none(Frame::Revoke { revoked, restored })
         }
         k => Err(Error::Kind(k)),
     }

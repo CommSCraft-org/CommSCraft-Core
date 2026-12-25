@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-25 (SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-25 (SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -857,6 +857,47 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     watch the service's quality. Our data model is our own (no Microsoft QoE schema).
   - Audit: a refused report is audited with the user and the code (a report in another's name
     is a misuse signal); never its content. Accepted ones are only counted.
+- **SRV-SR-59** Media for clients outside: the relay on the edge is the relay's internet
+  interface, reached over UDP or over TLS on the edge's port 443.
+  - Technique: the front end's media relay service names both interfaces of the TURN server
+    ([MS-AVEDGEA] 20250520 §1.5, "TURN server with two interfaces"): its own relay as
+    `intranet` and the edge's relay (`[relay.internet]`) as `internet`; a request with a
+    `location` gets only that one, a request without both (§3.1.5.1, p. 23); `directip` gives
+    the edge's public address (§3.1.5.4). Without `[relay.internet]` a request for `internet`
+    is refused as before (403). Both relays check the same tokens (`secret_file`), so one
+    credential serves both.
+  - Revocations (SRV-SR-34) reach the edge's relay although the edge has no store: each front
+    end keeps the users revoked or allowed again within the last token lifetime (at most
+    200 000; at start it reads the users disabled within that time from the store) and sends
+    both lists in Revoke frames when a tunnel comes up, so changes made while it was down are
+    not lost, then every change as it happens (a lagging tunnel gets the whole list again).
+    The edge hands them to its relay, which refuses the users' tokens and frees their
+    allocations; a list sent again only extends a revocation (fail closed). The edge's tunnel
+    never waits for the relay: a full queue (1024 frames) closes the tunnel, and the front end
+    sends the whole list again when it reconnects. Only a front end may send Revoke; from an
+    edge it closes the tunnel. An address that cannot travel in a frame is reported in the
+    audit log. Open: a user deleted (not disabled) shortly before a front end restarts is not
+    in the list it starts with; disable accounts before deleting them.
+  - The edge's `/.well-known/commscraft` says `sip.access: "external"`, so a CommSCraft
+    Connect client that signs in through the edge takes the internet relay first; the front
+    end's document does not carry it.
+  - TURN over TLS on port 443 (RFC 8656 §3.1, with `[media] turn_rfc8656`): with the edge and
+    relay roles on one node and the relay's TCP port the edge's on an overlapping address
+    (either on all addresses, or both on the same one), the relay opens no listener of its own;
+    on another address it keeps its own listener. The edge also offers the ALPN ID
+    `stun.turn` ([RFC 7443] §2) after `http/1.1`: a connection that negotiates it goes to the
+    relay at once. The edge completes TLS (server profile, SRV-SR-01) and reads the
+    first bytes within the handshake timeout: a STUN message starts with two zero bits (RFC
+    8489 §5), an HTTP request with a method name (RFC 9112 §3), so the two cannot be mistaken
+    (documented). A STUN start goes to the relay with the bytes already read, everything else
+    to the HTTP service with those bytes put back first. The relay then applies its own TLS
+    rules (SRV-SR-33: strict framing, idle time, bounded write queue, at most 4096
+    connections); the edge's per-source and total limits stay held for the whole connection.
+    A full hand-over queue (64) closes the connection and counts it as refused. So a client
+    behind a firewall that passes only TCP 443 gets media through the edge, and the DMZ still
+    opens nothing towards the inside: the relay sends media to the inside only to peers the
+    client has a permission for (SRV-SR-25), never a new TCP connection.
+  - Frameworks: see "Edge media relay against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1244,6 +1285,20 @@ Checked before the build (SRV-SR-58).
 | NIST AU-2 (control title). BSI OPS.1.1.5 (inference: logging) | Refused reports audited with user and code, never their content | `client_sign_in::the_client_reports_call_quality_to_the_announced_service` |
 | NIST SI-4 (control title: system monitoring). ISO/IEC 27001:2022 A.8.16 (inference: monitoring activities) | Jitter, loss and round trip of the calls as OpenMetrics histograms for the SIEM and monitoring | `admin::tests::status_and_metrics_carry_no_identities` |
 | NIST CM-7 (High, documented) | Off by default; `[provisioning] quality_reports = true` switches the service on | `client_sign_in::the_client_reports_call_quality_to_the_announced_service` (without it: 501) |
+
+## Edge media relay against the security frameworks
+
+Checked before the build (SRV-SR-59).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| NIST SC-7, SC-7(5) (High, documented). ISO/IEC 27001:2022 A.8.22 (inference: segregation of networks). IEC 62443-3-3 SR 5.1, SR 5.2 (inference). ENS mp.com.1 (inference). BSI NET.1.1 (inference: DMZ) | Clients outside reach only the edge in the DMZ: SIP, discovery and TURN all on its port 443, UDP relaying on its relay ports; no listener added inside; the relay sends to the inside only for permissions the client installed | `relay::tests::rfc_8656_over_tls_handed_over_by_the_edge`, `edge::tests::the_edge_tells_turn_from_http_and_keeps_the_first_bytes`; lab test from three outside sites |
+| NIST SC-8, SC-8(1) (High, documented). BSI TR-02102-2 (documented: TLS 1.3/1.2 profile) | TURN over TLS with the server's post-quantum TLS profile, the certificate checked by the client against the relay's name | `relay::tests::rfc_8656_over_tls_end_to_end`, `relay::tests::rfc_8656_over_tls_handed_over_by_the_edge` |
+| NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1 (inference) | The edge's per-source and total connection limits stay held while the relay serves the connection; at most 4096 relay TLS connections; a full hand-over queue closes the connection | `relay::tests::rfc_8656_over_tls_handed_over_by_the_edge` |
+| NIST SI-10 (documented). BSI APP.3.1 (inference: input validation) | Only a STUN start goes to the relay, which keeps its strict framing (only STUN and ChannelData); anything else is HTTP with the edge's request checks | `edge::tests::the_edge_tells_turn_from_http_and_keeps_the_first_bytes`, `relay::tests::rfc_8656_over_tls_handed_over_by_the_edge` (no TURN: closed) |
+| NIST AC-2(3) (High, documented: disable accounts), AC-3. ISO/IEC 27001:2022 A.5.18 (inference: access rights). BSI ORP.4 (inference: identity and access management) | A disabled user's tokens are refused on the edge's relay too and its allocations freed: revocations of the last token lifetime are sent whole when a tunnel comes up, then as they happen | `edge::tests::revocations_reach_the_edge_whole_and_as_they_happen`, `commscraft-core-edge::tests::revocations_are_split_and_bounded`; fuzz target `edge` |
+| NIST IA-2, AC-3 (control titles). [MS-AVEDGEA] §3.1.5.1 (documented) | One token for both relay interfaces, only for the signed-in user; only the interface asked for, or both | `mras::tests::both_interfaces_or_the_one_asked_for`, `mras::tests::tokens_only_for_the_signed_in_user` |
+| NIST CM-7 (High, documented) | Off until configured: without `[relay.internet]` no internet relay is announced, without `tcp_port` equal to the edge's port no TURN on it | `mras::tests::tokens_only_for_the_signed_in_user` (internet refused without it) |
 
 ## Media rules against the security frameworks
 

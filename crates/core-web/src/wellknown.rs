@@ -132,13 +132,41 @@ pub fn handle(
     media: Media,
     core_keys: &[[u8; 48]],
 ) -> Response {
+    document(req, websocket, false, oidc, media, core_keys)
+}
+
+/// The same document from an edge: `sip.access` is `"external"`, so the client knows it signs
+/// in from outside and takes the internet relay ([MS-AVEDGEA] 20250520 §1.5).
+pub fn handle_external(
+    req: &Request,
+    websocket: Option<&str>,
+    oidc: Option<&Oidc>,
+    media: Media,
+    core_keys: &[[u8; 48]],
+) -> Response {
+    document(req, websocket, true, oidc, media, core_keys)
+}
+
+fn document(
+    req: &Request,
+    websocket: Option<&str>,
+    external: bool,
+    oidc: Option<&Oidc>,
+    media: Media,
+    core_keys: &[[u8; 48]],
+) -> Response {
     if req.method != "GET" && req.method != "HEAD" {
         return Response::error(405, "method not allowed");
     }
     let Some(url) = websocket else {
         return Response::error(404, "not found");
     };
-    let mut doc = serde_json::json!({ "version": VERSION, "sip": { "websocket": url } });
+    let mut sip = serde_json::Map::new();
+    sip.insert("websocket".into(), url.into());
+    if external {
+        sip.insert("access".into(), "external".into());
+    }
+    let mut doc = serde_json::json!({ "version": VERSION, "sip": sip });
     let mut announced = serde_json::Map::new();
     if media.dtls_srtp {
         announced.insert("dtls_srtp".into(), true.into());
@@ -222,6 +250,17 @@ mod tests {
             .status,
             405
         );
+        // From an edge: the client is told it is outside, nothing else changes.
+        let r = handle_external(
+            &req("GET", PATH),
+            Some("wss://edge.contoso.test/sip"),
+            None,
+            Media::default(),
+            &[],
+        );
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["sip"]["access"], "external");
+        assert_eq!(v["sip"]["websocket"], "wss://edge.contoso.test/sip");
         assert!(is_service(&req("GET", PATH)));
         assert!(!is_service(&req("GET", "/.well-known/commscraft/x")));
     }

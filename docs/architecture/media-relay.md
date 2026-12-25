@@ -29,11 +29,17 @@ page describes both as this server implements them. Security rules: SRV-SR-24.
   load-balanced requests, `directIPAddress` for `directip` (§3.1.5.4, p. 23), the UDP port and
   – only when configured for a relay that serves TCP – the TCP port (`tcpPort` is optional,
   §2.2.4.4, p. 17). `serverVersion="3.0"` except for version 1.0 requests (§3.1.5.3, p. 22).
-- **One interface** (deviation, documented): the prerequisites assume a relay with an intranet
-  and an internet interface (§1.5, p. 9) and an answer with both when no `location` was asked
-  for (§3.1.5.4, p. 23). Before the edge role (plan P8) the relay has one interface, announced
-  once as `intranet`; a request for `internet` is refused (`Forbidden`) instead of naming an
-  address that is not there.
+- **Two interfaces** (§1.5, p. 9): the front end's own relay is the `intranet` interface,
+  the relay on the edge (`[relay.internet]`) the `internet` one. Without `location` the answer
+  names both, with it only the one asked for (§3.1.5.1, p. 23); one token serves both (the
+  same `secret_file`). Without an edge relay only `intranet` is named and a request for
+  `internet` is refused (`Forbidden`) instead of naming an address that is not there.
+- **TURN over TLS on the edge's port 443** (RFC 8656 §3.1, SRV-SR-59): on an edge node with
+  `[relay] tcp_port` equal to the edge's port the edge completes TLS, tells a STUN start (two
+  zero bits, RFC 8489 §5) from an HTTP request and hands TURN connections to the relay with
+  the bytes already read. Clients behind firewalls that pass only TCP 443 get media this way;
+  the edge's `/.well-known/commscraft` tells CommSCraft Connect clients (`sip.access:
+  "external"`) to take the internet relay first.
 
 ## Tokens
 

@@ -118,6 +118,113 @@ pub fn transitions(
 /// What the relay is told after a load: revoked and restored addresses.
 pub type Revocation = (Vec<String>, Vec<String>);
 
+/// Users revoked or allowed again within the last token lifetime, for the relays on the edges
+/// (SRV-SR-59): an edge has no store, so each tunnel gets the whole list when it comes up
+/// (changes made while it was down included) and every change as it happens.
+pub struct Recent {
+    state: std::sync::Mutex<Changes>,
+    changes: tokio::sync::broadcast::Sender<Revocation>,
+    /// The relay tokens' lifetime in seconds.
+    lifetime: u64,
+}
+
+/// Address → (revoked, until when it matters, Unix seconds), and the same in the order they
+/// run out (all have the same lifetime, so in the order they were made).
+#[derive(Default)]
+struct Changes {
+    last: std::collections::HashMap<String, (bool, u64)>,
+    order: std::collections::VecDeque<(u64, String)>,
+}
+
+impl Changes {
+    /// Drops what ran out by `now`, the oldest while more than `keep` are held, and entries of
+    /// the order an address changed again since.
+    fn trim(&mut self, now: u64, keep: usize) {
+        while let Some((u, a)) = self.order.front() {
+            if *u > now && self.last.len() <= keep {
+                break;
+            }
+            if self.last.get(a).is_some_and(|(_, until)| until == u) {
+                self.last.remove(a);
+            }
+            self.order.pop_front();
+        }
+        // Repeated changes of the same addresses leave stale entries: rebuilt when they
+        // outnumber the live ones.
+        if self.order.len() > self.last.len().saturating_mul(2).saturating_add(1024) {
+            let mut live: Vec<(u64, String)> = self
+                .last
+                .iter()
+                .map(|(a, (_, u))| (*u, a.clone()))
+                .collect();
+            live.sort();
+            self.order = live.into();
+        }
+    }
+}
+
+/// Changes kept at most. Beyond: the oldest – those whose tokens run out first – are dropped
+/// and audited (more than the users this server is built for).
+const MAX_RECENT: usize = 200_000;
+
+impl Recent {
+    pub fn new(lifetime: u64) -> Self {
+        Self {
+            state: std::sync::Mutex::default(),
+            changes: tokio::sync::broadcast::channel(64).0,
+            lifetime,
+        }
+    }
+
+    /// Notes a change of the directory and passes it on to the tunnels.
+    pub fn note(&self, revoked: &[String], restored: &[String], now: u64) {
+        if let Ok(mut m) = self.state.lock() {
+            let until = now.saturating_add(self.lifetime);
+            for (a, is_revoked) in restored
+                .iter()
+                .map(|a| (a, false))
+                .chain(revoked.iter().map(|a| (a, true)))
+            {
+                m.last.insert(a.clone(), (is_revoked, until));
+                m.order.push_back((until, a.clone()));
+            }
+            let before = m.last.len();
+            m.trim(now, MAX_RECENT);
+            if before > MAX_RECENT && m.last.len() < before {
+                crate::audit::warn("directory: more changes than the edges' list holds; the oldest are no longer sent to the edges");
+            }
+        }
+        if self.changes.receiver_count() > 0 {
+            let _ = self.changes.send((revoked.to_vec(), restored.to_vec()));
+        }
+    }
+
+    /// The changes that still matter: revoked and restored addresses.
+    pub fn snapshot(&self, now: u64) -> Revocation {
+        let mut out: Revocation = (Vec::new(), Vec::new());
+        if let Ok(m) = self.state.lock() {
+            for (a, (is_revoked, until)) in &m.last {
+                if *until > now {
+                    if *is_revoked {
+                        out.0.push(a.clone());
+                    } else {
+                        out.1.push(a.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Revocation> {
+        self.changes.subscribe()
+    }
+
+    pub fn lifetime(&self) -> u64 {
+        self.lifetime
+    }
+}
+
 /// Wake-ups of the watch: a change by an administrator here (announced to the other nodes), or
 /// one another node announced.
 #[derive(Default)]
@@ -137,6 +244,23 @@ pub async fn watch(
         return;
     };
     let events: Arc<Events> = shared.directory_events.clone();
+    // SRV-SR-59: users disabled within a token lifetime before this start, for the edges.
+    if let Some(edges) = &shared.edge_revocations {
+        let now = crate::server::now();
+        match bounded(store.users_at()).await {
+            Ok((users, _)) => {
+                let disabled: Vec<String> = users
+                    .into_iter()
+                    .filter(|u| !u.enabled && u.updated.saturating_add(edges.lifetime()) > now)
+                    .map(|u| u.sip)
+                    .collect();
+                edges.note(&disabled, &[], now);
+            }
+            Err(e) => crate::audit::warn(&format!(
+                "directory: cannot read the disabled users for the edges: {e}"
+            )),
+        }
+    }
     let mut w = Watch::new(stale_after, crate::server::now());
     let mut allowed: BTreeSet<String> = shared
         .directory
@@ -219,6 +343,9 @@ pub async fn watch(
         if revoked.is_empty() && restored.is_empty() {
             continue;
         }
+        if let Some(edges) = &shared.edge_revocations {
+            edges.note(&revoked, &restored, crate::server::now());
+        }
         if let Some(relay) = shared.relay_revocations.get() {
             if relay.send((revoked, restored)).await.is_err() {
                 crate::audit::warn("directory: the relay is gone; revocations not delivered");
@@ -276,6 +403,26 @@ mod tests {
         assert_eq!(w.polled(Some(2), 1360), Step::Load);
         assert_eq!(w.failed(1500), Step::Nothing);
         assert_eq!(w.failed(1660), Step::FailClosed);
+    }
+
+    #[test]
+    fn the_edges_list_keeps_restorations_and_stays_bounded() {
+        let r = Recent::new(600);
+        let a = |n: u32| format!("sip:u{n}@example.test");
+        r.note(&[a(1)], &[], 1000);
+        r.note(&[], &[a(1)], 1100);
+        // A tunnel that was down meanwhile learns the restoration too.
+        assert_eq!(r.snapshot(1200), (vec![], vec![a(1)]));
+        assert_eq!(r.snapshot(1700), (vec![], vec![]));
+        // The same users revoked and restored over and over: the order stays bounded.
+        for t in 0..200u64 {
+            let users: Vec<String> = (0..100).map(a).collect();
+            r.note(&users, &[], 2000 + t);
+            r.note(&[], &users, 2000 + t);
+        }
+        let m = r.state.lock().unwrap();
+        assert_eq!(m.last.len(), 100);
+        assert!(m.order.len() <= 2 * 100 + 1024 + 200);
     }
 
     #[test]

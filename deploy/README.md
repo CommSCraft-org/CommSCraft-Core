@@ -90,7 +90,7 @@ MS-SIPAE as before unless `require = true`. Deviations for providers that cannot
 Through an edge: the front end checks the tokens its edges pass on, for the edge's own WebSocket
 URL, and names the provider to the edge for the edge's `/.well-known/commscraft`; the edge
 needs no `[oidc]`, holds no key set and never vouches for a user. The front ends and the edges
-must run the same version (tunnel version 2).
+must run the same version (tunnel version 4: since then the front ends send the edges' relays their revocations).
 
 ## Address book import (optional)
 

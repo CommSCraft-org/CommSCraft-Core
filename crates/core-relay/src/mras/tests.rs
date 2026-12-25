@@ -14,8 +14,66 @@ fn cfg() -> Config {
             udp_port: 3478,
             tcp_port: Some(443),
         },
+        internet: None,
         minutes: DEFAULT_MINUTES,
     }
+}
+
+/// The TURN server with two interfaces ([MS-AVEDGEA] 20250520 §1.5): the edge's relay outside.
+fn two_interfaces() -> Config {
+    Config {
+        internet: Some(Relay {
+            host: Some("edge.example.test".into()),
+            address: "198.51.100.51".parse().unwrap(),
+            udp_port: 3478,
+            tcp_port: Some(443),
+        }),
+        ..cfg()
+    }
+}
+
+#[test]
+fn both_interfaces_or_the_one_asked_for() {
+    // §3.1.5.1 (p. 23): without location both interfaces, otherwise only the one asked for.
+    let c = two_interfaces();
+    let ask = |inner: &str| {
+        let a = answer(
+            &c,
+            &service(&request(&std_attrs("2.0"), &creds(inner))),
+            ALICE,
+            0,
+        );
+        assert_eq!(a.code, 200);
+        a.body.unwrap()
+    };
+    let both = ask(&format!("<identity>{ALICE}</identity>"));
+    assert!(both.contains("<location>intranet</location><hostName>relay.example.test</hostName>"));
+    assert!(both.contains(
+        "<location>internet</location><hostName>edge.example.test</hostName><udpPort>3478</udpPort><tcpPort>443</tcpPort>"
+    ));
+    let outside = ask(&format!(
+        "<identity>{ALICE}</identity><location>internet</location>"
+    ));
+    assert!(outside.contains("edge.example.test") && !outside.contains("relay.example.test"));
+    let inside = ask(&format!(
+        "<identity>{ALICE}</identity><location>intranet</location>"
+    ));
+    assert!(inside.contains("relay.example.test") && !inside.contains("edge.example.test"));
+    // directip: the edge's public address.
+    let attrs = format!("{} route=\"directip\"", std_attrs("2.0"));
+    let a = answer(
+        &c,
+        &service(&request(
+            &attrs,
+            &creds(&format!("<identity>{ALICE}</identity>")),
+        )),
+        ALICE,
+        0,
+    );
+    assert!(a
+        .body
+        .unwrap()
+        .contains("<directIPAddress>198.51.100.51</directIPAddress>"));
 }
 
 fn service(body: &str) -> Message {
