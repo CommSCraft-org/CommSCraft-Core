@@ -49,7 +49,7 @@ jobs:
           test -n "$v" && test -n "$ubi"
           docker run --rm -v "$PWD:/src:ro" -w /src -e V="$v" "$ubi" sh -euc '
             dnf -y -q --setopt=install_weak_deps=0 --nodocs install \
-              rust cargo gcc clang krb5-devel sqlite-devel pkgconf-pkg-config
+              rust cargo gcc clang krb5-devel pkgconf-pkg-config
             rustc --version
             rustc --version | grep -q "^rustc $V\." ||
               { echo "rust-version $V differs from the image build: $(rustc --version)"; exit 1; }

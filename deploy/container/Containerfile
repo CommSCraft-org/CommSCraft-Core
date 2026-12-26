@@ -1,7 +1,8 @@
 # CommSCraft Core image (UBI micro). Built by tools/image.sh from a context holding the server
 # sources with every Rust dependency vendored (vendor/, .cargo/config.toml): compiling runs offline.
-# Runtime: the programs, CA certificates, krb5-libs and sqlite-libs from Red Hat (RPM database
-# kept for scanners), no shell and no package manager; runs as any UID with group 0
+# Runtime: the programs (SQLite built in, listed in their embedded dependency list), CA
+# certificates and krb5-libs from Red Hat (RPM database kept for scanners), no shell and no
+# package manager; runs as any UID with group 0
 # (OpenShift restricted-v2), read-only root file system.
 ARG UBI=registry.access.redhat.com/ubi10/ubi@sha256:0edef6e6b251ed736c36d5d323c8032feddda439a6159a68ff5e6400e04394b8
 ARG MICRO=registry.access.redhat.com/ubi10/ubi-micro@sha256:ac15ee06158c6e68d17dafba8725ffd865d06fa7f809e3ff62d87342d16709c5
@@ -9,7 +10,7 @@ ARG MICRO=registry.access.redhat.com/ubi10/ubi-micro@sha256:ac15ee06158c6e68d17d
 FROM ${UBI} AS build
 # Rust from Red Hat; clang for the GSSAPI bindings (bindgen).
 RUN dnf -y --setopt=install_weak_deps=0 --nodocs install \
-        rust cargo gcc clang krb5-devel sqlite-devel pkgconf-pkg-config \
+        rust cargo gcc clang krb5-devel pkgconf-pkg-config \
     && dnf clean all
 # Dependency list embedded in the binaries, read by Trivy, Grype, Syft and others.
 RUN cargo install --locked cargo-auditable --version 0.7.8 --root /usr/local
@@ -24,7 +25,7 @@ FROM ${MICRO} AS micro
 FROM ${UBI} AS rootfs
 COPY --from=micro / /rootfs
 RUN dnf -y --installroot=/rootfs --releasever=10 --setopt=install_weak_deps=0 --nodocs \
-        install krb5-libs sqlite-libs libgcc ca-certificates \
+        install krb5-libs libgcc ca-certificates \
     && dnf --installroot=/rootfs clean all \
     && rm -rf /rootfs/var/cache/* /rootfs/var/log/dnf* \
     # No shell at run time; rpm records the removal, so scanners see what is there.

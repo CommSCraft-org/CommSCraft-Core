@@ -1,0 +1,209 @@
+# SRV-SR-48: native packages of the CommSCraft Core for the enterprise Linux distributions, each
+# built in its own distribution's container against its own libraries (glibc, Kerberos), with
+# the Rust dependencies embedded (`cargo auditable`) and SQLite built in; then installed,
+# updated and removed in a fresh container of each target (packaging/linux/install-test.sh).
+# SLES packages are built on openSUSE Leap of the same code base (the SUSE BCI images carry no
+# clang for the Kerberos bindings) and tested on SUSE BCI; the RHEL-compatible ones are built on
+# Rocky Linux and tested there and on Red Hat UBI. Standard GitHub-hosted runners only; images
+# pinned by digest (2026-12-26, each listed once as a YAML anchor), tools by version and
+# checksum. Caches: the downloaded crates (checked against Cargo.lock's checksums) always, the
+# build directory only off tags, so that a release is built from nothing. On tags (job `release`)
+# every package is signed with Sigstore keyless signing, verified, covered by a build provenance
+# attestation and SHA256SUMS-packages, and added to the tag's GitHub release.
+name: packages
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - Cargo.lock
+      - deploy/commscraft-core.service
+      - packaging/linux/**
+      - .github/workflows/packages.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The distributions' own Rust is older than the workspace needs (rust-version) on most targets;
+  # one fixed rustup toolchain for all, the same as the client's packages.
+  RUST_TOOLCHAIN: "1.100.1"
+  RUSTUP_VERSION: "1.29.3"
+  RUSTUP_SHA256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+  CARGO_AUDITABLE_VERSION: "0.7.8"
+  CARGO_AUDITABLE_SHA256: b45933cd4e6ad7be0b70bf62de81efd7ff33c6d254bfba059137aa0a6a9b6783
+  # The same cosign as the supply-chain workflow.
+  COSIGN_VERSION: v3.1.7
+  COSIGN_SHA256: 51c91de4d1a42872db0067b48518175e8cb08f6c1d53c21bdc8cb1c552f53afe
+
+jobs:
+  package:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: debian12, image: &debian12 "debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6", format: deb, family: apt }
+          - { name: debian13, image: &debian13 "debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c", format: deb, family: apt }
+          - { name: ubuntu24.04, image: &ubuntu2404 "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09", format: deb, family: apt }
+          - { name: ubuntu26.04, image: &ubuntu2604 "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd", format: deb, family: apt }
+          - { name: rhel9, image: &rocky9 "rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4", format: rpm, family: dnf }
+          - { name: rhel10, image: &rocky10 "rockylinux/rockylinux:10@sha256:d24beedc58f79b9e0e9289fedaa4fcbcbe692b1438883a86f177fd7c51053ca8", format: rpm, family: dnf }
+          - { name: sles15, image: "opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421", format: rpm, family: zypper }
+          - { name: sles16, image: "opensuse/leap:16.0@sha256:709fcfbedc4c14104f43dfcdf601342d947c25051c8f9242bbff7d08965b52b4", format: rpm, family: zypper }
+    container: ${{ matrix.image }}
+    steps:
+      - name: Build tools and libraries
+        run: |
+          case "${{ matrix.family }}" in
+          apt)
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -q
+            apt-get install -y -q --no-install-recommends ca-certificates curl git build-essential \
+              pkg-config clang libclang-dev dpkg-dev libkrb5-dev xz-utils ;;
+          dnf)
+            # curl-minimal of the image provides curl.
+            dnf -y install ca-certificates git gcc gcc-c++ make pkgconf-pkg-config clang \
+              clang-devel krb5-devel rpm-build findutils xz ;;
+          zypper)
+            zypper --non-interactive install ca-certificates curl git gcc gcc-c++ make tar gzip \
+              pkg-config clang clang-devel krb5-devel rpm-build xz ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (fixed version, checked rustup) and cargo-auditable (checked release binary)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfo /tmp/rustup-init \
+            "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --profile minimal --default-toolchain "${RUST_TOOLCHAIN}"
+          rm -f /tmp/rustup-init
+          a=cargo-auditable-x86_64-unknown-linux-gnu
+          curl --proto '=https' --tlsv1.2 -sSfLo "/tmp/$a.tar.xz" \
+            "https://github.com/rust-secure-code/cargo-auditable/releases/download/v${CARGO_AUDITABLE_VERSION}/$a.tar.xz"
+          echo "${CARGO_AUDITABLE_SHA256}  /tmp/$a.tar.xz" | sha256sum -c -
+          tar -xJf "/tmp/$a.tar.xz" -C /tmp
+          install -m 0755 "/tmp/$a/cargo-auditable" "$HOME/.cargo/bin/"
+          rm -rf "/tmp/$a" "/tmp/$a.tar.xz"
+          # The whole PATH: images without a PATH of their own would keep only the added entry.
+          echo "PATH=$HOME/.cargo/bin:$PATH" >> "$GITHUB_ENV"
+          {
+            echo "image: ${{ matrix.image }}"
+            "$HOME/.cargo/bin/rustc" --version
+            "$HOME/.cargo/bin/cargo" --version
+            echo "rustup-init ${RUSTUP_VERSION} sha256 ${RUSTUP_SHA256}"
+            echo "cargo-auditable ${CARGO_AUDITABLE_VERSION} sha256 ${CARGO_AUDITABLE_SHA256}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/registry/cache
+          key: crates-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+      - if: github.ref_type != 'tag'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: target-${{ matrix.name }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: target-${{ matrix.name }}-${{ env.RUST_TOOLCHAIN }}-
+      - name: Build
+        run: cargo auditable build --release --locked -p commscraft-core -p commscraft-core-admin
+      - name: Package
+        run: sh packaging/linux/package.sh "${{ matrix.format }}" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.name }}
+          # The test goes along, so that the test systems need neither git nor a checkout.
+          path: |
+            dist/*
+            packaging/linux/install-test.sh
+          if-no-files-found: error
+
+  # Installed, updated and removed on a fresh system of each target, not the build container.
+  install:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: debian12, image: *debian12 }
+          - { name: debian13, image: *debian13 }
+          - { name: ubuntu24.04, image: *ubuntu2404 }
+          - { name: ubuntu26.04, image: *ubuntu2604 }
+          - { name: rhel9, image: *rocky9 }
+          - { name: rhel9, image: "registry.access.redhat.com/ubi9/ubi@sha256:2d21cd0f4df65ece0483d3c4469887d09070077ebef20efb9f3da67016718096" }
+          - { name: rhel10, image: *rocky10 }
+          - { name: rhel10, image: "registry.access.redhat.com/ubi10/ubi@sha256:0edef6e6b251ed736c36d5d323c8032feddda439a6159a68ff5e6400e04394b8" }
+          - { name: sles15, image: "registry.suse.com/bci/bci-base:15.6@sha256:c4bd6f1a43a3d80e9345e75a0e115e9a34daee55120ad4ba2f14d71bd29ba1eb" }
+          - { name: sles16, image: "registry.suse.com/bci/bci-base:16.0@sha256:8d4bde26de51440c269af1d0326193297a0a36b8060435ee5eba0a455c47fe8e" }
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ matrix.name }}
+          path: pkg
+      - name: Install, update and remove
+        run: |
+          for p in pkg/dist/*; do sh pkg/packaging/linux/install-test.sh "$p"; done
+
+  # Signatures and build provenance (Sigstore, keyless) and the release: only this job may hold
+  # `id-token: write`, `attestations: write` and `contents: write`, and it runs no code of the
+  # repository.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: install
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          path: out
+          merge-multiple: true
+      - name: cosign (pinned, checksum verified)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfLo /tmp/cosign \
+            "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64"
+          echo "${COSIGN_SHA256}  /tmp/cosign" | sha256sum -c -
+          sudo install -m 0755 /tmp/cosign /usr/local/bin/cosign
+      - name: Checksums, signatures, verification
+        run: |
+          set -eu
+          cd out/dist
+          sha256sum -- *.deb *.rpm > SHA256SUMS-packages
+          for f in *.deb *.rpm SHA256SUMS-packages; do
+            cosign sign-blob --yes --bundle "$f.sigstore.json" "$f" > /dev/null
+            cosign verify-blob --bundle "$f.sigstore.json" \
+              --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/packages.yml@${GITHUB_REF}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com "$f"
+          done
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            out/dist/*.deb
+            out/dist/*.rpm
+      - name: Add to the tag's release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # The supply-chain workflow creates the release; whichever comes first creates it.
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$GITHUB_REF_NAME" --notes "Signed with Sigstore; verify with cosign verify-blob (see SECURITY.md)." ||
+            gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null
+          gh release upload "$GITHUB_REF_NAME" out/dist/* --repo "$GITHUB_REPOSITORY" --clobber

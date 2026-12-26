@@ -24,7 +24,9 @@ RestartSec=2
 LimitNOFILE=131072
 
 NoNewPrivileges=yes
-# Only for Autodiscover on port 443; remove both lines if [autodiscover] is not used.
+# Only for Autodiscover on port 443. Without [autodiscover] take it away in a drop-in that
+# outlives updates (`systemctl edit commscraft-core`: empty CapabilityBoundingSet= and
+# AmbientCapabilities=).
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
