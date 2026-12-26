@@ -2059,21 +2059,23 @@ mod e2ee {
             .collect()
     }
 
-    /// SRV-SR-62: a commit with a welcome above one SIP message comes from the member's
+    /// SRV-SR-62: a commit with a welcome above one SIP message comes from the committer's
     /// endpoint in parts and goes on whole only once all are in; the welcome goes to the new
-    /// member in parts. Parts from another endpoint, broken parts and content in parts are
-    /// refused, what was begun dropped.
+    /// members in parts. Parts from others, broken parts, content in parts and parts left
+    /// too long are refused or dropped; joins and commits beyond what the group justifies
+    /// are refused.
     #[test]
     fn large_messages_go_in_parts_both_ways() {
+        use crate::e2ee::{MAX_KEY_PACKAGE, PART_TIME};
         use commscraft_e2ee::wire::{MAX_DS_MESSAGE, PART_KIND};
         let mut e = engine();
         e.enable_e2ee();
         create_plain(&mut e);
         let ta = joined(&mut e, ALICE, "ea", "ca");
-        let join = |n: u8| DsMessage::Join {
-            key_package: vec![n; 8],
+        let join = |n: usize| DsMessage::Join {
+            key_package: vec![1; n],
         };
-        ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
+        ds(&mut e, ALICE, "ea", "ca", &ta, &join(8));
         ds(
             &mut e,
             ALICE,
@@ -2082,52 +2084,92 @@ mod e2ee {
             &ta,
             &DsMessage::Created { epoch: 0 },
         );
-        let tb = joined(&mut e, BOB, "eb", "cb");
-        ds(&mut e, BOB, "eb", "cb", &tb, &join(2));
-        let welcome = vec![4; 2 * 1024 * 1024];
-        let commit = DsMessage::Commit {
-            epoch: 0,
+        // Forty join; a KeyPackage above the bound is refused.
+        let users: Vec<String> = (0..40).map(|i| format!("sip:m{i}@example.test")).collect();
+        let mut tags = Vec::new();
+        for (i, u) in users.iter().enumerate() {
+            let t = joined(&mut e, u, &format!("e{i}"), &format!("c{i}"));
+            ds(&mut e, u, &format!("e{i}"), &format!("c{i}"), &t, &join(8));
+            tags.push(t);
+        }
+        let tc = joined(&mut e, CAROL, "ec", "cc");
+        let big = ds(&mut e, CAROL, "ec", "cc", &tc, &join(MAX_KEY_PACKAGE + 1));
+        assert_eq!(status(&big), 413);
+        // Thirty in one commit, then ten with a welcome for 41 members in parts.
+        let commit = |epoch, added: &[String], welcome: usize| DsMessage::Commit {
+            epoch,
             commit: vec![3; 4],
-            added: vec![BOB.into()],
+            added: added.to_vec(),
             removed: vec![],
-            welcome: welcome.clone(),
+            welcome: vec![4; welcome],
         };
-        let parts = commit.encode_parts(5).unwrap();
-        assert_eq!(parts.len(), 3);
-        // Another endpoint of Alice's may not send parts, nor Carol, who has not joined.
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &commit(0, &users[..30], 4));
+        assert_eq!(
+            got(&out, ALICE, "ca"),
+            vec![DsMessage::Accepted { epoch: 1 }]
+        );
+        let welcome = 1000 * 1024;
+        let second = commit(1, &users[30..], welcome);
+        let parts = second.encode_parts(5).unwrap();
+        assert_eq!(parts.len(), 2);
+        // Only the committer's endpoint sends parts.
         assert_eq!(
             status(&ds_raw(&mut e, ALICE, "ex", "ca", &ta, parts[0].clone())),
             403
         );
-        let tc = joined(&mut e, CAROL, "ec", "cc");
+        let out = ds_raw(&mut e, &users[0], "e0", "c0", &tags[0], parts[0].clone());
+        assert_eq!(status(&out), 403);
         assert_eq!(
             status(&ds_raw(&mut e, CAROL, "ec", "cc", &tc, parts[0].clone())),
             403
         );
-        let (last, first) = parts.split_last().unwrap();
-        for p in first {
-            let out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, p.clone());
-            assert_eq!(status(&out), 200);
-            assert!(got_whole(&out, BOB, "cb").is_empty());
-        }
-        let out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, last.clone());
+        // Parts left longer than PART_TIME go: the last part alone makes nothing.
+        assert_eq!(
+            status(&ds_raw(&mut e, ALICE, "ea", "ca", &ta, parts[0].clone())),
+            200
+        );
+        e.tick(NOW + PART_TIME + 1, &mut Lcg(3));
+        let out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, parts[1].clone());
         assert_eq!(status(&out), 200);
+        assert!(got_whole(&out, ALICE, "ca").is_empty());
+        // In time (a message of its own ID, which drops the part left): accepted, the welcome
+        // to the new members in parts.
+        let mut out = Vec::new();
+        for p in &second.encode_parts(7).unwrap() {
+            out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, p.clone());
+            assert_eq!(status(&out), 200);
+        }
         assert_eq!(
             got_whole(&out, ALICE, "ca"),
-            vec![DsMessage::Accepted { epoch: 1 }]
+            vec![DsMessage::Accepted { epoch: 2 }]
         );
-        let to_bob = sends_to(&out, BOB);
-        assert!(to_bob.len() > 1 && to_bob.iter().all(|m| m.body.len() <= MAX_DS_MESSAGE));
+        let to_new = sends_to(&out, &users[30]);
+        assert!(to_new.len() > 1 && to_new.iter().all(|m| m.body.len() <= MAX_DS_MESSAGE));
         assert_eq!(
-            got_whole(&out, BOB, "cb"),
-            vec![DsMessage::Welcome { welcome }]
+            got_whole(&out, &users[30], "c30"),
+            vec![DsMessage::Welcome {
+                welcome: vec![4; welcome]
+            }]
         );
+        // A welcome beyond what 41 members justify.
+        let tf = joined(&mut e, "sip:late@example.test", "el", "cl");
+        ds(&mut e, "sip:late@example.test", "el", "cl", &tf, &join(8));
+        let late = ["sip:late@example.test".to_owned()];
+        let out = ds(
+            &mut e,
+            ALICE,
+            "ea",
+            "ca",
+            &ta,
+            &commit(2, &late, 1100 * 1024),
+        );
+        assert_eq!(status(&out), 413);
         // A broken part, and content in parts: refused.
         let mut lone = vec![PART_KIND];
         lone.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 1, 1]);
         assert_eq!(status(&ds_raw(&mut e, ALICE, "ea", "ca", &ta, lone)), 400);
         let content = DsMessage::Application {
-            epoch: 1,
+            epoch: 2,
             to: vec![],
             message: vec![7; MAX_DS_MESSAGE],
         };
@@ -2141,7 +2183,7 @@ mod e2ee {
         }
         let out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, last.clone());
         assert_eq!(status(&out), 400);
-        assert!(got(&out, BOB, "cb").is_empty());
+        assert!(got(&out, &users[0], "c0").is_empty());
     }
 
     /// Off without credentials at the node; on, the first member creates the group, a second

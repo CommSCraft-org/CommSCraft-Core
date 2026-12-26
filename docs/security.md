@@ -993,14 +993,20 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     memory, or content in parts to pass its allowance (SRV-SR-61).
   - Technique: the client library's framing (its SR-108): a part has a kind no message has,
     an ID, its index and count and at most 960 KiB less its fields of the encoded message.
-    The service takes parts only from the member's own endpoint (403 else; a join is never in
-    parts), puts them together with the library's `Assembler` – at most five parts and 4 MiB,
-    one message a member at a time, a part of another message drops the one begun – and only
-    the whole message goes on, under the same rules as one in a single INFO. Content in parts
-    is refused (400) and what was begun dropped, as is a broken part. What a member began goes
-    when it leaves the focus. A welcome above one SIP message goes to its receiver in parts,
-    one INFO each, under the group's next ID.
-  - Bounds: at most 4 MiB begun per member and group, 100 members, 128 URIs a message.
+    Only a commit needs parts (its welcome), so the service takes parts only from the
+    group's committer at its own endpoint (403 else), puts them together with the library's
+    `Assembler` – at most five parts and 4 MiB, a part of another message drops the one
+    begun – and only a whole commit goes on, under the same rules as one in a single INFO;
+    anything else in parts (content included, which would pass its allowance) and a broken
+    part are refused (400). What the committer began goes after 60 seconds. A welcome above
+    one SIP message goes to its receiver in parts, one INFO each, under the group's next ID.
+  - Amplification: a welcome goes to every member it adds and a commit to every other member,
+    so the service takes them only as large as the group justifies (413 beyond): a
+    KeyPackage at most 32 KiB (the client's is about 23 KB), a commit at most 64 KiB and
+    32 KiB per member it adds, at most 32 added, a welcome at most 64 KiB and 24 KiB per
+    member after it (the client measures about 17 KB).
+  - Bounds: at most 4 MiB begun per group for at most 60 seconds, 100 members, 128 URIs a
+    message.
   - Frameworks: see "Delivery-service messages in parts against the security frameworks"; the
     client's side is its SR-108.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
@@ -1381,8 +1387,9 @@ Checked before the build (SRV-SR-62); the client's side is its SR-108.
 
 | Requirement | Measure | How it is secured |
 |---|---|---|
-| NIST SC-5 (High, documented: denial of service). IEC 62443-3-3 SR 7.1 (inference). BSI APP.5.4 (inference) | Parts put together within five parts and 4 MiB, one message a member at a time, dropped when the member leaves the focus or a part of another message comes | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways`; the library's `e2ee::wire::tests::hostile_parts_are_refused` |
-| NIST AC-3 (control title). RFC 9420 §16.3 (documented: the delivery service routes) | Parts only from the member's own endpoint (403 else); nothing goes on before the message is whole, and then only under the rules of a single message (commit on the current epoch, welcome only with it) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
+| NIST SC-5 (High, documented: denial of service). IEC 62443-3-3 SR 7.1 (inference). BSI APP.5.4 (inference) | Parts only from the committer, put together within five parts and 4 MiB, one message a group at a time, dropped after 60 seconds or when a part of another message comes | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways`; the library's `e2ee::wire::tests::hostile_parts_are_refused` |
+| NIST SC-5 (High, documented). CLAUDE.md (bounded size and count of network input) | No amplification beyond an honest member's: a KeyPackage at most 32 KiB, a commit at most 64 KiB plus 32 KiB per member added and at most 32 added, a welcome at most 64 KiB plus 24 KiB per member after it (413 beyond) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways`; the library's `e2ee::wire::tests::hostile_parts_are_refused` |
+| NIST AC-3 (control title). RFC 9420 §16.3 (documented: the delivery service routes) | Parts only from the committer's own endpoint (403 else); nothing goes on before the message is whole, and then only under the rules of a single message (commit on the current epoch, welcome only with it) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST SC-5 (inference). SRV-SR-61 | Content never in parts (400), so its allowance counts every content message as it came | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST SI-10 (High, documented). BSI CON.8.A5 (documented) | A part decodes by the library's bounded framing (count 2 … 5, index below count, data not empty and at most a part's size, nothing after it); a broken one is refused (400) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST AU-2, AU-9 (control titles) | Parts are as unread as single messages: nothing of them is logged | Named here |
