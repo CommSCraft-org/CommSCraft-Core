@@ -70,7 +70,8 @@ jobs:
             apt-get install -y -q --no-install-recommends ca-certificates curl git build-essential \
               pkg-config clang libclang-dev dpkg-dev libkrb5-dev xz-utils ;;
           dnf)
-            dnf -y install ca-certificates curl git gcc gcc-c++ make pkgconf-pkg-config clang \
+            # curl-minimal of the image provides curl.
+            dnf -y install ca-certificates git gcc gcc-c++ make pkgconf-pkg-config clang \
               clang-devel krb5-devel rpm-build findutils xz ;;
           zypper)
             zypper --non-interactive install ca-certificates curl git gcc gcc-c++ make tar gzip \
@@ -94,7 +95,8 @@ jobs:
           tar -xJf "/tmp/$a.tar.xz" -C /tmp
           install -m 0755 "/tmp/$a/cargo-auditable" "$HOME/.cargo/bin/"
           rm -rf "/tmp/$a" "/tmp/$a.tar.xz"
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          # The whole PATH: images without a PATH of their own would keep only the added entry.
+          echo "PATH=$HOME/.cargo/bin:$PATH" >> "$GITHUB_ENV"
           {
             echo "image: ${{ matrix.image }}"
             "$HOME/.cargo/bin/rustc" --version
