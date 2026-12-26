@@ -342,16 +342,16 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "commscraft-abs"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "regex",
 ]
 
 [[package]]
 name = "commscraft-avedgea"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-xml",
  "zeroize",
@@ -359,8 +359,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-call-media"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "aws-lc-rs",
  "commscraft-dimpl",
@@ -381,8 +381,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-conf"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-presence",
  "commscraft-sip-msg",
@@ -714,7 +714,7 @@ dependencies = [
 [[package]]
 name = "commscraft-dimpl"
 version = "0.9.0"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "aes",
  "arrayvec",
@@ -736,8 +736,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-discovery"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-url",
  "commscraft-xml",
@@ -746,16 +746,16 @@ dependencies = [
 
 [[package]]
 name = "commscraft-dlx"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-e2ee"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-mls-suite",
  "commscraft-sframe",
@@ -765,36 +765,36 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ft"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-g711"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-g722"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-h264uc"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-ice"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-ice-agent"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-ice",
  "commscraft-stun",
@@ -802,8 +802,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-im"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-sipae",
@@ -828,8 +828,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-media"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-g711",
  "commscraft-g722",
@@ -844,8 +844,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-mls-suite"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "aws-lc-rs",
  "libcrux-ml-kem",
@@ -858,8 +858,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ntlm"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "hmac",
  "md-5",
@@ -870,8 +870,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ocauthws"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-sipae",
  "commscraft-xml",
@@ -879,8 +879,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-ocer"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-xml",
@@ -888,8 +888,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-presence"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-xml",
@@ -897,8 +897,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-provisioning"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-sip-msg",
  "commscraft-url",
@@ -907,16 +907,16 @@ dependencies = [
 
 [[package]]
 name = "commscraft-qoe"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-register"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-ntlm",
  "commscraft-sip-identity",
@@ -928,13 +928,13 @@ dependencies = [
 
 [[package]]
 name = "commscraft-rtp"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-sdp"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-sipae",
  "zeroize",
@@ -942,8 +942,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-session"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-avedgea",
  "commscraft-conf",
@@ -965,8 +965,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-sframe"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "aws-lc-rs",
  "zeroize",
@@ -974,21 +974,21 @@ dependencies = [
 
 [[package]]
 name = "commscraft-sip-identity"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "sha1",
 ]
 
 [[package]]
 name = "commscraft-sip-msg"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-sipae"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-ntlm",
  "commscraft-sip-msg",
@@ -998,8 +998,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-srtp"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -1010,8 +1010,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-stun"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-ice",
  "hmac",
@@ -1023,8 +1023,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-tlsdsk"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-register",
  "commscraft-sipae",
@@ -1041,8 +1041,8 @@ dependencies = [
 
 [[package]]
 name = "commscraft-turn"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-stun",
  "zeroize",
@@ -1050,31 +1050,31 @@ dependencies = [
 
 [[package]]
 name = "commscraft-turn-bwm"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-url"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-video-payload"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "commscraft-xccos"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 dependencies = [
  "commscraft-xml",
 ]
 
 [[package]]
 name = "commscraft-xml"
-version = "2.0.8"
-source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.0.8#b76ae6398f10a67d5a301ee7cbb6aa1f9b1bcfcd"
+version = "2.1.0"
+source = "git+https://github.com/CommSCraft-org/CommSCraft-Connect?tag=v2.1.0#c4b4d68f7a820d5cc11b51cb851454074e0a023f"
 
 [[package]]
 name = "const-oid"
