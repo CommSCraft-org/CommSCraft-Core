@@ -27,8 +27,12 @@ use std::collections::BTreeMap;
 
 /// Octets of content one member may send a second, on average (SRV-SR-61).
 pub const CONTENT_RATE: u64 = 1024 * 1024;
-/// Octets of content one member may send at once: a snapshot of a full board (8 MiB) twice.
-pub const CONTENT_BURST: u64 = 16 * 1024 * 1024;
+/// The parts of a snapshot of a full board: 8 MiB in parts of at most 900 KiB (the client's
+/// `meeting-content` bounds), each padded inside MLS to at most one delivery message.
+const SNAPSHOT_PARTS: u64 = (8 * 1024 * 1024u64).div_ceil(900 * 1024);
+/// Octets of content one member may send at once: a snapshot of a full board, padded, to two
+/// members joining one after the other (about 18.8 MiB).
+pub const CONTENT_BURST: u64 = 2 * SNAPSHOT_PARTS * MAX_DS_MESSAGE as u64;
 /// Content messages one member may send a second, on average, and at once.
 pub const CONTENT_MESSAGES: u64 = 40;
 pub const CONTENT_BURST_MESSAGES: u64 = 400;
@@ -284,5 +288,16 @@ mod allowance_tests {
         a.messages.level = 0;
         assert_eq!(a.take(0, 1), Err(1));
         assert_eq!(a.take(0, 2), Ok(()));
+    }
+
+    /// SRV-SR-61: a full board's snapshot, every part padded to a whole delivery message,
+    /// goes to two joining members at once.
+    #[test]
+    fn a_padded_snapshot_goes_to_two_joiners_at_once() {
+        let mut a = Allowance::full(0);
+        for _ in 0..2 * SNAPSHOT_PARTS {
+            assert_eq!(a.take(MAX_DS_MESSAGE as u64, 0), Ok(()));
+        }
+        assert!(a.take(MAX_DS_MESSAGE as u64, 0).is_err());
     }
 }

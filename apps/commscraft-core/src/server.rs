@@ -104,8 +104,9 @@ pub(crate) const QUEUE: usize = 4096;
 const READ_BUFFER: usize = 4096;
 /// Bytes waiting for one connection, at most: a client that does not read in time is closed
 /// rather than losing messages silently (SRV-SR-07). A presence burst to one watcher of a few
-/// hundred contacts stays far below it.
-const MAX_QUEUED_BYTES: usize = 1024 * 1024;
+/// hundred contacts stays far below it; four of the largest content messages of an end-to-end
+/// meeting (padded to a delivery message each, SRV-SR-61) with their SIP headers fit.
+const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 /// The same for a link to another node: it carries many users and whole presence states.
 const MAX_PEER_QUEUED_BYTES: usize = 64 * 1024 * 1024;
 
