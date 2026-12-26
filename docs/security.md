@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-26 (SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-26 (SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -717,7 +717,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     the receivers' focus dialogs. It never reads keys: KeyPackages, commits and welcomes pass
     through unread.
   - One commit per epoch, the first wins; only members commit; welcomes only to participants
-    that asked to join and were offered; at most 32 members (the client's SR-101).
+    that asked to join and were offered; at most 100 members (the client's SR-101, SR-108).
   - One endpoint per user is the member; a join of another endpoint of the same user replaces
     the first (removed from the group); the other endpoint's further messages get 403.
   - Whoever leaves the focus (BYE, expiry, connection gone, ejection) or is moved to the
@@ -978,14 +978,31 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     when none), only on the group's current epoch – a message of another epoch goes back to
     its sender (Later, with the message) to be sent again. A participant that is no member
     forwards nothing and gets nothing back (a Later would only be sent again on the same epoch). Nothing of the content is kept, logged or counted beyond its size.
-  - Bounds: a message within 960 KiB (413 beyond), at most 32 members (SRV-SR-54); per member
+  - Bounds: a message within 960 KiB (413 beyond; never in parts, SRV-SR-62), at most 100 members (SRV-SR-54); per member
     a token bucket of 1 MiB and 40 messages a second, bursts up to about 18.8 MiB (a full board's
     snapshot, every part padded to a whole message, to two joiners) and 400 messages; beyond it the INFO gets 503 with `Retry-After`, the seconds until it will hold it
     ([RFC 3261] §21.5.4, p. 191) and nothing goes on. The bucket outlives leaving, so leaving
     and coming back does not fill it again; buckets of users gone are forgotten only beyond
-    twice the member bound (64 per group).
+    twice the member bound (200 per group).
   - Frameworks: see "Meeting content of end-to-end meetings against the security
     frameworks"; the client's side is its SR-106.
+- **SRV-SR-62** Delivery-service messages in parts, groups of up to 100 (`core-conf::e2ee`).
+  - Threat: a welcome grows by about 17 KB a member with the post-quantum suite (about
+    1.7 MB at 100, recomputed by the client's `e2ee::the_most_members_meet`), more than one
+    SIP message (960 KiB); a member could also send parts that never end, or many, to tie up
+    memory, or content in parts to pass its allowance (SRV-SR-61).
+  - Technique: the client library's framing (its SR-108): a part has a kind no message has,
+    an ID, its index and count and at most 960 KiB less its fields of the encoded message.
+    The service takes parts only from the member's own endpoint (403 else; a join is never in
+    parts), puts them together with the library's `Assembler` – at most five parts and 4 MiB,
+    one message a member at a time, a part of another message drops the one begun – and only
+    the whole message goes on, under the same rules as one in a single INFO. Content in parts
+    is refused (400) and what was begun dropped, as is a broken part. What a member began goes
+    when it leaves the focus. A welcome above one SIP message goes to its receiver in parts,
+    one INFO each, under a random ID.
+  - Bounds: at most 4 MiB begun per member and group, 100 members, 128 URIs a message.
+  - Frameworks: see "Delivery-service messages in parts against the security frameworks"; the
+    client's side is its SR-108.
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1336,7 +1353,7 @@ with its evidence E2-01 … E2-39.
 | NIST SC-12, SC-13 (High, documented). BSI TR-02102-1 §B.1.1 Table B.1 (documented): HKDF. CCN-STIC 807 §2, §6 (documented): Recommended, quantum-resistant mechanisms | Root from the OS random source, composite ML-DSA-87/ECDSA P-384 key by HKDF-SHA384, file mode checked, at most three older keys | `admin::tests::an_e2ee_root_is_new_private_and_random`, `config::tests::e2ee_keys_are_private_roots` |
 | NIST AU-2, AU-9 (control titles). ENS op.exp.8 (inference) | Issued and refused credentials audited and counted; never key or credential | `core-frontend::the_signed_in_user_gets_a_member_credential_for_itself` |
 | NIST AC-3 (control title). RFC 9420 §16.3 (documented): the delivery service orders and routes | Only admitted focus endpoints, one member endpoint per user, one commit per epoch, removal on leaving | `core-conf::tests::e2ee::the_focus_delivers_the_group_and_removes_who_leaves`, `core-conf::tests::e2ee::a_users_newer_endpoint_replaces_the_older_one` |
-| NIST SI-10, SC-5 (High, documented). IEC 62443-3-3 SR 3.5, SR 7.1 (inference) | Messages at most 960 KiB, decoded by the bounded wire format, 32 members | `core-conf::tests::e2ee::the_focus_delivers_the_group_and_removes_who_leaves`; fuzz target `conf` |
+| NIST SI-10, SC-5 (High, documented). IEC 62443-3-3 SR 3.5, SR 7.1 (inference) | Messages at most 960 KiB, larger ones in parts (SRV-SR-62), decoded by the bounded wire format, 100 members | `core-conf::tests::e2ee::the_focus_delivers_the_group_and_removes_who_leaves`; fuzz target `conf` |
 | draft-ietf-avtcore-rtp-sframe-03 §6 (documented): no plaintext fallback. NIST SC-8(1) (High, documented) | SFrame answered only with the unit; re-offers keep it; SFrame and plain legs never cross | `avmcu::tests::end_to_end_audio_is_forwarded_only_between_members`, `avmcu::tests::sframe_legs_forward_only_among_themselves` |
 | draft-ietf-avtcore-rtp-sframe-03 §9.1, §9.4 (documented): headers hop by hop. ENS mp.com.2, mp.com.3 (documented) | SRTP with Cryptex on every leg (SRV-SR-49, SRV-SR-51) | The SRV-SR-49 tests |
 | NIST CM-7 (High, documented). MST VK.2.2.08 (documented) | `[e2ee] enabled = false` switches it off | `config::tests::e2ee_keys_are_private_roots` |
@@ -1357,6 +1374,18 @@ E2-40 … E2-44.
 | NIST AC-3 (control title). RFC 9420 §16.3 (documented): the delivery service routes | Only members' content goes on, to members only, on the current epoch; another epoch's goes back to its sender | `core-conf::tests::e2ee::content_goes_to_the_members_within_an_allowance` |
 | NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1 (inference). RFC 3261 §21.5.4, p. 191 (documented) | Messages within 960 KiB; a token bucket per member (1 MiB and 40 messages a second, bursts about 18.8 MiB – a padded snapshot of a full board twice – and 400), beyond it 503 with Retry-After (the seconds until it holds the message) and nothing forwarded, not refilled by leaving and coming back; at most 32 members, so a conference's content stays bounded; nothing back to a non-member | `core-conf::tests::e2ee::content_goes_to_the_members_within_an_allowance`, `core-conf::e2ee::allowance_tests::the_wait_is_what_the_allowance_lacks`; fuzz target `conf` |
 | NIST AU-2, AU-9 (control titles) | Never the content in logs or the audit: the service logs no delivery-service message | Named here |
+
+## Delivery-service messages in parts against the security frameworks
+
+Checked before the build (SRV-SR-62); the client's side is its SR-108.
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| NIST SC-5 (High, documented: denial of service). IEC 62443-3-3 SR 7.1 (inference). BSI APP.5.4 (inference) | Parts put together within five parts and 4 MiB, one message a member at a time, dropped when the member leaves the focus or a part of another message comes | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways`; the library's `e2ee::wire::tests::hostile_parts_are_refused` |
+| NIST AC-3 (control title). RFC 9420 §16.3 (documented: the delivery service routes) | Parts only from the member's own endpoint (403 else); nothing goes on before the message is whole, and then only under the rules of a single message (commit on the current epoch, welcome only with it) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
+| NIST SC-5 (inference). SRV-SR-61 | Content never in parts (400), so its allowance counts every content message as it came | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
+| NIST SI-10 (High, documented). BSI CON.8.A5 (documented) | A part decodes by the library's bounded framing (count 2 … 5, index below count, data not empty and at most a part's size, nothing after it); a broken one is refused (400) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
+| NIST AU-2, AU-9 (control titles) | Parts are as unread as single messages: nothing of them is logged | Named here |
 
 ## Application sharing against the security frameworks
 

@@ -21,7 +21,7 @@
 use crate::{in_dialog_request, random_hex, reply, Conferencing, Key, Out, Requester, BRANCH};
 use commscraft_core_auth::Random;
 use commscraft_e2ee::ds::{self, Ds};
-use commscraft_e2ee::wire::{DsMessage, DS_TYPE, MAX_DS_MESSAGE};
+use commscraft_e2ee::wire::{Assembler, DsMessage, DS_TYPE, MAX_DS_MESSAGE, PART_KIND};
 use commscraft_sip_msg::Message;
 use std::collections::BTreeMap;
 
@@ -108,6 +108,8 @@ pub(crate) struct Group {
     endpoints: BTreeMap<String, String>,
     /// Content allowances by member.
     content: BTreeMap<String, Allowance>,
+    /// Messages coming in parts, by member (SRV-SR-62).
+    parts: BTreeMap<String, Assembler>,
 }
 
 /// The request carries a delivery-service message.
@@ -145,11 +147,35 @@ impl Conferencing {
                 None,
             ))];
         }
-        let Ok(message) = DsMessage::decode(&msg.body) else {
-            return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
-        };
         let aor = who.aor.to_ascii_lowercase();
         let group = self.groups.entry(k.clone()).or_default();
+        // SRV-SR-62: a message in parts only from the member's endpoint (a join is never in
+        // parts), put together within the client library's bounds; nothing goes on before it
+        // is whole.
+        let message = if msg.body.first() == Some(&PART_KIND) {
+            if group.endpoints.get(&aor).map(String::as_str) != Some(who.epid) {
+                return vec![Out::Reply(reply(msg, 403, "Forbidden", None))];
+            }
+            match group
+                .parts
+                .entry(aor.clone())
+                .or_default()
+                .receive(&msg.body)
+            {
+                Ok(Some(m)) if !matches!(m, DsMessage::Application { .. }) => m,
+                Ok(None) => return vec![Out::Reply(reply(msg, 200, "OK", None))],
+                // Content fits one message (padded); in parts it would pass the allowance.
+                Ok(Some(_)) | Err(_) => {
+                    group.parts.remove(&aor);
+                    return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
+                }
+            }
+        } else {
+            match DsMessage::decode(&msg.body) {
+                Ok(m) => m,
+                Err(_) => return vec![Out::Reply(reply(msg, 400, "Bad Request", None))],
+            }
+        };
         let mut outs = Vec::new();
         // Another endpoint of the user joins: the first one leaves the group.
         if matches!(message, DsMessage::Join { .. })
@@ -215,6 +241,7 @@ impl Conferencing {
         let mut outs = Vec::new();
         for aor in gone {
             group.endpoints.remove(&aor);
+            group.parts.remove(&aor);
             outs.extend(group.ds.leave(&aor));
         }
         // A member's allowance outlives its leaving, so leaving and coming back does not fill
@@ -244,10 +271,11 @@ impl Conferencing {
             let Some(epid) = group.endpoints.get(&o.to) else {
                 continue;
             };
-            let body = o.message.encode();
-            if body.len() > MAX_DS_MESSAGE {
+            // SRV-SR-62: a welcome above one SIP message goes in parts, one INFO each.
+            let id = u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32());
+            let Some(bodies) = o.message.encode_parts(id) else {
                 continue;
-            }
+            };
             let Some((aor, m)) = c
                 .members
                 .iter_mut()
@@ -258,16 +286,18 @@ impl Conferencing {
             let Some(ep) = m.focus.iter_mut().find(|f| &f.epid == epid) else {
                 continue;
             };
-            ep.dlg.cseq = ep.dlg.cseq.saturating_add(1);
-            let branch = format!("{BRANCH}{}", random_hex(rng));
-            let mut f = in_dialog_request(&self.cfg, "INFO", &focus, &ep.dlg, &branch);
-            f.push_header("Content-Type", DS_TYPE);
-            f.body = body;
-            sent.push(Out::Send {
-                aor: aor.clone(),
-                epid: ep.epid.clone(),
-                msg: f,
-            });
+            for body in bodies {
+                ep.dlg.cseq = ep.dlg.cseq.saturating_add(1);
+                let branch = format!("{BRANCH}{}", random_hex(rng));
+                let mut f = in_dialog_request(&self.cfg, "INFO", &focus, &ep.dlg, &branch);
+                f.push_header("Content-Type", DS_TYPE);
+                f.body = body;
+                sent.push(Out::Send {
+                    aor: aor.clone(),
+                    epid: ep.epid.clone(),
+                    msg: f,
+                });
+            }
         }
         sent
     }

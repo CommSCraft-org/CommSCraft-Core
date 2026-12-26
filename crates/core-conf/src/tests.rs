@@ -2049,6 +2049,101 @@ mod e2ee {
             .collect()
     }
 
+    /// The parts the focus sent `aor` in dialog `call`, put together (SRV-SR-62).
+    fn got_whole(out: &[Out], aor: &str, call: &str) -> Vec<DsMessage> {
+        let mut a = commscraft_e2ee::wire::Assembler::default();
+        sends_to(out, aor)
+            .into_iter()
+            .filter(|m| m.method() == Some("INFO") && m.call_id().unwrap() == Some(call))
+            .filter_map(|m| a.receive(&m.body).unwrap())
+            .collect()
+    }
+
+    /// SRV-SR-62: a commit with a welcome above one SIP message comes from the member's
+    /// endpoint in parts and goes on whole only once all are in; the welcome goes to the new
+    /// member in parts. Parts from another endpoint, broken parts and content in parts are
+    /// refused, what was begun dropped.
+    #[test]
+    fn large_messages_go_in_parts_both_ways() {
+        use commscraft_e2ee::wire::{MAX_DS_MESSAGE, PART_KIND};
+        let mut e = engine();
+        e.enable_e2ee();
+        create_plain(&mut e);
+        let ta = joined(&mut e, ALICE, "ea", "ca");
+        let join = |n: u8| DsMessage::Join {
+            key_package: vec![n; 8],
+        };
+        ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
+        ds(
+            &mut e,
+            ALICE,
+            "ea",
+            "ca",
+            &ta,
+            &DsMessage::Created { epoch: 0 },
+        );
+        let tb = joined(&mut e, BOB, "eb", "cb");
+        ds(&mut e, BOB, "eb", "cb", &tb, &join(2));
+        let welcome = vec![4; 2 * 1024 * 1024];
+        let commit = DsMessage::Commit {
+            epoch: 0,
+            commit: vec![3; 4],
+            added: vec![BOB.into()],
+            removed: vec![],
+            welcome: welcome.clone(),
+        };
+        let parts = commit.encode_parts(5).unwrap();
+        assert_eq!(parts.len(), 3);
+        // Another endpoint of Alice's may not send parts, nor Carol, who has not joined.
+        assert_eq!(
+            status(&ds_raw(&mut e, ALICE, "ex", "ca", &ta, parts[0].clone())),
+            403
+        );
+        let tc = joined(&mut e, CAROL, "ec", "cc");
+        assert_eq!(
+            status(&ds_raw(&mut e, CAROL, "ec", "cc", &tc, parts[0].clone())),
+            403
+        );
+        let (last, first) = parts.split_last().unwrap();
+        for p in first {
+            let out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, p.clone());
+            assert_eq!(status(&out), 200);
+            assert!(got_whole(&out, BOB, "cb").is_empty());
+        }
+        let out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, last.clone());
+        assert_eq!(status(&out), 200);
+        assert_eq!(
+            got_whole(&out, ALICE, "ca"),
+            vec![DsMessage::Accepted { epoch: 1 }]
+        );
+        let to_bob = sends_to(&out, BOB);
+        assert!(to_bob.len() > 1 && to_bob.iter().all(|m| m.body.len() <= MAX_DS_MESSAGE));
+        assert_eq!(
+            got_whole(&out, BOB, "cb"),
+            vec![DsMessage::Welcome { welcome }]
+        );
+        // A broken part, and content in parts: refused.
+        let mut lone = vec![PART_KIND];
+        lone.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 1, 1]);
+        assert_eq!(status(&ds_raw(&mut e, ALICE, "ea", "ca", &ta, lone)), 400);
+        let content = DsMessage::Application {
+            epoch: 1,
+            to: vec![],
+            message: vec![7; MAX_DS_MESSAGE],
+        };
+        let parts = content.encode_parts(6).unwrap();
+        let (last, first) = parts.split_last().unwrap();
+        for p in first {
+            assert_eq!(
+                status(&ds_raw(&mut e, ALICE, "ea", "ca", &ta, p.clone())),
+                200
+            );
+        }
+        let out = ds_raw(&mut e, ALICE, "ea", "ca", &ta, last.clone());
+        assert_eq!(status(&out), 400);
+        assert!(got(&out, BOB, "cb").is_empty());
+    }
+
     /// Off without credentials at the node; on, the first member creates the group, a second
     /// is added by the committer and welcomed, a hostile message and another endpoint's
     /// commit are refused, and whoever leaves the focus is removed from the group.

@@ -291,6 +291,6 @@ mod tests {
 
     #[test]
     fn the_version_comes_from_the_package() {
-        assert_eq!(VERSION, "0.1.0");
+        assert_eq!(VERSION, "0.1.1");
     }
 }
