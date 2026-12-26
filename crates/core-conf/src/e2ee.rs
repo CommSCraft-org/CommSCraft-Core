@@ -110,6 +110,43 @@ pub(crate) struct Group {
     content: BTreeMap<String, Allowance>,
     /// Messages coming in parts, by member (SRV-SR-62).
     parts: BTreeMap<String, Assembler>,
+    /// The ID of the next message the service sends in parts.
+    next_part: u64,
+}
+
+impl Group {
+    /// One INFO's body from `aor` at endpoint `epid`: the message, `None` while its parts
+    /// come, or the status that refuses it. SRV-SR-62: parts only from the member's own
+    /// endpoint (a join is never in parts), put together within the client library's bounds,
+    /// and never content – it fits one message padded, and in parts it would pass the
+    /// allowance (SRV-SR-61).
+    fn message(
+        &mut self,
+        aor: &str,
+        epid: &str,
+        body: &[u8],
+    ) -> Result<Option<DsMessage>, (u16, &'static str)> {
+        if body.first() != Some(&PART_KIND) {
+            return DsMessage::decode(body)
+                .map(Some)
+                .map_err(|_| (400, "Bad Request"));
+        }
+        if self.endpoints.get(aor).map(String::as_str) != Some(epid) {
+            return Err((403, "Forbidden"));
+        }
+        let parts = match self.parts.get_mut(aor) {
+            Some(a) => a,
+            None => self.parts.entry(aor.to_owned()).or_default(),
+        };
+        match parts.receive(body) {
+            Ok(Some(m)) if !matches!(m, DsMessage::Application { .. }) => Ok(Some(m)),
+            Ok(None) => Ok(None),
+            Ok(Some(_)) | Err(_) => {
+                self.parts.remove(aor);
+                Err((400, "Bad Request"))
+            }
+        }
+    }
 }
 
 /// The request carries a delivery-service message.
@@ -149,32 +186,10 @@ impl Conferencing {
         }
         let aor = who.aor.to_ascii_lowercase();
         let group = self.groups.entry(k.clone()).or_default();
-        // SRV-SR-62: a message in parts only from the member's endpoint (a join is never in
-        // parts), put together within the client library's bounds; nothing goes on before it
-        // is whole.
-        let message = if msg.body.first() == Some(&PART_KIND) {
-            if group.endpoints.get(&aor).map(String::as_str) != Some(who.epid) {
-                return vec![Out::Reply(reply(msg, 403, "Forbidden", None))];
-            }
-            match group
-                .parts
-                .entry(aor.clone())
-                .or_default()
-                .receive(&msg.body)
-            {
-                Ok(Some(m)) if !matches!(m, DsMessage::Application { .. }) => m,
-                Ok(None) => return vec![Out::Reply(reply(msg, 200, "OK", None))],
-                // Content fits one message (padded); in parts it would pass the allowance.
-                Ok(Some(_)) | Err(_) => {
-                    group.parts.remove(&aor);
-                    return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
-                }
-            }
-        } else {
-            match DsMessage::decode(&msg.body) {
-                Ok(m) => m,
-                Err(_) => return vec![Out::Reply(reply(msg, 400, "Bad Request", None))],
-            }
+        let message = match group.message(&aor, who.epid, &msg.body) {
+            Ok(Some(m)) => m,
+            Ok(None) => return vec![Out::Reply(reply(msg, 200, "OK", None))],
+            Err((code, why)) => return vec![Out::Reply(reply(msg, code, why, None))],
         };
         let mut outs = Vec::new();
         // Another endpoint of the user joins: the first one leaves the group.
@@ -259,7 +274,7 @@ impl Conferencing {
 
     /// Delivery-service messages by INFO in the receivers' focus dialogs.
     fn ds_send(&mut self, k: &Key, outs: Vec<ds::Out>, rng: &mut dyn Random) -> Vec<Out> {
-        let Some(group) = self.groups.get(k) else {
+        let Some(group) = self.groups.get_mut(k) else {
             return Vec::new();
         };
         let Some(c) = self.conferences.get_mut(k) else {
@@ -272,8 +287,8 @@ impl Conferencing {
                 continue;
             };
             // SRV-SR-62: a welcome above one SIP message goes in parts, one INFO each.
-            let id = u64::from(rng.next_u32()) << 32 | u64::from(rng.next_u32());
-            let Some(bodies) = o.message.encode_parts(id) else {
+            group.next_part = group.next_part.wrapping_add(1);
+            let Some(bodies) = o.message.encode_parts(group.next_part) else {
                 continue;
             };
             let Some((aor, m)) = c

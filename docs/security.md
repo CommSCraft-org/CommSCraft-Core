@@ -999,7 +999,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     the whole message goes on, under the same rules as one in a single INFO. Content in parts
     is refused (400) and what was begun dropped, as is a broken part. What a member began goes
     when it leaves the focus. A welcome above one SIP message goes to its receiver in parts,
-    one INFO each, under a random ID.
+    one INFO each, under the group's next ID.
   - Bounds: at most 4 MiB begun per member and group, 100 members, 128 URIs a message.
   - Frameworks: see "Delivery-service messages in parts against the security frameworks"; the
     client's side is its SR-108.
