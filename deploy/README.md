@@ -380,7 +380,7 @@ SQLite). Ports inside are >= 1024: SIP 5061, cluster 5070, web services 8443, ad
 health 8444. Logs and audit events are JSON lines on stdout (hash-chained), ready for the
 platform's log collection.
 
-**Scanning.** Save the image (`docker save commscraft-core:0.1.0 -o image.tar`) and scan
+**Scanning.** Save the image (`docker save commscraft-core:0.1.1 -o image.tar`) and scan
 the archive, e.g. `grype docker-archive:image.tar` and `trivy image --input image.tar`; both
 see the Red Hat packages and the Rust dependencies of the two programs. `syft
 docker-archive:image.tar -o cyclonedx-json=sbom.cdx.json -o spdx-json=sbom.spdx.json` writes

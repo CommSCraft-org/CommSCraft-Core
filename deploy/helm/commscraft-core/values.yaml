@@ -1,7 +1,7 @@
 # CommSCraft Core on Kubernetes and OpenShift (restricted-v2 without extra rights).
 image:
   repository: registry.example.org/commscraft/commscraft-core
-  tag: "0.1.0"
+  tag: "0.1.1"
   # Prefer a digest in production: digest: "sha256:…"
   digest: ""
   pullPolicy: IfNotPresent

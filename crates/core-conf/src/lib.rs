@@ -2221,6 +2221,9 @@ impl Conferencing {
         // Groups of conferences that ended.
         let conferences = &self.conferences;
         self.groups.retain(|k, _| conferences.contains_key(k));
+        for g in self.groups.values_mut() {
+            g.expire_parts(now);
+        }
         // Deliveries past their deadline: the rest counts as 408.
         let late: Vec<u64> = self
             .deliveries

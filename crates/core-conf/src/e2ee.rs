@@ -21,7 +21,7 @@
 use crate::{in_dialog_request, random_hex, reply, Conferencing, Key, Out, Requester, BRANCH};
 use commscraft_core_auth::Random;
 use commscraft_e2ee::ds::{self, Ds};
-use commscraft_e2ee::wire::{DsMessage, DS_TYPE, MAX_DS_MESSAGE};
+use commscraft_e2ee::wire::{Assembler, DsMessage, DS_TYPE, MAX_DS_MESSAGE, PART_KIND};
 use commscraft_sip_msg::Message;
 use std::collections::BTreeMap;
 
@@ -36,6 +36,17 @@ pub const CONTENT_BURST: u64 = 2 * SNAPSHOT_PARTS * MAX_DS_MESSAGE as u64;
 /// Content messages one member may send a second, on average, and at once.
 pub const CONTENT_MESSAGES: u64 = 40;
 pub const CONTENT_BURST_MESSAGES: u64 = 400;
+
+/// The largest KeyPackage of a join: the client's post-quantum one is about 23 KB.
+pub const MAX_KEY_PACKAGE: usize = 32 * 1024;
+/// A commit's and a welcome's size beyond what their members bring: the update path, the
+/// group's context and extensions.
+const COMMIT_BASE: usize = 64 * 1024;
+/// A welcome's size per member of the group after it (its ratchet tree; the client measures
+/// about 17 KB with the post-quantum suite).
+const WELCOME_PER_MEMBER: usize = 24 * 1024;
+/// Seconds a commit sent in parts may take to come whole.
+pub const PART_TIME: u64 = 60;
 
 /// One token bucket: `level` tokens, `rate` more a second up to `burst`.
 #[derive(Debug, Clone, Copy)]
@@ -108,6 +119,89 @@ pub(crate) struct Group {
     endpoints: BTreeMap<String, String>,
     /// Content allowances by member.
     content: BTreeMap<String, Allowance>,
+    /// The commit the committer sends in parts: who, since when (SRV-SR-62).
+    parts: Option<(String, u64, Assembler)>,
+    /// The ID of the next message the service sends in parts.
+    next_part: u64,
+}
+
+impl Group {
+    /// One INFO's body from `aor` at endpoint `epid`: the message, `None` while its parts
+    /// come, or the status that refuses it. SRV-SR-62: parts only from the member's own
+    /// endpoint (a join is never in parts), put together within the client library's bounds,
+    /// and never content – it fits one message padded, and in parts it would pass the
+    /// allowance (SRV-SR-61).
+    fn message(
+        &mut self,
+        aor: &str,
+        epid: &str,
+        body: &[u8],
+        now: u64,
+    ) -> Result<Option<DsMessage>, (u16, &'static str)> {
+        const BAD: (u16, &str) = (400, "Bad Request");
+        let message = if body.first() == Some(&PART_KIND) {
+            // Only the committer's commit needs parts (its welcome); only its own endpoint
+            // sends them, and what it began goes after PART_TIME.
+            if self.ds.committer() != Some(aor)
+                || self.endpoints.get(aor).map(String::as_str) != Some(epid)
+            {
+                return Err((403, "Forbidden"));
+            }
+            let fresh = matches!(&self.parts, Some((a, at, _))
+                if a == aor && now.saturating_sub(*at) <= PART_TIME);
+            if !fresh {
+                self.parts = Some((aor.to_owned(), now, Assembler::default()));
+            }
+            let Some((_, _, parts)) = self.parts.as_mut() else {
+                return Err(BAD);
+            };
+            match parts.receive(body) {
+                Ok(None) => return Ok(None),
+                Ok(Some(m @ DsMessage::Commit { .. })) => {
+                    self.parts = None;
+                    m
+                }
+                Ok(Some(_)) | Err(_) => {
+                    self.parts = None;
+                    return Err(BAD);
+                }
+            }
+        } else {
+            DsMessage::decode(body).map_err(|_| BAD)?
+        };
+        // Within what the group's members justify, so a member cannot make the service send
+        // many times more than an honest one would (each welcome and commit goes to many).
+        let fits = match &message {
+            DsMessage::Join { key_package } => key_package.len() <= MAX_KEY_PACKAGE,
+            DsMessage::Commit {
+                commit,
+                added,
+                welcome,
+                ..
+            } => {
+                let after = self.ds.members().len().saturating_add(added.len());
+                added.len() <= commscraft_e2ee::engine::MAX_COMMIT_ADDS
+                    && commit.len() <= COMMIT_BASE + added.len() * MAX_KEY_PACKAGE
+                    && welcome.len() <= COMMIT_BASE + after * WELCOME_PER_MEMBER
+            }
+            _ => true,
+        };
+        if !fits {
+            return Err((413, "Request Entity Too Large"));
+        }
+        Ok(Some(message))
+    }
+
+    /// What the committer began in parts and left for longer than [`PART_TIME`] goes.
+    pub(crate) fn expire_parts(&mut self, now: u64) {
+        if self
+            .parts
+            .as_ref()
+            .is_some_and(|(_, at, _)| now.saturating_sub(*at) > PART_TIME)
+        {
+            self.parts = None;
+        }
+    }
 }
 
 /// The request carries a delivery-service message.
@@ -145,11 +239,13 @@ impl Conferencing {
                 None,
             ))];
         }
-        let Ok(message) = DsMessage::decode(&msg.body) else {
-            return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
-        };
         let aor = who.aor.to_ascii_lowercase();
         let group = self.groups.entry(k.clone()).or_default();
+        let message = match group.message(&aor, who.epid, &msg.body, now) {
+            Ok(Some(m)) => m,
+            Ok(None) => return vec![Out::Reply(reply(msg, 200, "OK", None))],
+            Err((code, why)) => return vec![Out::Reply(reply(msg, code, why, None))],
+        };
         let mut outs = Vec::new();
         // Another endpoint of the user joins: the first one leaves the group.
         if matches!(message, DsMessage::Join { .. })
@@ -232,7 +328,7 @@ impl Conferencing {
 
     /// Delivery-service messages by INFO in the receivers' focus dialogs.
     fn ds_send(&mut self, k: &Key, outs: Vec<ds::Out>, rng: &mut dyn Random) -> Vec<Out> {
-        let Some(group) = self.groups.get(k) else {
+        let Some(group) = self.groups.get_mut(k) else {
             return Vec::new();
         };
         let Some(c) = self.conferences.get_mut(k) else {
@@ -244,10 +340,11 @@ impl Conferencing {
             let Some(epid) = group.endpoints.get(&o.to) else {
                 continue;
             };
-            let body = o.message.encode();
-            if body.len() > MAX_DS_MESSAGE {
+            // SRV-SR-62: a welcome above one SIP message goes in parts, one INFO each.
+            group.next_part = group.next_part.wrapping_add(1);
+            let Some(bodies) = o.message.encode_parts(group.next_part) else {
                 continue;
-            }
+            };
             let Some((aor, m)) = c
                 .members
                 .iter_mut()
@@ -258,16 +355,18 @@ impl Conferencing {
             let Some(ep) = m.focus.iter_mut().find(|f| &f.epid == epid) else {
                 continue;
             };
-            ep.dlg.cseq = ep.dlg.cseq.saturating_add(1);
-            let branch = format!("{BRANCH}{}", random_hex(rng));
-            let mut f = in_dialog_request(&self.cfg, "INFO", &focus, &ep.dlg, &branch);
-            f.push_header("Content-Type", DS_TYPE);
-            f.body = body;
-            sent.push(Out::Send {
-                aor: aor.clone(),
-                epid: ep.epid.clone(),
-                msg: f,
-            });
+            for body in bodies {
+                ep.dlg.cseq = ep.dlg.cseq.saturating_add(1);
+                let branch = format!("{BRANCH}{}", random_hex(rng));
+                let mut f = in_dialog_request(&self.cfg, "INFO", &focus, &ep.dlg, &branch);
+                f.push_header("Content-Type", DS_TYPE);
+                f.body = body;
+                sent.push(Out::Send {
+                    aor: aor.clone(),
+                    epid: ep.epid.clone(),
+                    msg: f,
+                });
+            }
         }
         sent
     }
