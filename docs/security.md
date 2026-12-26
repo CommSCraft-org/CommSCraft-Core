@@ -569,6 +569,30 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - a GitHub build provenance attestation covers all files;
     - a tag publishes them as a GitHub release.
     - Verification steps: `SECURITY.md`.
+  - **Native packages** (`packages` workflow: pull requests that touch the lock file, the
+    units or the packaging, and tags):
+    - DEB for Debian 12/13 and Ubuntu 24.04/26.04, RPM for RHEL 9/10 and compatible and for
+      SLES 15 SP6/16, each built in its own distribution's container (glibc, Kerberos of that
+      distribution; SQLite built in, 3.55, as the distributions' own are older than the
+      store needs), the Rust dependencies embedded with `cargo auditable` so that scanners
+      of installed systems see them;
+    - each package installed, updated (every maintainer script run again) and removed on a
+      fresh system of its target (also Red Hat UBI and SUSE BCI): the programs run and every
+      library they link resolves there, the system user has no login shell,
+      `/etc/commscraft-core` is 0750 root:commscraft, the units pass `systemd-analyze
+      verify`, an update keeps the operator's configuration and removal leaves it, and
+      removal disables enabled further nodes as well;
+    - the package never writes a configuration, a key or a keytab, neither enables nor
+      starts the service, and migrates no database (the program does at its start);
+    - the unit template for further nodes holds no capability (an edge on port 443 adds it in
+      a drop-in, which outlives updates);
+    - on tags every package and `SHA256SUMS-packages` are signed with Sigstore keyless
+      signing and verified in the same run, covered by a build provenance attestation and
+      added to the tag's release;
+    - open: OpenPGP signatures that rpm, dnf, zypper and apt check themselves (a repository
+      key of the owner); until then the Sigstore signature is checked before installing
+      (`SECURITY.md`), and a host that requires signed local packages
+      (`localpkg_gpgcheck=1`) has to accept the verified file explicitly.
   - **Fuzzing** (`fuzz` workflow):
     - every target nightly for 5 minutes, with the corpus kept;
     - 30 seconds each on pull requests that touch the crates;
@@ -586,7 +610,9 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
         TEST.3.1.8 (Analyse der Zusammensetzung), TEST.3.1.9 (Fuzzing), BES.5.10.3.1
         (Schwachstellenmeldeprozess);
       - NIST SP 800-53 SC-7 (boundary protection), SR-3/SR-4 (supply chain controls,
-        provenance), SA-11 (developer testing), RA-5 (vulnerability scanning);
+        provenance), SA-11 (developer testing), RA-5 (vulnerability scanning), CM-14 (signed
+        components), SI-7 (software integrity), CM-7 (least functionality: the node template
+        without capability);
       - NIST SP 800-218 (SSDF) PS.2, PS.3, PW.8, RV.1.
     - inference: IEC 62443-4-1 (SM, SVV and DM practices; the text is not at hand); CIS
       Controls v8.1 IG3 2, 7, 13, 16; NIS2 Art. 21 (2)(d)(e); EU Cyber Resilience Act Annex I

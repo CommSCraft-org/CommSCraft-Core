@@ -9,7 +9,26 @@ Files in this folder:
 | `krb5.conf.example` | Kerberos with AES enctypes only (`docs/bsi/krypto-abgleich.md`) |
 | `check-tls.sh` | live check of the TLS profile (SRV-SR-01) |
 
-## Steps
+## Packages
+
+DEB and RPM packages for Debian 12/13, Ubuntu 24.04/26.04, RHEL 9/10 and compatible (Rocky,
+Alma) and SLES 15 SP6/16 are built per distribution by the `packages` workflow
+(`packaging/linux/`). A package installs the two programs to `/usr/bin`, both units to
+`/usr/lib/systemd/system` (`commscraft-core@.service` for a further node on the same host – media,
+relay or edge – with `/etc/commscraft-core/INSTANCE.toml`, state in
+`/var/lib/commscraft-core/INSTANCE` and the same hardening), creates the system user `commscraft` (sysusers.d) and
+`/etc/commscraft-core` 0750 root:commscraft (tmpfiles.d), and puts this README and the
+examples in `/usr/share/doc/commscraft-core`. It writes no configuration, key or keytab and
+neither enables nor starts the service: follow steps 2–5 and 7 below, then
+`systemctl enable --now commscraft-core`. An update restarts a running service (the program
+migrates the database at its start); removal stops it and keeps `/etc/commscraft-core` and
+`/var/lib/commscraft-core`. Releases carry the packages with Sigstore signatures and build
+provenance; verify a package before installing it (`SECURITY.md`). The node template has no
+capability; an edge on port 443 adds `CAP_NET_BIND_SERVICE` in a drop-in
+(`systemctl edit commscraft-core@NAME`: `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and
+`AmbientCapabilities=CAP_NET_BIND_SERVICE`).
+
+## Steps (manual installation)
 
 1. User and folders: system user and group `commscraft`; `/etc/commscraft-core` (0750 root:commscraft).
 2. Certificate: ECDSA P-384 (or RSA 3072+) key, `serverAuth`, SAN = `fqdn`; key 0600 owned by
@@ -20,7 +39,8 @@ Files in this folder:
 4. DNS: `_sipinternaltls._tcp.<domain>` SRV → `<fqdn>:5061` (the client's discovery); with
    `[autodiscover]` also `lyncdiscoverinternal.<domain>` (and `lyncdiscover.<domain>`) → the
    server; the certificate then names these hosts too (SAN).
-5. Store: SQLite (the system library; use SQLite 3.54.0 or later, CVE-2026-119375) in `/var/lib/commscraft-core` (the unit's state directory) or PostgreSQL
+5. Store: SQLite (built into the program, 3.55; the distributions' own are older than the 3.54
+   the store needs, CVE-2026-119375) in `/var/lib/commscraft-core` (the unit's state directory) or PostgreSQL
    (a Unix socket, or TCP with TLS and `ca`). The schema is created and migrated at start.
    Over TCP the server signs in with a client certificate (`certificate`, `private_key`;
    pg_hba `hostssl commscraft commscraft <net> cert`, certificate CN = database user); on a
@@ -43,7 +63,7 @@ Files in this folder:
    no acknowledged write lost in any case. Without `use_pg_rewind` a primary cut off while it
    still wrote WAL cannot follow the new timeline and needs `patronictl reinit`; with
    pg_rewind give it a rewind role with its own client certificate.
-6. Install the binary to `/usr/local/bin`, the unit to `/etc/systemd/system`, then
+6. Install the binary to `/usr/local/bin`, the unit to `/etc/systemd/system` (packages: done), then
    `systemctl enable --now commscraft-core`.
 7. Check: `check-tls.sh <fqdn> <ca.pem>`; sign in with the CommSCraft Connect client using Kerberos.
 
@@ -350,7 +370,7 @@ that, issue the new node certificates and finally drop the old CA (one more roll
 **Image.** `tools/image.sh [tag]` (as root, docker or podman) builds
 `deploy/container/Containerfile` from the committed sources of the server and the client
 (git archives, never working trees). Base: Red Hat UBI 10 micro, pinned by digest; the
-runtime holds the two programs, CA certificates, `krb5-libs` and `sqlite-libs` (Red Hat
+runtime holds the two programs (SQLite built in), CA certificates and `krb5-libs` (Red Hat
 packages with their RPM database, so scanners such as Trivy, Grype or Clair see them), no
 shell and no package manager. The programs are built with `cargo auditable`: their Rust
 dependencies are embedded and found by the same scanners. The image runs as any UID in group

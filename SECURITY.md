@@ -55,4 +55,16 @@ cosign verify-blob --bundle FILE.sigstore.json \
 gh attestation verify FILE --repo CommSCraft-org/CommSCraft-Core
 ```
 
+The DEB and RPM packages are built by the `packages` workflow, each in its own distribution's
+container, and signed and attested by that workflow. Verify a package before installing it
+(the packages carry no OpenPGP signature yet):
+
+```
+cosign verify-blob --bundle PACKAGE.sigstore.json \
+  --certificate-identity https://github.com/CommSCraft-org/CommSCraft-Core/.github/workflows/packages.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com PACKAGE
+gh attestation verify PACKAGE --repo CommSCraft-org/CommSCraft-Core \
+  --signer-workflow CommSCraft-org/CommSCraft-Core/.github/workflows/packages.yml
+```
+
 How the server is built to be secure is described in [`docs/security.md`](docs/security.md).
