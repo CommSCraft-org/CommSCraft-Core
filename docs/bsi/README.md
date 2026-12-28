@@ -43,6 +43,12 @@ Product and shared Kompendium requirements by level: B 37, S 36, H 22.
 
 ## Notes
 
+- Every `product` requirement carries its measure (2026-12-28; the development and web
+  application requirements of CON.8 and CON.10 with the rules they rest on). The operator's
+  settings for the main `shared` and operator requirements are in the
+  [hardening guide](../operations/hardening.md) and the
+  [operations handbooks](../operations/README.md).
+
 - The mapping to Grundschutz++ is BSI's own draft (`status: draft`); most APP.5.4 requirements
   are not mapped there yet ("teilweise unzugeordnet"), so both catalogues are kept side by side.
 - BSI-Standard 300-1 (method for Grundschutz++) is not yet in the local library.

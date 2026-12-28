@@ -46,42 +46,42 @@ CON.3.A6	S	Entwicklung eines Datensicherungskonzepts	operator	-
 CON.3.A7	S	Beschaffung eines geeigneten Datensicherungssystems	operator	-		
 CON.3.A9	S	Voraussetzungen für die Online-Datensicherung	operator	-		
 CON.3.A13	H	Einsatz kryptografischer Verfahren bei der Datensicherung	operator	-		
-CON.8.A2	B	Auswahl eines Vorgehensmodells	product	P6		DEV.1.1
-CON.8.A3	B	Auswahl einer Entwicklungsumgebung	product	P6		
-CON.8.A5	B	Sicheres Systemdesign	product	P6		DEV.2.1,DEV.3.4
-CON.8.A6	B	Verwendung von externen Bibliotheken aus vertrauenswürdigen Quellen	product	P6		DEV.4.2,DEV.4.4
-CON.8.A7	B	Durchführung von entwicklungsbegleitenden Software-Tests	product	P6		ARCH.2.2.8,ARCH.7.3,TEST.3.1.10,TEST.3.1.4,TEST.3.1.5,TEST.3.1.7,TEST.3.1.9,TEST.4.1.2
-CON.8.A8	B	Bereitstellung von Patches, Updates und Änderungen	product	P6		DET.5.10
-CON.8.A10	B	Versionsverwaltung des Quellcodes	product	P6		DEV.4.10,TEST.2.1
-CON.8.A20	B	Überprüfung von externen Komponenten	product	P6		DEV.4.4
-CON.8.A1	S	Definition von Rollen und Zuständigkeiten	product	P6		
-CON.8.A11	S	Erstellung einer Richtlinie für die Software-Entwicklung	product	P6		
-CON.8.A12	S	Ausführliche Dokumentation	product	P6		ARCH.1.1.1,DEV.2.2,DEV.4.3
-CON.8.A14	S	Schulung des Entwicklungsteams zur Informationssicherheit	product	P6		
-CON.8.A16	S	Geeignete Steuerung der Software-Entwicklung	product	P6		
-CON.8.A21	S	Bedrohungsmodellierung	product	P6		DET.5.8,DEV.2.1
-CON.8.A22	S	Sicherer Software-Entwurf	product	P6		DEV.2.1,DEV.2.2
-CON.8.A17	H	Auswahl vertrauenswürdiger Entwicklungswerkzeuge	product	P6		
-CON.8.A18	H	Regelmäßige Sicherheitsaudits für die Entwicklungsumgebung	product	P6		
-CON.8.A19	H	Regelmäßige Integritätsprüfung der Entwicklungsumgebung	product	P6		
-CON.10.A1	B	Authentisierung bei Webanwendungen	product	P6		KONF.11.1
-CON.10.A2	B	Zugriffskontrolle bei Webanwendungen	product	P6		
-CON.10.A3	B	Sicheres Session-Management	product	P6		
-CON.10.A4	B	Kontrolliertes Einbinden von Inhalten bei Webanwendungen	product	P6		
-CON.10.A5	B	Upload-Funktionen	product	P6		
-CON.10.A6	B	Schutz vor unerlaubter automatisierter Nutzung von Webanwendungen	product	P6		DET.4.6
-CON.10.A7	B	Schutz vertraulicher Daten	product	P6		ASST.4.2
-CON.10.A8	B	Umfassende Eingabevalidierung und Ausgabekodierung	product	P6		DEV.2.6.1,DEV.2.6.2,KONF.12.1.7
-CON.10.A9	B	Schutz vor SQL-Injection	product	P6		
-CON.10.A10	B	Restriktive Herausgabe sicherheitsrelevanter Informationen	product	P6		
-CON.10.A11	S	Softwarearchitektur einer Webanwendung	product	P6		DEV.2.2,TEST.2.2.3
-CON.10.A12	S	Verifikation essenzieller Änderungen	product	P6		
-CON.10.A13	S	Fehlerbehandlung	product	P6		DET.3.1.3
-CON.10.A14	S	Sichere HTTP-Konfiguration bei Webanwendungen	product	P6		
-CON.10.A15	S	Verhinderung von Cross-Site-Request-Forgery	product	P6		
-CON.10.A16	S	Mehr-Faktor-Authentisierung	product	P6		
-CON.10.A17	H	Verhinderung der Blockade von Ressourcen	product	P6		ARCH.9.5
-CON.10.A18	H	Kryptografische Absicherung vertraulicher Daten	product	P6		
+CON.8.A2	B	Auswahl eines Vorgehensmodells	product	P6	Iterativ in Phasen (P0…P8) mit Pull-Requests, Review vor jedem Merge und CI als Abnahme	DEV.1.1
+CON.8.A3	B	Auswahl einer Entwicklungsumgebung	product	P6	Rust und cargo; Pakete mit fester Toolchain (1.100.1, rustup geprüft), Image mit dem Rust der per Digest gepinnten Basis; Build aus Git-Archiven	
+CON.8.A5	B	Sicheres Systemdesign	product	P6	Sans-I/O-Zustandsmaschinen, Grenzen für alle Eingaben, fail closed (SRV-SR-05/06), Rollen getrennt (SRV-SR-29)	DEV.2.1,DEV.3.4
+CON.8.A6	B	Verwendung von externen Bibliotheken aus vertrauenswürdigen Quellen	product	P6	Abhängigkeiten in Cargo.lock gepinnt, cargo deny (Lizenzen, Advisories, Quellen), SBOM je Release (SRV-SR-15)	DEV.4.2,DEV.4.4
+CON.8.A7	B	Durchführung von entwicklungsbegleitenden Software-Tests	product	P6	Unit-, Integrations- und Fuzz-Tests je Regel (docs/security-tests.md), Paket- und MAC-Tests in VMs	ARCH.2.2.8,ARCH.7.3,TEST.3.1.10,TEST.3.1.4,TEST.3.1.5,TEST.3.1.7,TEST.3.1.9,TEST.4.1.2
+CON.8.A8	B	Bereitstellung von Patches, Updates und Änderungen	product	P6	Signierte Releases mit Sigstore und Herkunftsnachweis; Fehlerbehebung nur auf main und neuestem Release (SECURITY.md)	DET.5.10
+CON.8.A10	B	Versionsverwaltung des Quellcodes	product	P6	Git, signierte Commits, Pull-Requests, Squash-Merge, geschützter main-Zweig	DEV.4.10,TEST.2.1
+CON.8.A20	B	Überprüfung von externen Komponenten	product	P6	cargo deny, Advisories, SBOM; Container-Basis per Digest gepinnt und gescannt (SRV-SR-15/48)	DEV.4.4
+CON.8.A1	S	Definition von Rollen und Zuständigkeiten	product	P6	Ein verantwortlicher Eigentümer; Entwicklung, Review und Freigabe über Pull-Requests; Sicherheitsverantwortung je Regel SRV-SR	
+CON.8.A11	S	Erstellung einer Richtlinie für die Software-Entwicklung	product	P6	Verbindliche Entwicklungsregeln in CLAUDE.md/AGENTS.md (Belegpflicht, Clean Room, keine Panics, Kryptografie)	
+CON.8.A12	S	Ausführliche Dokumentation	product	P6	Architektur (docs/architecture), Bedrohungsmodell und Regeln (docs/security.md), Betrieb (docs/operations, deploy/README.md)	ARCH.1.1.1,DEV.2.2,DEV.4.3
+CON.8.A14	S	Schulung des Entwicklungsteams zur Informationssicherheit	product	P6	Herstellerseitig: Regeln und Belege im Repository; Schulung der Betreiber über docs/operations	
+CON.8.A16	S	Geeignete Steuerung der Software-Entwicklung	product	P6	Phasenplan, Review vor Merge, Qualitätstore (fmt, clippy, Tests, deny, Fuzz) als Abnahme je Änderung	
+CON.8.A21	S	Bedrohungsmodellierung	product	P6	Bedrohungsmodell A1…A8 in docs/security.md, je Regel Bedrohung, Technik, Grenzen	DET.5.8,DEV.2.1
+CON.8.A22	S	Sicherer Software-Entwurf	product	P6	Regeln SRV-SR-nn mit Tests; Abgleich je Schritt mit BSI, NIST SP 800-53 High, ENS Alta, IEC 62443	DEV.2.1,DEV.2.2
+CON.8.A17	H	Auswahl vertrauenswürdiger Entwicklungswerkzeuge	product	P6	Werkzeuge mit festen Versionen (Paket-Toolchain, cargo-deny), Helm mit Prüfsumme; nur GitHub-gehostete Runner	
+CON.8.A18	H	Regelmäßige Sicherheitsaudits für die Entwicklungsumgebung	product	P6	CodeQL (Standardeinrichtung), cargo deny und Advisories in CI; Audit-Issues vor neuen Funktionen	
+CON.8.A19	H	Regelmäßige Integritätsprüfung der Entwicklungsumgebung	product	P6	Releases aus Git-Archiven gebaut, signiert und attestiert; Prüfsummen und Sigstore-Prüfung vor Installation	
+CON.10.A1	B	Authentisierung bei Webanwendungen	product	P6	Zentrale Authentisierung: Kerberos (AES), TLS-DSK, OIDC mit DPoP (SRV-SR-02/18/31/43); Begrenzung fehlgeschlagener Versuche (SRV-SR-07)	KONF.11.1
+CON.10.A2	B	Zugriffskontrolle bei Webanwendungen	product	P6	Jede Anfrage gegen die Identität der Sicherheitsassoziation und Objektrechte geprüft (SRV-SR-03/08/39); Admin nach Rolle (SRV-SR-11)	
+CON.10.A3	B	Sicheres Session-Management	product	P6	Sicherheitsassoziationen und Tokens zufällig, befristet, an TLS gebunden (SRV-SR-04/31/47); Abmeldung beendet sie; Widerruf SRV-SR-34	
+CON.10.A4	B	Kontrolliertes Einbinden von Inhalten bei Webanwendungen	product	P6	Autodiscover nur URLs der eigenen SIP-Domänen (SRV-SR-17); keine Weiterleitung auf fremde Ziele	
+CON.10.A5	B	Upload-Funktionen	product	P6	Keine Upload-Funktion für Dateien; Anhänge nicht serverseitig gespeichert	
+CON.10.A6	B	Schutz vor unerlaubter automatisierter Nutzung von Webanwendungen	product	P6	Begrenzungen je Verbindung, Konto und Quelle, Lastabwurf, Fristen (SRV-SR-07/41)	DET.4.6
+CON.10.A7	B	Schutz vertraulicher Daten	product	P6	Zugangsdaten nur über TLS, keine Kennwörter gespeichert (Kerberos/Zertifikat), Cache-Control no-store/private, Geheimnisse verschlüsselt (SRV-SR-16)	ASST.4.2
+CON.10.A8	B	Umfassende Eingabevalidierung und Ausgabekodierung	product	P6	Alle Parser begrenzt, geprüfte Arithmetik, fail closed, Fuzzing (SRV-SR-05); XML ohne externe Entitäten	DEV.2.6.1,DEV.2.6.2,KONF.12.1.7
+CON.10.A9	B	Schutz vor SQL-Injection	product	P6	Nur vorbereitete Anweisungen mit gebundenen Parametern (SQLite, PostgreSQL)	
+CON.10.A10	B	Restriktive Herausgabe sicherheitsrelevanter Informationen	product	P6	Fehlerantworten ohne interne Details; Admin-API nur über mTLS (SRV-SR-11)	
+CON.10.A11	S	Softwarearchitektur einer Webanwendung	product	P6	Architektur mit Komponenten, Abhängigkeiten und Kryptografie in docs/architecture und docs/bsi/krypto-abgleich.md	DEV.2.2,TEST.2.2.3
+CON.10.A12	S	Verifikation essenzieller Änderungen	product	P6	Vier-Augen-Prinzip für Benutzer-, Raum- und OIDC-Änderungen (SRV-SR-44), Bestätigung erst nach Commit (SRV-SR-38)	
+CON.10.A13	S	Fehlerbehandlung	product	P6	Fehler beenden nur die betroffene Anfrage, keine Panics (SRV-SR-06), fail closed; Fehler im Audit-Log	DET.3.1.3
+CON.10.A14	S	Sichere HTTP-Konfiguration bei Webanwendungen	product	P6	Jede HTTPS-Antwort mit HSTS und nosniff; Join-Seite zusätzlich CSP default-src 'none', frame-ancestors 'none', no-store, no-referrer; keine Cookies	
+CON.10.A15	S	Verhinderung von Cross-Site-Request-Forgery	product	P6	Keine Cookie-Sitzungen: Zustandsänderungen nur mit Token/Zertifikat je Anfrage (DPoP, mTLS)	
+CON.10.A16	S	Mehr-Faktor-Authentisierung	product	P6	MFA über den Identitätsanbieter (OIDC); Kerberos je nach Verzeichnis (z. B. Smartcard); TLS-DSK ist kein zweiter Faktor	
+CON.10.A17	H	Verhinderung der Blockade von Ressourcen	product	P6	Ressourcenbudgets je Benutzer, Dialog und Quelle (SRV-SR-07/40/41); Audit-Ausfall meldet nicht bereit (SRV-SR-45), SIEM-Warteschlange begrenzt (SRV-SR-64)	ARCH.9.5
+CON.10.A18	H	Kryptografische Absicherung vertraulicher Daten	product	P6	TLS 1.3 mit PQ-Hybriden, AES-256-GCM für Ruhedaten und Medien (SRV-SR-01/16/50)	
 OPS.1.1.3.A1	B	Konzept für das Patch- und Änderungsmanagement	operator	-		DET.5.10,DET.5.10.3,TEST.2.2,TEST.3.1,TEST.4.1,TEST.4.1.3,TEST.4.3,TEST.5.1,TEST.5.4,TEST.5.5,VRB.1.2
 OPS.1.1.3.A2	B	Festlegung der Zuständigkeiten	operator	-		
 OPS.1.1.3.A3	B	Konfiguration von Autoupdate-Mechanismen	operator	-		
