@@ -1,6 +1,6 @@
 # Capacity targets (Mengengerüst)
 
-Status: P0, fixed 2026-12-15 (owner). Targets for load tests, not measurements. Derived figures
+Status: P0, fixed 2026-12-15 (owner). Targets for load tests; measured runs under "Measurements". Derived figures
 are **inference** and are replaced by measured values per node from P2 on.
 
 ## Input
@@ -40,3 +40,25 @@ are **inference** and are replaced by measured values per node from P2 on.
 Load tests run with `commscraft-loadgen` (every endpoint runs the CommSCraft Connect client's own session
 engine on its own TLS connection). Measured values are kept with the test reports; extrapolations
 beyond the simulated endpoints are marked as such.
+
+### Soak, 2 hours (2026-12-28)
+
+Kubernetes (k3s 1.37, three nodes with 2 vCPUs each), three front ends and two media nodes
+built from the 0.1.3 sources and deployed with the Helm chart in a namespace enforcing Pod Security "restricted", as
+UID 1000680000 in group 0 (SRV-SR-66); PostgreSQL 17 with Patroni on three members. 3,000
+endpoints of `commscraft-loadgen`, signed in at 20/s, each watching 10 others' presence and
+sending one IM, held for 7,200 s.
+
+| Value | Measured |
+|---|---|
+| Sign-ins | 2,990 of 3,000; the 10 refused (403) are accounts not configured on the server, by intent of the test data |
+| Sign-in latency | p50 21 ms, p95 42 ms, p99 464 ms, max 2,078 ms (during the wave of 20/s) |
+| Presence notifications | 29,845 of 29,900 expected (inference: the rest were subscriptions to the unconfigured accounts), p50 6 ms, p99 15 ms, max 27 ms |
+| IM | 2,989 of 2,990 sent delivered, p50 10 ms, p99 20 ms, max 33 ms; the one left was to an unconfigured account (INVITE 404); the 10 refused endpoints sent none |
+| Registrations lost, sessions signed in again | 0, 0 |
+| Pod restarts | 0 |
+| Memory per front end | 72–76 MiB after the wave, flat over the 2 hours (sampled every 5 min) |
+| CPU per front end, holding | 9–14 millicores |
+
+Well below the targets above (about 1,000 endpoints per front end, 20 sign-ins/s); no
+extrapolation. A run over 72 hours is still open.

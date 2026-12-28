@@ -34,7 +34,7 @@ commscraft-xml = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect",
 commscraft-qoe = { git = "https://github.com/CommSCraft-org/CommSCraft-Connect", tag = "v2.2.0" }
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 # The Rust of the image build (Red Hat UBI 10, deploy/container/Containerfile): raise it with
