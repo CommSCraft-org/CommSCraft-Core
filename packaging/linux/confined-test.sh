@@ -10,8 +10,9 @@
 #     and exchange IMs through it (the store written under the confinement), also after a
 #     restart;
 #   - no denial of the server was logged while it worked;
-#   - and the confinement holds: run in the domain or profile, the program cannot read
-#     /etc/shadow, which root may read without it.
+#   - the media relay listens on its default TURN ports (3478 UDP, 5349 TLS);
+#   - and the confinement holds: run in the domain or profile (which it enters, `--version`
+#     answers), the program cannot read a file that the file modes let anyone read.
 set -eu
 
 P=$(realpath "$1")
@@ -70,6 +71,7 @@ printf 'subjectAltName=DNS:core.example.test\nextendedKeyUsage=serverAuth\n' > "
 openssl x509 -req -in "$T/server.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial -days 2 \
     -extfile "$T/ext" -out "$T/server.pem" 2>/dev/null
 head -c 18 /dev/urandom | base64 > "$T/load.pw"
+head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$T/relay.key"
 printf 'addent -password -p sip/core.example.test@EXAMPLE.TEST -k 1 -e aes256-cts-hmac-sha384-192\n%s\nwkt %s\nq\n' \
     "$(head -c 24 /dev/urandom | base64)" "$T/server.keytab" | ktutil > /dev/null
 printf '[libdefaults]\ndefault_realm = EXAMPLE.TEST\npermitted_enctypes = aes256-cts-hmac-sha384-192\n' > "$T/krb5.conf"
@@ -86,6 +88,12 @@ sqlite = "/var/lib/commscraft-core/store.db"
 
 [health]
 listen = "127.0.0.1:8444"
+
+[relay]
+secret_file = "$E/relay.key"
+address = "192.0.2.10"
+bind = "0.0.0.0"
+tcp_port = 5349
 
 [ntlm_test_mode]
 insecure = true
@@ -106,7 +114,7 @@ done
 install -d -o commscraft -g commscraft -m 0750 "$E/tls"
 install -o commscraft -g commscraft -m 0600 "$T/server.key" "$E/tls/"
 install -o commscraft -g commscraft -m 0644 "$T/server.pem" "$E/tls/"
-install -o commscraft -g commscraft -m 0600 "$T/load.pw" "$T/server.keytab" "$E/"
+install -o commscraft -g commscraft -m 0600 "$T/load.pw" "$T/server.keytab" "$T/relay.key" "$E/"
 install -m 0644 "$T/krb5.conf" "$E/"
 install -g commscraft -m 0640 "$T/config.toml" "$E/"
 mkdir -p /run/systemd/system/commscraft-core.service.d
@@ -134,6 +142,8 @@ ready
 pid=$(systemctl show -P MainPID commscraft-core.service)
 label=$(ps -o label= -p "$pid" | sed 's/[[:space:]]*$//')
 [ "$label" = "$LABEL" ] || fail "the server runs as '$label', not '$LABEL'"
+ss -Hlun 'sport = :3478' | grep -q . || fail "the relay does not listen on UDP 3478"
+ss -Hltn 'sport = :5349' | grep -q . || fail "the relay does not listen on TCP 5349"
 load "first run"
 systemctl restart commscraft-core.service
 ready
@@ -146,16 +156,25 @@ d=$(denials)
 [ -z "$d" ] || fail "denials while the server worked:
 $d"
 
-# The confinement holds: the domain or profile may not read /etc/shadow (root may without it).
+# The confinement holds: in the domain or profile the program runs, but cannot read a file that
+# the file modes let anyone read (labelled var_t under SELinux, outside the profile's paths).
 case "$MAC" in
 selinux) run() { runcon system_u:system_r:commscraft_core_t:s0 "$@"; } ;;
 apparmor) run() { aa-exec -p commscraft-core -- "$@"; } ;;
 esac
-out=$(run /usr/bin/commscraft-core --check-config /etc/shadow 2>&1) && fail "read /etc/shadow"
+run /usr/bin/commscraft-core --version | grep -q '^commscraft-core ' || fail "cannot run in the domain or profile"
+mkdir -p /srv/confined-test
+cp "$E/config.toml" /srv/confined-test/secret.toml
+chmod 0644 /srv/confined-test/secret.toml
+[ "$MAC" != selinux ] || restorecon -R /srv/confined-test
+mark
+out=$(run /usr/bin/commscraft-core --check-config /srv/confined-test/secret.toml 2>&1) &&
+    fail "read /srv/confined-test/secret.toml"
+rm -rf /srv/confined-test
 case "$out" in
-*"ermission denied"*) ;;
+*secret.toml*"os error 13"*) ;;
 *) fail "refused for another reason: $out" ;;
 esac
 sleep 1
-[ -n "$(denials)" ] || fail "no denial logged for /etc/shadow"
+denials | grep -q secret.toml || fail "no denial logged for secret.toml"
 echo "confined test passed: $(basename "$P") as $LABEL"

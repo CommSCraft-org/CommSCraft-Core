@@ -1028,8 +1028,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
       own type), read and write `/var/lib/commscraft-core` (store, audit chain; own type,
       nothing executable), the Kerberos replay cache in the unit's private `/var/tmp`, the
       system's names, time zone, trust anchors and Kerberos configuration, the processors
-      and the cgroup's CPU quota; TCP and UDP sockets, binding SIP, HTTPS and the unreserved
-      and ephemeral ports (other ports: `commscraft_core_port_t`), connecting to LDAP,
+      and the cgroup's CPU quota; TCP and UDP sockets, binding SIP, HTTPS, TURN and the
+      unreserved and ephemeral ports (other ports: `commscraft_core_port_t`), connecting to LDAP,
       PostgreSQL (also its Unix socket), HTTPS and unreserved ports; the capability to bind
       port 443 only (the unit grants it only where it is needed).
     - Nothing else: no other files, no programs but itself (the configuration check), no

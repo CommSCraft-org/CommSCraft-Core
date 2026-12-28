@@ -111,24 +111,24 @@ RESTART='if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
     systemctl try-restart commscraft-core.service '"'commscraft-core@*.service'"' || :
 fi'
-# The confinement is in force before the service may start again (SRV-SR-63). Where the
+# The confinement is in force before the service may start again (SRV-SR-63), and leaves after
+# the service stopped, while the profile file is still there (before rpm removes it). Where the
 # system has the framework but loading fails, the package says so (the service would run
 # unconfined); systems without it (containers) skip the step. The steps are those of the
 # selinux-policy-devel RPM macros, written out: the same body serves DEB and RPM, and the policy
 # stays a dependency only where it is installed (containers without it need none).
 case "$MAC" in
 selinux)
+    # semodule loads the new policy itself where SELinux is enabled (no other tool needed).
     CONFINE='if [ -x /usr/sbin/semodule ] && [ -d /etc/selinux/targeted ]; then
-    /usr/sbin/semodule -n -s targeted -X 200 -i '"$SEMODULE"' ||
+    /usr/sbin/semodule -s targeted -X 200 -i '"$SEMODULE"' ||
         echo "commscraft-core: SELinux policy module not installed, the server runs unconfined" >&2
-    if /usr/sbin/selinuxenabled 2>/dev/null; then
-        /usr/sbin/load_policy || :
+    if [ -e /sys/fs/selinux/enforce ]; then
         /usr/sbin/restorecon -R /usr/bin/commscraft-core /etc/commscraft-core /var/lib/commscraft-core 2>/dev/null || :
     fi
 fi'
     UNCONFINE='if [ -x /usr/sbin/semodule ] && [ -d /etc/selinux/targeted ]; then
-    /usr/sbin/semodule -n -s targeted -X 200 -r commscraft_core || :
-    if /usr/sbin/selinuxenabled 2>/dev/null; then /usr/sbin/load_policy || :; fi
+    /usr/sbin/semodule -s targeted -X 200 -r commscraft_core || :
 fi'
     ;;
 apparmor)
@@ -207,7 +207,7 @@ $(if [ "$MAC" = selinux ]; then
         V=$(rpm -q --qf '%{VERSION}' selinux-policy-devel)
         echo "Requires: (selinux-policy-targeted >= $V if selinux-policy-targeted)"
         echo "Requires(post): (policycoreutils if selinux-policy-targeted)"
-        echo "Requires(postun): (policycoreutils if selinux-policy-targeted)"
+        echo "Requires(preun): (policycoreutils if selinux-policy-targeted)"
     fi)
 %global debug_package %{nil}
 %global __os_install_post %{nil}
@@ -222,10 +222,10 @@ cp -a $R/. %{buildroot}/
 $AFTER
 
 %preun
-$(when '"$1" -eq 0' "$BEFORE_REMOVE")
+$(when '"$1" -eq 0' "$BEFORE_REMOVE
+$UNCONFINE")
 
 %postun
-$(when '"$1" -eq 0' "$UNCONFINE")
 $AFTER_REMOVE
 
 %files

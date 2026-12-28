@@ -47,9 +47,10 @@ unconfined (an administrator runs it).
   (`semanage fcontext -a -t commscraft_core_etc_t '/srv/keys(/.*)?'`, then `restorecon -R`);
   AppArmor – add read rules in `/etc/apparmor.d/local/commscraft-core` and reload
   (`apparmor_parser -r /etc/apparmor.d/commscraft-core`).
-- Ports: SIP (5061), HTTPS (443, 8443) and the unreserved and ephemeral ranges need nothing;
-  another port the SELinux policy assigns to another service gets the type
-  `commscraft_core_port_t` (`semanage port -a -t commscraft_core_port_t -p tcp PORT`).
+- Ports: SIP (5061), HTTPS (443, 8443), TURN (3478, 5349) and the unreserved and ephemeral
+  ranges need nothing; another port the SELinux policy assigns to another service gets the
+  type `commscraft_core_port_t` (`semanage port -m -t commscraft_core_port_t -p tcp PORT`;
+  `-a` for a port without a type).
 - Denials: `ausearch -m AVC -c commscraft-core` or `journalctl -k | grep 'apparmor="DENIED"'`.
   Never switch the framework off for the server; send what it denied as a bug report.
 - The `packages` workflow tests both enforcing (Rocky Linux 9 and 10, Ubuntu 24.04;
