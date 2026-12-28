@@ -37,8 +37,9 @@ check the audit chain (`--verify-audit`) once the situation is stable.
 - Shows: `--verify-audit` lists `Malformed`, `Broken`, `Gap`, `AnchorMismatch`, `Truncated` or
   `MissingRun`.
 - Treat it as a possible manipulation of the log host (threat A6, SRV-SR-14/45): isolate the node,
-  keep the journal, the SIEM copy and the store's anchors, compare the copies. A `Gap` alone
-  also follows a lost state file (`audit-chain`), e.g. after a restore without it.
+  keep the journal, the SIEM copy and the store's anchors, compare the copies. A single `Gap`
+  also follows a lost state file (`audit-chain`) or a restore that put back an older one
+  (SRV-SR-65); compare it with the record of the restore.
 
 ## The SIEM's collector is away
 
@@ -80,5 +81,6 @@ check the audit chain (`--verify-audit`) once the situation is stable.
 ## Restore after a total loss
 
 Order: database (or SQLite file), `/etc/commscraft-core`, `audit-chain`; then start one node,
-check (`--check-config`, `/readyz`, sign-in, `--verify-audit`), then the others. See
-"Backup" in [`operations.md`](operations.md).
+check (`--check-config`, `/readyz`, sign-in, `--verify-audit`), then the others. Procedure for
+lost data and for a lost database cluster, with measured times: "Backup" in
+[`operations.md`](operations.md).

@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-28 (SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-28 (SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -49,7 +49,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 | T10 | Compromised node impersonates others | B2 | SR-13 |
 | T11 | Tampered audit log or configuration | B6 | SR-14 |
 | T12 | Malicious dependency | build | SR-15 |
-| T13 | Data at rest disclosed (backup, disk) | B3 | SR-16 |
+| T13 | Data at rest disclosed (backup, disk) | B3 | SR-16, SR-65 |
 | T14 | Credentials sent to wrong host via Autodiscover redirect | B1 | SR-17 |
 | T15 | User certificate for somebody else, weak or foreign keys, foreign CA in TLS-DSK | B1 | SR-02, SR-18 |
 
@@ -1097,6 +1097,37 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     unconfirmed (what `--verify-audit` recognises as repeated is twice that), a batch 64 KiB, 10 s per address for the handshake,
     10 s for a write, 2 s unconfirmed, 5 s at the end, at most 8 addresses per name.
   - Frameworks: see "SIEM forwarding against the security frameworks".
+- **SRV-SR-65** Backup and restore: practised, measured, the keys apart, a restore visible in
+  the audit chain.
+  - Threat: data lost by a mistake, a fault or an attack (ransomware, a destroyed cluster); a
+    backup that reveals what the server protects (T13); a restore that silently rolls back the
+    audit log's state; a backup that has never been restored.
+  - Technique (`docs/operations/operations.md` "Backup"):
+    - PostgreSQL with its own tools only: continuous WAL archive (`pg_receivewal` over TLS with
+      the replication role's client certificate, `sslmode=verify-full`, no password), full and
+      incremental base backups (PostgreSQL 17 `summarize_wal`, `pg_combinebackup`), checked
+      with `pg_verifybackup`, after a restore `pg_amcheck --heapallindexed`;
+    - two procedures, both practised and measured in the lab: point-in-time restore into a
+      separate instance while the cluster runs, and the loss of the whole Patroni cluster (a
+      custom bootstrap from the backup, the last partial WAL segment included, the other
+      members cloned);
+    - the node's state (`/etc/commscraft-core`, the state directory) with the service stopped
+      (well under a second without service, measured);
+    - the persistent chat key in an archive of its own, never with the database or the state
+      directory (SRV-SR-16: the stored chats are AES-256-GCM, the key is what protects them);
+      backups encrypted with AES-256 or a hybrid post-quantum public-key scheme, never a
+      classical-only one (records kept for years); a checksum list with every backup; at least
+      one copy the pool and its administrators' daily accounts cannot change or delete
+      (write-once storage or a pulling backup host), against ransomware;
+    - a restore that puts back an older `audit-chain` shows as exactly one `Gap` at the first
+      run after it, in a log that still holds the runs before the restore: the journal if it
+      survived, otherwise the SIEM's copy (`--verify-audit`, SRV-SR-14/45/64); on an empty
+      journal alone the restore is not visible. Keeping the node's own state file through the
+      restore shows nothing.
+  - Bounds: the restore time is the copy of the base backup plus the replay of the WAL since
+    it; daily incremental base backups bound the replay. Measured: operations handbook,
+    "Measured".
+  - Frameworks: see "Backup and restore against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1509,6 +1540,19 @@ Checked before the build (SRV-SR-64).
 | BSI OPS.1.1.5.A13 (H, documented: highly available logging infrastructure) | A collector name with several addresses is tried address by address, each with its own timeout; the queue bridges an outage | Named here (the infrastructure is the operator's) |
 | CLAUDE.md (never log secrets), SRV-SR-10 | Only the journal's lines; no key, token or TLS secret | `syslog::tests::lines_reach_the_collector_over_mutual_tls` (the bytes are the lines) |
 | IEC 62443-3-3 SR 6.1, SR 2.8 (inference: audit log accessibility, auditable events). ENS op.exp.8 (inference: activity logging). CIS Controls v8.1 8.9 (inference: centralize audit logs) | As above | As above |
+
+## Backup and restore against the security frameworks
+
+Checked before the drill (SRV-SR-65).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| BSI CON.3.A2, A5 (B, titles: procedures, regular backup). NIST CP-9 (High, control title: system backup). CIS Controls v8.1 11.2 (inference: automated backups). IEC 62443-3-3 SR 7.3 (inference: control system backup) | WAL archive, full and incremental base backups, the node's state; the procedure in the operations handbook | `docs/operations/operations.md` "Backup"; lab drill 2026-12-28 |
+| BSI CON.3.A15 (B, title: regular testing of backups). NIST CP-9(1) (High, control enhancement title: testing for reliability and integrity), CP-4 (High, title: contingency plan testing). CIS 11.5 (inference). ENS op.cont.3 (inference: periodic tests of continuity) | Restore practised for lost data and for a lost cluster; `pg_verifybackup`, `pg_amcheck`, sign-in test, `--verify-audit` | Lab drill with measured times (operations handbook) |
+| NIST CP-10, CP-10(2) (High, control titles: system recovery and reconstitution, transaction recovery). IEC 62443-3-3 SR 7.4 (inference: control system recovery and reconstitution) | Point-in-time recovery to a chosen time; every committed transaction back after the loss of the cluster | Lab drill (operations handbook, "Measured") |
+| BSI CON.3.A13 (H, title: cryptographic procedures for backups), CON.3.A14 (B, title: protection of backups). NIST CP-9(8) (High, enhancement title: cryptographic protection). CIS 11.3 (inference: protect recovery data), 11.4 (inference: an isolated instance of recovery data). ENS mp.info.6 (inference: backups) | AES-256 or a hybrid post-quantum public-key scheme; the chat key in an archive of its own; keys only with the protection of the keys; one copy the pool cannot change or delete | `core-store` `rooms_and_sealed_chats_are_stored` (another key opens nothing, SRV-SR-16); operations handbook |
+| NIST CP-9(3) (High, enhancement title: separate storage for critical information). BSI CON.3.A12 (B, title: secure storage of backup media) | The chat key and the other keys in a backup of their own | Operations handbook (operator's storage) |
+| NIST AU-9 (High, title: protection of audit information). BSI OPS.1.1.5.A12 (H) | A restore of an older chain state is visible as one gap in the journal or the SIEM's copy | `commscraft-core-audit` `tests::a_restored_older_state_shows_as_one_gap`; lab: one `Gap` with the backup's state, none with the kept one |
 
 ## Application sharing against the security frameworks
 
