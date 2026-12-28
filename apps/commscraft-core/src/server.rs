@@ -436,7 +436,7 @@ fn start_turn(
     tokio::spawn(async move {
         if let Err(e) = crate::relay::run(turn, at, status, rrx).await {
             audit::fatal(&e);
-            std::process::exit(1);
+            crate::syslog::exit(1).await;
         }
     });
     Ok(handoff)
@@ -444,6 +444,11 @@ fn start_turn(
 
 pub async fn run(cfg: Config) -> Result<(), String> {
     let cfg = Arc::new(cfg);
+    // SRV-SR-64: from here on every log line also goes to the SIEM.
+    match &cfg.syslog {
+        Some(l) => crate::syslog::start(l, &cfg.server.fqdn)?,
+        None => crate::syslog::none(),
+    }
     // SRV-SR-53: the Core keys of end-to-end meetings must open before anything is served.
     let mut e2ee = match &cfg.e2ee {
         Some(e) => e.issuer()?,
@@ -513,11 +518,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 Ok(Err(e)) => {
                     // A listener the configuration asks for must run: stop the whole server.
                     audit::fatal(&format!("{what}: {e}"));
-                    std::process::exit(1);
+                    crate::syslog::exit(1).await;
                 }
                 Err(_) => {
                     audit::fatal(&format!("{what}: task failed"));
-                    std::process::exit(1);
+                    crate::syslog::exit(1).await;
                 }
             }
         });
@@ -870,6 +875,10 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 s.counters.audit_write_failures = h.write_failures;
                 s.counters.audit_state_failures = h.state_failures;
                 s.audit_failing = h.failing;
+                // SRV-SR-64: the SIEM.
+                s.counters.syslog_sent = crate::syslog::SENT.load(Ordering::Relaxed);
+                s.counters.syslog_dropped = crate::syslog::DROPPED.load(Ordering::Relaxed);
+                s.syslog_connected = crate::syslog::CONNECTED.load(Ordering::Relaxed);
                 // Responses that changed nothing (an answer lost here would be lost silently).
                 s.sip_response_drops = ["INVITE", "other"]
                     .iter()

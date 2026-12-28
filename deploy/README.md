@@ -615,6 +615,52 @@ journalctl -u commscraft-core -o cat | commscraft-core --verify-audit - \
 With SQLite the anchors are on the same host. Use PostgreSQL on other hosts, and forward the
 log to the SIEM, for protection against an attacker on the node.
 
+### SIEM: syslog over TLS (optional)
+
+`[syslog]` sends every log line also to the SIEM's collector (SRV-SR-64): syslog messages
+(RFC 5424) over TLS with mutual authentication (RFC 5425, port 6514; TLS 1.3 preferred, 1.2
+with ECDHE and AES-GCM, the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768
+first). The message is the sealed JSON line itself, so `commscraft-core --verify-audit` checks
+the SIEM's copy as it checks the journal (the run's `chain-start` record included; lines sent
+again after a reconnect are recognised and counted as repeated, a changed repeat is a problem).
+
+- PRI: the facility of `facility` (default `local0`); severity critical for `fatal`, warning
+  for `warn`, notice for `audit`, informational for the rest. MSGID: the line's type
+  (`audit`, `info`, …). HOSTNAME: `hostname` or `server.fqdn`; APP-NAME `commscraft-core`;
+  PROCID the process ID.
+- The collector must name the host of `server` in its certificate, issued by `ca`; it should
+  require the node's client certificate (`certificate`, `private_key`) and, ideally, check its
+  name. Every connection is a full handshake (no session resumption), so the collector checks
+  the certificate each time. A DNS name with several addresses is tried address by address, each with its own 10 s
+  (a collector pair). In a cluster from one file, `{node}` in `certificate`, `private_key` and
+  `hostname` gives each node its own (e.g. `hostname = "{node}.pool.example.org"`). Under
+  SELinux the module allows port 6514 (`syslog_tls_port_t`); another port needs that type
+  (`semanage port -a -t syslog_tls_port_t -p tcp PORT`).
+- The journal stays the complete copy. The server never waits for the collector: lines queue
+  (`queue`, default 10 000, at most 64 MiB) while it is away; a full queue drops lines, counts
+  them (`commscraft_syslog_dropped`) and says so once a minute. TLS and RFC 5425 have no
+  acknowledgement: a batch counts as sent (`commscraft_syslog_sent`) once the connection held
+  2 s after its write, else it goes again after the reconnect (1 s, doubling up to 60 s, plus
+  up to 1 s of jitter), so the SIEM may see a line twice (the same `seq` and `chain`); a
+  collector that crashes after that can lose lines (the chain shows the gap). At the end of a
+  run the queue is sent within 5 s. `/metrics` also has `commscraft_syslog_connected`. The
+  negotiated TLS version, cipher suite and group are logged at each connection.
+- Example collector, rsyslog 8.2504 with OpenSSL 3.5 (tested). In our test it checked
+  `PermittedPeer` on the first connection only and accepted the refused node on its next
+  connection: give the collector a CA that issues only the nodes' client certificates, so
+  that the certificate check alone admits nobody else.
+
+```
+module(load="imtcp" StreamDriver.Name="ossl" StreamDriver.Mode="1"
+       StreamDriver.AuthMode="x509/name" PermittedPeer=["pool01.example.org"]
+       StreamDriver.CAFile="/etc/rsyslog-tls/ca.pem" StreamDriver.CertFile="/etc/rsyslog-tls/siem.pem"
+       StreamDriver.KeyFile="/etc/rsyslog-tls/siem.key"
+       gnutlsPriorityString="MinProtocol=TLSv1.3\nGroups=SecP384r1MLKEM1024:SecP256r1MLKEM768")
+template(name="core" type="string" string="%msg%\n")
+ruleset(name="core") { action(type="omfile" file="/var/log/commscraft-core.log" template="core") stop }
+input(type="imtcp" port="6514" ruleset="core")
+```
+
 Kerberos realm on the client: since CommSCraft 1.7.7 the principal is the user name in UPN form,
 else the user in the domain given as DNS name (domain field, `--domain`), else in the SIP domain.
 When the SIP domain differs from the Active Directory domain, users enter the AD DNS domain.

@@ -58,6 +58,9 @@ pub struct Config {
     /// The tunnels this front end opens to edges.
     #[serde(default)]
     pub edge_link: Option<EdgeLink>,
+    /// Every log line also to a SIEM (`[syslog]`, SRV-SR-64).
+    #[serde(default)]
+    pub syslog: Option<Syslog>,
     /// Media of calls between clients (`[media]`).
     #[serde(default)]
     pub media: Media,
@@ -1288,28 +1291,84 @@ impl EdgeLink {
         }
         self.edges
             .iter()
-            .map(|e| {
-                let (h, p) = e
-                    .rsplit_once(':')
-                    .ok_or_else(|| format!("edge_link.edges: {e}: host:port expected"))?;
-                let port: u16 = p
-                    .parse()
-                    .ok()
-                    .filter(|p| *p != 0)
-                    .ok_or_else(|| format!("edge_link.edges: {e}: bad port"))?;
-                let ok = !h.is_empty()
-                    && h.len() <= 253
-                    && h.split('.').all(|l| {
-                        !l.is_empty()
-                            && l.len() <= 63
-                            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    });
-                if !ok {
-                    return Err(format!("edge_link.edges: {e}: a DNS name is needed"));
-                }
-                Ok((h.to_ascii_lowercase(), port))
-            })
+            .map(|e| dns_target(e, "edge_link.edges"))
             .collect()
+    }
+}
+
+/// A `host:port` with a DNS name (checked against the peer's certificate) and a port above 0.
+fn dns_target(e: &str, what: &str) -> Result<(String, u16), String> {
+    let (h, p) = e
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{what}: {e}: host:port expected"))?;
+    let port: u16 = p
+        .parse()
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("{what}: {e}: bad port"))?;
+    let ok = !h.is_empty()
+        && h.len() <= 253
+        && h.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !ok {
+        return Err(format!("{what}: {e}: a DNS name is needed"));
+    }
+    Ok((h.to_ascii_lowercase(), port))
+}
+
+/// `[syslog]`: every log line also to a SIEM, as syslog over TLS with mutual authentication
+/// (RFC 5424, RFC 5425; SRV-SR-64). The journal stays the complete copy.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Syslog {
+    /// `host:port` of the collector (RFC 5425: 6514); the host is checked against its certificate.
+    pub server: String,
+    /// PEM: the CA of the collector's certificate.
+    pub ca: PathBuf,
+    /// This node's client certificate and key (the collector authenticates the sender).
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+    /// `daemon`, `auth`, `authpriv`, `audit`, `local0` … `local7`.
+    #[serde(default = "default_syslog_facility")]
+    pub facility: String,
+    /// HOSTNAME of the messages; default `server.fqdn`.
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Lines waiting for the collector at most (100 … 1 000 000); beyond, lines are counted
+    /// as dropped and stay in the journal only.
+    #[serde(default = "default_syslog_queue")]
+    pub queue: usize,
+}
+
+fn default_syslog_facility() -> String {
+    "local0".into()
+}
+
+fn default_syslog_queue() -> usize {
+    10_000
+}
+
+impl Syslog {
+    /// The collector as (host, port), checked.
+    pub fn target(&self) -> Result<(String, u16), String> {
+        dns_target(&self.server, "syslog.server")
+    }
+
+    /// The message header for this node, checked.
+    pub fn header(&self, fqdn: &str) -> Result<commscraft_core_audit::syslog::Header, String> {
+        let facility = commscraft_core_audit::syslog::Facility::from_name(&self.facility)
+            .ok_or_else(|| format!("syslog.facility: {}: unknown", self.facility))?;
+        let host = self.hostname.as_deref().unwrap_or(fqdn);
+        commscraft_core_audit::syslog::Header::new(
+            facility,
+            host,
+            "commscraft-core",
+            std::process::id(),
+        )
+        .ok_or_else(|| format!("syslog.hostname: {host}: printable ASCII, at most 255"))
     }
 }
 
@@ -1454,6 +1513,13 @@ impl Config {
                 return Err("roles: an edge has no [store] or [[users]]".into());
             }
         }
+        if let Some(l) = &self.syslog {
+            l.target()?;
+            l.header(&self.server.fqdn)?;
+            if !(100..=1_000_000).contains(&l.queue) {
+                return Err("syslog.queue: 100 … 1000000".into());
+            }
+        }
         if let Some(l) = &self.edge_link {
             l.targets()?;
             if let Some(u) = &l.web_url {
@@ -1518,6 +1584,12 @@ impl Config {
             c.node = n.to_string();
             c.certificate = fill(&c.certificate);
             c.private_key = fill(&c.private_key);
+            // SRV-SR-64: each node with its own client certificate and HOSTNAME.
+            if let Some(l) = cfg.syslog.as_mut() {
+                l.certificate = fill(&l.certificate);
+                l.private_key = fill(&l.private_key);
+                l.hostname = l.hostname.as_ref().map(|h| h.replace("{node}", n));
+            }
         }
         cfg.check()?;
         Ok(cfg)
@@ -2537,6 +2609,66 @@ sdes = false
 
     /// SRV-SR-30: an edge goes only with the relay, holds no users, store or admin API, and
     /// front ends name their edges by DNS name.
+    #[test]
+    fn the_syslog_section_is_checked() {
+        // SRV-SR-64: a collector by DNS name, a client certificate, a known facility, a
+        // printable host name and a bounded queue.
+        let base = "[syslog]\nserver = \"siem.example.test:6514\"\nca = \"/s.pem\"\ncertificate = \"/c.pem\"\nprivate_key = \"/c.key\"\n";
+        let c = Config::parse(&format!("{GOOD}\n{base}")).unwrap();
+        let l = c.syslog.as_ref().unwrap();
+        assert_eq!(l.target().unwrap(), ("siem.example.test".into(), 6514));
+        assert_eq!((l.facility.as_str(), l.queue), ("local0", 10_000));
+        assert!(l.header(&c.server.fqdn).is_ok());
+        for ok in [
+            "facility = \"audit\"",
+            "hostname = \"pool01.example.test\"",
+            "queue = 100",
+        ] {
+            assert!(
+                Config::parse(&format!("{GOOD}\n{base}{ok}\n")).is_ok(),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "facility = \"kern\"",
+            "hostname = \"fe 01\"",
+            "queue = 99",
+            "queue = 1000001",
+            "insecure = true",
+        ] {
+            assert!(
+                Config::parse(&format!("{GOOD}\n{base}{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+        for server in [
+            "siem_1.example.test:6514",
+            "siem.example.test",
+            "siem.example.test:0",
+            ":6514",
+        ] {
+            let t = base.replace("siem.example.test:6514", server);
+            assert!(Config::parse(&format!("{GOOD}\n{t}")).is_err(), "{server}");
+        }
+        // Mutual authentication is not optional.
+        let t = base.replace("certificate = \"/c.pem\"\n", "");
+        assert!(Config::parse(&format!("{GOOD}\n{t}")).is_err());
+        // One file for the cluster: each node its own client certificate and HOSTNAME.
+        let cluster = "[cluster]\nnode = \"x\"\nlisten = \"0.0.0.0:5070\"\nca = \"/c\"\ncertificate = \"/n\"\nprivate_key = \"/k\"\n[[cluster.nodes]]\nid = \"fe-0\"\naddress = \"fe-0.fe:5070\"\nsip = \"fe-0.example.org:5061\"\n[[cluster.nodes]]\nid = \"fe-1\"\naddress = \"fe-1.fe:5070\"\nsip = \"fe-1.example.org:5061\"\n";
+        let per_node = base
+            .replace("/c.pem", "/siem/{node}.pem")
+            .replace("/c.key", "/siem/{node}.key");
+        let c = Config::parse_for(
+            &format!("{GOOD}\n{cluster}{per_node}hostname = \"{{node}}.pool.example.test\"\n"),
+            Some("fe-1"),
+        )
+        .unwrap();
+        let l = c.syslog.as_ref().unwrap();
+        assert_eq!(l.certificate, PathBuf::from("/siem/fe-1.pem"));
+        assert_eq!(l.private_key, PathBuf::from("/siem/fe-1.key"));
+        assert_eq!(l.hostname.as_deref(), Some("fe-1.pool.example.test"));
+    }
+
     #[test]
     fn the_edge_stays_apart_from_everything_that_holds_keys() {
         let server = "[server]\nfqdn = \"edge.example.test\"\nlisten = \"0.0.0.0:5061\"\ncertificate = \"/c\"\nprivate_key = \"/k\"\ndomains = [\"example.test\"]\n";

@@ -305,12 +305,16 @@ pub async fn watch(
         };
         let d = shared.cfg.directory(&users);
         let now_allowed = d.aors().clone();
-        match shared.directory.write() {
-            Ok(mut g) => *g = d,
-            Err(_) => {
-                crate::audit::fatal("directory lock poisoned");
-                std::process::exit(1);
+        let poisoned = match shared.directory.write() {
+            Ok(mut g) => {
+                *g = d;
+                false
             }
+            Err(_) => true,
+        };
+        if poisoned {
+            crate::audit::fatal("directory lock poisoned");
+            crate::syslog::exit(1).await;
         }
         let (revoked, restored) = transitions(&allowed, &now_allowed);
         allowed = now_allowed;

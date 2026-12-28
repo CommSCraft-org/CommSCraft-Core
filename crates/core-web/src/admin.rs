@@ -86,6 +86,9 @@ pub struct Counters {
     pub audit_write_failures: u64,
     pub audit_state_failures: u64,
     pub audit_anchor_failures: u64,
+    /// SRV-SR-64: log lines the SIEM took, and lines dropped for a full queue.
+    pub syslog_sent: u64,
+    pub syslog_dropped: u64,
     /// SRV-SR-42: failed fetches of the provider's key set, and invalidations.
     pub oidc_fetch_failures: u64,
     pub oidc_invalidations: u64,
@@ -136,6 +139,8 @@ pub struct Status {
     /// the sequence number of the last anchor stored.
     pub audit_failing: bool,
     pub audit_anchor_seq: u64,
+    /// SRV-SR-64: connected to the SIEM (only with `[syslog]`).
+    pub syslog_connected: bool,
     /// Responses from endpoints and nodes that changed nothing: (method class, reason, count).
     pub sip_response_drops: Vec<(String, String, u64)>,
     /// SRV-SR-43: live proofs in the pool's replay record at the last purge.
@@ -631,6 +636,24 @@ pub fn metrics(s: &Status) -> String {
         "gauge",
         "1 while audit lines cannot be written (the node reports not ready).",
         u64::from(s.audit_failing),
+    );
+    metric(
+        "commscraft_syslog_sent",
+        "counter",
+        "Log lines the SIEM's collector took (syslog over TLS).",
+        s.counters.syslog_sent,
+    );
+    metric(
+        "commscraft_syslog_dropped",
+        "counter",
+        "Log lines not forwarded to the SIEM because its queue was full (the journal has them).",
+        s.counters.syslog_dropped,
+    );
+    metric(
+        "commscraft_syslog_connected",
+        "gauge",
+        "1 while connected to the SIEM's collector.",
+        u64::from(s.syslog_connected),
     );
     metric(
         "commscraft_dpop_proofs_stored",

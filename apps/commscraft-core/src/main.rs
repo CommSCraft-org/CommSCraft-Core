@@ -24,6 +24,7 @@ mod relay;
 #[cfg(test)]
 mod secrets_tests;
 mod server;
+mod syslog;
 mod tls;
 mod web;
 mod ws;
@@ -120,8 +121,8 @@ fn verify_audit(path: &str, anchors: Option<(&str, Option<&str>)>) -> ExitCode {
     };
     let r = commscraft_core_audit::verify_with(text.lines(), &expected);
     println!(
-        "{} chained line(s), {} run(s), {} without predecessor",
-        r.lines, r.runs, r.fresh_runs
+        "{} chained line(s), {} run(s), {} without predecessor, {} repeated",
+        r.lines, r.runs, r.fresh_runs, r.repeated
     );
     for p in &r.problems {
         println!("problem: {p:?}");
@@ -270,12 +271,19 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match rt.block_on(server::run(cfg)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    audit::fatal(&e);
-                    ExitCode::from(1)
+            let ok = rt.block_on(async {
+                let r = server::run(cfg).await;
+                if let Err(e) = &r {
+                    audit::fatal(e);
                 }
+                // SRV-SR-64: the last lines to the SIEM too.
+                syslog::stop().await;
+                r.is_ok()
+            });
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         _ => {

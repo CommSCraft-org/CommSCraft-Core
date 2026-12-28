@@ -1284,35 +1284,14 @@ pub fn start_links(link: &EdgeLink, ctx: LinkContext) -> Result<(), String> {
 
 /// TLS for the tunnels: the server profile, the edges' CA, our client certificate.
 fn client_config(link: &EdgeLink) -> Result<Arc<rustls::ClientConfig>, String> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::CertificateDer;
-    let mut roots = rustls::RootCertStore::empty();
-    for c in CertificateDer::pem_file_iter(&link.ca)
-        .map_err(|e| format!("{}: {e}", link.ca.display()))?
-    {
-        let c = c.map_err(|e| format!("{}: {e}", link.ca.display()))?;
-        roots
-            .add(c)
-            .map_err(|e| format!("{}: {e}", link.ca.display()))?;
-    }
-    if roots.is_empty() {
-        return Err(format!("{}: no certificate", link.ca.display()));
-    }
-    let (chain, key) = crate::tls::identity(&link.certificate, &link.private_key)?;
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| format!("edge_link: {e}"))?;
-    Ok(Arc::new(cfg))
+    crate::tls::mutual_client_config(&link.ca, &link.certificate, &link.private_key, "edge_link")
 }
 
 /// Keeps one edge connected, waiting longer after each failure (1 s up to 30 s).
 async fn link_loop(host: String, port: u16, tls: TlsConnector, ctx: LinkContext) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match connect(&host, port, &tls).await {
+        match crate::tls::connect(&host, port, &tls).await {
             Ok(stream) => {
                 audit::info(&format!("edge link: tunnel to {host}:{port} up"));
                 backoff = Duration::from_secs(1);
@@ -1330,25 +1309,6 @@ async fn link_loop(host: String, port: u16, tls: TlsConnector, ctx: LinkContext)
         tokio::time::sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
-}
-
-async fn connect(
-    host: &str,
-    port: u16,
-    tls: &TlsConnector,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let name =
-        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-    let go = async {
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = tcp.set_nodelay(true);
-        tls.connect(name, tcp).await.map_err(|e| e.to_string())
-    };
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, go)
-        .await
-        .map_err(|_| "timed out".to_string())?
 }
 
 /// One tunnelled client connection on the front end.

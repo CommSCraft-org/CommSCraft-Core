@@ -97,13 +97,15 @@ corenet_udp_bind_all_ephemeral_ports(commscraft_core_t)
 allow commscraft_core_t commscraft_core_port_t:tcp_socket name_bind;
 allow commscraft_core_t commscraft_core_port_t:udp_socket name_bind;
 
-# Outgoing: the directory (LDAP), the database, the identity provider and ICAP over HTTPS,
+# Outgoing: the directory (LDAP), the database, the identity provider and ICAP over HTTPS, the SIEM,
 # other nodes and edges on unreserved ports, and the operator's port type. UDP (media, the
 # KDC) needs no name_connect.
 corenet_tcp_connect_ldap_port(commscraft_core_t)
 corenet_tcp_connect_postgresql_port(commscraft_core_t)
 corenet_tcp_connect_http_port(commscraft_core_t)
 corenet_tcp_connect_sip_port(commscraft_core_t)
+# The SIEM's collector: syslog over TLS (RFC 5425, port 6514).
+corenet_tcp_connect_syslog_tls_port(commscraft_core_t)
 corenet_tcp_connect_all_unreserved_ports(commscraft_core_t)
 corenet_tcp_connect_all_ephemeral_ports(commscraft_core_t)
 allow commscraft_core_t commscraft_core_port_t:tcp_socket name_connect;

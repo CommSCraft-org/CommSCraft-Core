@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-28 (SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-28 (SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -1047,6 +1047,56 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     is denied a file that the file modes let anyone read (and the denial is logged); the
     media relay listens on its default TURN ports.
   - Frameworks: see "Mandatory access control against the security frameworks".
+- **SRV-SR-64** Every log line also to the SIEM: syslog over TLS with mutual authentication.
+  - Threat: an attacker on the node removes or rewrites the local log (the hash chain shows it,
+    SRV-SR-14/45, but only a copy elsewhere keeps the lines); the log on its way is read or
+    changed, or a false collector receives it; a slow or absent collector stalls the server.
+  - Technique (`[syslog]`, `core-audit::syslog`, `syslog.rs`):
+    - messages after [RFC 5424] §6 (PRI from a configured facility and the line's type,
+      RFC 3339 UTC time with milliseconds, HOSTNAME, APP-NAME `commscraft-core`, PROCID, MSGID
+      the type, no structured data, every header field checked as printable US-ASCII within
+      its length), the MSG the sealed JSON line without a BOM (`MSG-ANY`, §6.4), so the
+      SIEM's copy verifies with `--verify-audit` like the journal, from the run's
+      `chain-start` record on (lines from before the configuration is read are kept for the
+      collector, at most 256);
+    - octet-counting frames over TLS after [RFC 5425] §4.3 (port 6514), certificate-based
+      authentication of both sides (§4.2.1): the collector's certificate from the configured
+      CA and for the configured host, the node's own client certificate always sent (the
+      section does not parse without it), no session resumption (every connection a full
+      handshake with the client certificate checked again);
+    - TLS in the server's profile (TR-02102-2): TLS 1.3 preferred ([RFC 9662] §4: SHOULD
+      support and MUST prefer TLS 1.3), TLS 1.2 with ECDHE and AES-GCM only (its
+      mandatory-to-implement `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` included, static RSA with
+      CBC not offered: a MAY that TR-02102-2 rules out), the hybrid post-quantum groups
+      SecP384r1MLKEM1024 and SecP256r1MLKEM768 first; version, suite and group logged at
+      every connection;
+    - never blocking: a bounded queue (`queue`, 100 … 1 000 000 lines, default 10 000, and at
+      most 64 MiB) that a line enters without waiting; a full queue drops and counts the line
+      (the journal keeps it) and reports the drops once a minute at most; batches of up to
+      64 KiB, a write that the collector does not take within 10 s ends the connection;
+    - neither TLS nor RFC 5425 acknowledge a message: a batch counts as sent once the
+      connection has stayed up 2 s after its write, and goes again on the next connection if
+      it fails before (duplicates carry the same `seq` and `chain`; `--verify-audit` skips an
+      exact repeat of the last lines in their order and counts it; any other repeat is a
+      problem). A collector that refuses
+      the client certificate does so after the TLS 1.3 handshake, at once: nothing is lost or
+      counted as sent, and the reconnect backs off (1 s, doubling up to 60 s, plus up to 1 s of
+      jitter, reset only after a connection held 2 s). Lines a collector loses that crashes
+      later are missing on the SIEM only (the journal has them; the chain shows the gap);
+    - each address of the collector's name in turn, each with its own 10 s for TCP and TLS
+      (a collector pair behind one name); at the end of the run, the queue (with the last
+      `shutting down` or fatal line, also before a fatal exit from a task) is sent and the
+      connection closed, within 5 s;
+    - in a cluster from one file, `{node}` in the client certificate, key and `hostname`: each
+      node authenticates and names itself; the SELinux module allows connecting to
+      `syslog_tls_port_t` (6514);
+    - what the collector sends is read and dropped;
+    - only what the journal has: the lines follow SRV-SR-10 (no passwords, tokens, keys or
+      message content); the client key and the TLS secrets are never logged.
+  - Bounds: the queue in lines, 64 MiB of lines waiting or unconfirmed, 65 536 lines
+    unconfirmed (what `--verify-audit` recognises as repeated is twice that), a batch 64 KiB, 10 s per address for the handshake,
+    10 s for a write, 2 s unconfirmed, 5 s at the end, at most 8 addresses per name.
+  - Frameworks: see "SIEM forwarding against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1444,6 +1494,21 @@ Checked before the build (SRV-SR-63).
 | NIST AC-3 (control title) | The policy decides independently of the file modes: a file anyone may read under the modes stays closed to the domain | Job `confined`: a world-readable file outside its paths denied in the domain or profile, the denial logged |
 | NIST SI-4 (control title) | Denials go to the audit log or the kernel log, which the SIEM collects | Named here; `deploy/README.md` |
 | IEC 62443-3-3 SR 5.4, IEC 62443-4-2 CR 7.7 (inference: application partitioning, least functionality). ENS op.exp.2 (inference: security configuration). CIS Controls v8.1 4.1 (inference: secure configuration process) | Confinement shipped enforcing, no step for the operator | Job `confined` |
+
+## SIEM forwarding against the security frameworks
+
+Checked before the build (SRV-SR-64).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| BSI OPS.1.1.5.A6 (S, documented: security-relevant log data stored centrally), DER.1.A11 (S, title) | Every log line to the operator's collector, the journal stays the complete copy | `syslog::tests::lines_reach_the_collector_over_mutual_tls`; lab test with rsyslog |
+| BSI OPS.1.1.5.A12 (H, documented: log data encrypted in transit, stored logs signed). NIST SC-8, SC-8(1) (High, control titles) | TLS 1.3 preferred, TR-02102-2 profile, hybrid post-quantum groups first; the hash chain travels in every line (integrity of the stored copy; a signature of the stored copy is the SIEM's) | `syslog::tests::lines_reach_the_collector_over_mutual_tls`; lab: TLS 1.3, AES-256-GCM, SecP384r1MLKEM1024 |
+| NIST IA-3 (High, control title: device identification and authentication). RFC 5425 §4.2.1 (documented) | The collector's certificate from the configured CA and for the configured host; the node's client certificate always (configuration refused without it) | `syslog::tests::a_collector_of_another_ca_gets_nothing`, `config::tests::the_syslog_section_is_checked` |
+| NIST AU-9(2) (High, documented: audit records stored on a physically different system) | The copy on the collector; `--verify-audit` checks it there | Lab: the collector's copy verifies, the run linked |
+| NIST AU-5, AU-5(1), AU-5(2) (High, control titles: response to audit logging failures, alerts) | The collector away or slow never stops the service; dropped lines counted (`commscraft_syslog_dropped`), `commscraft_syslog_connected`, a warning at every loss and once a minute for drops; the local journal unaffected | `syslog::tests::a_lost_connection_sends_again_what_was_not_confirmed`, `the_end_of_the_run_sends_the_queue_and_closes`; lab: collector restarted, no line lost |
+| BSI OPS.1.1.5.A13 (H, documented: highly available logging infrastructure) | A collector name with several addresses is tried address by address, each with its own timeout; the queue bridges an outage | Named here (the infrastructure is the operator's) |
+| CLAUDE.md (never log secrets), SRV-SR-10 | Only the journal's lines; no key, token or TLS secret | `syslog::tests::lines_reach_the_collector_over_mutual_tls` (the bytes are the lines) |
+| IEC 62443-3-3 SR 6.1, SR 2.8 (inference: audit log accessibility, auditable events). ENS op.exp.8 (inference: activity logging). CIS Controls v8.1 8.9 (inference: centralize audit logs) | As above | As above |
 
 ## Application sharing against the security frameworks
 

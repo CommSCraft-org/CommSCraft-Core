@@ -31,6 +31,36 @@ pub(crate) fn identity(cert: &Path, key: &Path) -> Result<Identity, String> {
     Ok((chain, key))
 }
 
+/// A client with a certificate of its own, trusting only `ca` (edge tunnels, the SIEM): the
+/// server profile, TLS 1.3 and 1.2, no session resumption: every connection is a full
+/// handshake in which the peer checks the client certificate again (and a collector of
+/// rsyslog 8.2504 with OpenSSL failed resumption attempts as a handshake error).
+pub(crate) fn mutual_client_config(
+    ca: &Path,
+    cert: &Path,
+    key: &Path,
+    what: &str,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_file_iter(ca).map_err(|e| format!("{}: {e}", ca.display()))? {
+        let c = c.map_err(|e| format!("{}: {e}", ca.display()))?;
+        roots.add(c).map_err(|e| format!("{}: {e}", ca.display()))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("{}: no certificate", ca.display()));
+    }
+    let (chain, key) = identity(cert, key)?;
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(|e| format!("{what}: {e}"))?;
+    let mut cfg = cfg;
+    cfg.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(cfg))
+}
+
 /// Loads certificate chain and key and builds the server configuration (no client
 /// certificates on the SIP port; TLS-DSK runs inside SIP). `alpn`: offered protocols.
 pub fn server_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
@@ -82,6 +112,44 @@ pub fn https_config(
         .map_err(|e| e.to_string())?;
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+/// TCP to `host:port` and TLS for the server name `host`: each of the name's addresses in turn,
+/// each within the handshake timeout (a pair of peers behind one name: one that drops packets
+/// does not hide the other).
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    tls: &tokio_rustls::TlsConnector,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
+    let addresses = tokio::time::timeout(
+        crate::server::HANDSHAKE_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "name lookup timed out".to_string())?
+    .map_err(|e| e.to_string())?;
+    let mut last = "no address".to_string();
+    // At most 8 addresses: a name with more costs no more than 80 s per round.
+    for a in addresses.take(8) {
+        let go = async {
+            let tcp = tokio::net::TcpStream::connect(a)
+                .await
+                .map_err(|e| e.to_string())?;
+            let _ = tcp.set_nodelay(true);
+            tls.connect(name.clone(), tcp)
+                .await
+                .map_err(|e| e.to_string())
+        };
+        match tokio::time::timeout(crate::server::HANDSHAKE_TIMEOUT, go).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(e)) => last = format!("{a}: {e}"),
+            Err(_) => last = format!("{a}: timed out"),
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]

@@ -235,7 +235,7 @@ pub fn start_front_end(cfg: Arc<Cluster>, core: mpsc::Sender<ToCore>) -> Result<
                         }
                     }
                 }
-                back_off(&mut backoff).await;
+                back_off(&mut backoff, crate::cluster::MAX_BACKOFF).await;
             }
         });
     }

@@ -19,6 +19,8 @@
 //! checks a log against them: a line that differs from its anchor, a log that ends before an
 //! anchored line (its end removed) and an anchored run missing from the log are found.
 
+pub mod syslog;
+
 use sha2::{Digest, Sha256};
 
 pub const SEED: [u8; 32] = [0; 32];
@@ -133,8 +135,18 @@ pub struct Report {
     pub runs: usize,
     /// Runs that started without a previous value (state lost or first start).
     pub fresh_runs: usize,
+    /// Lines that repeat an earlier line exactly (sent again to the SIEM after a reconnect,
+    /// SRV-SR-64); skipped.
+    pub repeated: usize,
     pub problems: Vec<Problem>,
 }
+
+/// SRV-SR-64: lines the SIEM forwarder sends again after a reconnect at most (it holds back
+/// further lines while this many are unconfirmed).
+pub const MAX_RESEND: u64 = 1 << 16;
+
+/// Chain values remembered to recognise repeated lines: twice what can be sent again.
+const REPEAT_WINDOW: usize = 1 << 17;
 
 const CHAIN_KEY: &str = ",\"chain\":\"";
 
@@ -162,8 +174,17 @@ pub fn verify_with<'a>(lines: impl IntoIterator<Item = &'a str>, anchors: &[Anch
     let mut r = Report::default();
     let mut prev: Option<[u8; 32]> = None;
     let mut seq = 0u64;
+    // The last lines: by chain value, their place among the lines taken and a digest of the
+    // whole line; `replay`: inside a repeat, the place the next repeated line must have.
+    let mut recent: std::collections::HashMap<[u8; 32], (u64, [u8; 32])> =
+        std::collections::HashMap::new();
+    let mut order: std::collections::VecDeque<[u8; 32]> = std::collections::VecDeque::new();
+    let mut taken = 0u64;
+    let mut replay: Option<u64> = None;
+    let mut last = 0usize;
     for (i, raw) in lines.into_iter().enumerate() {
         let n = i.saturating_add(1);
+        last = n;
         if r.problems.len() >= 100 {
             break;
         }
@@ -190,6 +211,31 @@ pub fn verify_with<'a>(lines: impl IntoIterator<Item = &'a str>, anchors: &[Anch
             prev = None;
             continue;
         };
+        // A chain value seen before: lines sent again after a reconnect repeat the last lines
+        // taken, unchanged, in their order, up to the last one; anything else is a problem.
+        let digest: [u8; 32] = Sha256::digest(line.as_bytes()).into();
+        if let Some(&(place, d)) = recent.get(&value) {
+            if d == digest && replay.is_none_or(|want| want == place) {
+                r.repeated = r.repeated.saturating_add(1);
+            } else {
+                r.problems.push(Problem::Broken(n));
+            }
+            let next = place.saturating_add(1);
+            replay = (next < taken).then_some(next);
+            continue;
+        }
+        if replay.take().is_some() {
+            // A repeat that stopped before the last line taken.
+            r.problems.push(Problem::Broken(n));
+        }
+        if order.len() >= REPEAT_WINDOW {
+            if let Some(old) = order.pop_front() {
+                recent.remove(&old);
+            }
+        }
+        recent.insert(value, (taken, digest));
+        order.push_back(value);
+        taken = taken.saturating_add(1);
         let start = hashed.contains("\"type\":\"chain-start\"");
         if start {
             run = Some(hex(&value));
@@ -260,6 +306,10 @@ pub fn verify_with<'a>(lines: impl IntoIterator<Item = &'a str>, anchors: &[Anch
         }
         prev = Some(value);
         seq = line_seq.saturating_add(1);
+    }
+    if replay.is_some() && r.problems.len() < 100 {
+        // The log ends inside a repeat: no resend looks like that.
+        r.problems.push(Problem::Broken(last));
     }
     // Anchors the log did not reach.
     let mut left: Vec<(String, u64)> = expected
@@ -370,6 +420,31 @@ mod tests {
     }
 
     #[test]
+    fn lines_sent_again_to_the_siem_are_recognised() {
+        // SRV-SR-64: after a reconnect the SIEM may get the last lines again (here the run's
+        // start too); a repeated line that was changed is still found.
+        let (_, lines) = run(None, 6);
+        let mut copy: Vec<String> = lines[..4].to_vec();
+        copy.extend_from_slice(&lines);
+        let r = check(&copy);
+        assert_eq!((r.problems.len(), r.repeated, r.runs), (0, 4, 1), "{r:?}");
+        let mut changed = copy.clone();
+        changed[5] = changed[5].replace("u0@", "u9@");
+        assert_eq!(check(&changed).problems, [Problem::Broken(6)]);
+        // Not a resend: an old line again in the middle, or a repeat that stops short.
+        let mut moved = lines.clone();
+        moved.insert(5, lines[1].clone());
+        assert!(!check(&moved).problems.is_empty());
+        let mut short = lines[..4].to_vec();
+        short.extend_from_slice(&lines[1..3]);
+        short.extend_from_slice(&lines[4..]);
+        assert!(!check(&short).problems.is_empty());
+        let mut appended = lines.clone();
+        appended.push(lines[2].clone());
+        assert_eq!(check(&appended).problems, [Problem::Broken(appended.len())]);
+    }
+
+    #[test]
     fn a_changed_line_breaks_the_chain() {
         let (_, mut lines) = run(None, 5);
         lines[3] = lines[3].replace("sip:u2@", "sip:mallory@");
@@ -394,8 +469,8 @@ mod tests {
         lines.extend(other);
         assert_eq!(check(&lines).problems, [Problem::Gap(4)]);
         let (_, mut lines) = run(None, 2);
-        let (_, fresh) = run(None, 1);
-        lines.extend(fresh);
+        let (_, fresh) = Chain::start(None, 200);
+        lines.push(fresh);
         assert_eq!(check(&lines).problems, [Problem::Gap(4)]);
     }
 
