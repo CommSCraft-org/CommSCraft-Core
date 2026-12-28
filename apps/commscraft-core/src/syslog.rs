@@ -39,8 +39,12 @@ const BATCH: usize = 64 * 1024;
 /// Neither TLS nor [RFC 5425] acknowledge a message: a batch counts as taken once the
 /// connection has stayed up this long after its write, and goes again if it fails before.
 const CONFIRM: Duration = Duration::from_secs(2);
-/// Bytes of lines in the queue at most (the queue also bounds their number).
+/// Bytes of lines waiting at most, in the queue and not yet confirmed (the queue also bounds
+/// their number).
 const QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// Lines written and not yet confirmed at most: what a reconnect sends again stays within what
+/// `--verify-audit` recognises as repeated.
+const MAX_UNCONFIRMED: u64 = commscraft_core_audit::MAX_RESEND;
 /// Lines kept from before the configuration is read.
 const EARLY_MAX: usize = 256;
 
@@ -63,8 +67,11 @@ static STATE: Mutex<State> = Mutex::new(State::Early(Vec::new()));
 pub static SENT: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 pub static CONNECTED: AtomicBool = AtomicBool::new(false);
-/// Bytes of the lines in the queue.
+/// Bytes of the lines in the queue and in the sending task, until confirmed.
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// Set by [`stop`]: no more waiting between connections.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// The sending task, for [`stop`].
 static TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
@@ -113,6 +120,8 @@ pub async fn stop() {
         // Dropping the sender ends the task's queue once it is empty.
         *g = State::Off;
     }
+    STOPPING.store(true, Ordering::Relaxed);
+    WAKE.notify_one();
     let task = TASK.lock().ok().and_then(|mut t| t.take());
     if let Some(t) = task {
         let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
@@ -188,8 +197,7 @@ async fn run<S, F, Fut>(
     let mut backoff = 1;
     let mut out = Outbox {
         header,
-        pending: Vec::new(),
-        count: 0,
+        pending: VecDeque::new(),
         unconfirmed: VecDeque::new(),
     };
     let mut report = Report::default();
@@ -211,7 +219,13 @@ async fn run<S, F, Fut>(
             Err(e) => audit::warn(&format!("syslog: {host}:{port}: {e}")),
         }
         report.check();
-        crate::cluster::back_off(&mut backoff, MAX_BACKOFF).await;
+        // At the end of the run: the next attempt at once.
+        if !STOPPING.load(Ordering::Relaxed) {
+            tokio::select! {
+                () = crate::cluster::back_off(&mut backoff, MAX_BACKOFF) => {}
+                () = WAKE.notified() => {}
+            }
+        }
     }
 }
 
@@ -241,45 +255,53 @@ impl Report {
     }
 }
 
-/// Messages to write (`pending`, `count` of them), and those written in the last [`CONFIRM`]
-/// (when, the bytes, how many).
+/// Framed messages written together: at most [`BATCH`] bytes (one message may be more), how
+/// many, and the bytes of their lines (for [`QUEUED`]).
+#[derive(Default)]
+struct Batch {
+    bytes: Vec<u8>,
+    count: u64,
+    line_bytes: usize,
+}
+
+/// Batches to write, and those written in the last [`CONFIRM`] (with the time of the write).
 struct Outbox {
     header: Header,
-    pending: Vec<u8>,
-    count: u64,
-    unconfirmed: VecDeque<(tokio::time::Instant, Vec<u8>, u64)>,
+    pending: VecDeque<Batch>,
+    unconfirmed: VecDeque<(tokio::time::Instant, Batch)>,
 }
 
 impl Outbox {
     fn add(&mut self, (kind, ms, line): Line) {
-        QUEUED.fetch_sub(line.len(), Ordering::Relaxed);
-        self.header.frame_into(&mut self.pending, &kind, ms, &line);
-        self.count = self.count.saturating_add(1);
+        if self.pending.back().is_none_or(|b| b.bytes.len() >= BATCH) {
+            self.pending.push_back(Batch::default());
+        }
+        if let Some(b) = self.pending.back_mut() {
+            self.header.frame_into(&mut b.bytes, &kind, ms, &line);
+            b.count = b.count.saturating_add(1);
+            b.line_bytes = b.line_bytes.saturating_add(line.len());
+        }
     }
 
-    /// The unconfirmed messages before the pending ones, in their order.
+    fn unconfirmed_lines(&self) -> u64 {
+        self.unconfirmed.iter().map(|(_, b)| b.count).sum()
+    }
+
+    /// The unconfirmed batches before the pending ones, in their order.
     fn requeue(&mut self) {
-        if self.unconfirmed.is_empty() {
-            return;
+        while let Some((_, b)) = self.unconfirmed.pop_back() {
+            self.pending.push_front(b);
         }
-        let mut bytes = Vec::new();
-        let mut count = 0u64;
-        for (_, b, n) in self.unconfirmed.drain(..) {
-            bytes.extend_from_slice(&b);
-            count = count.saturating_add(n);
-        }
-        bytes.append(&mut self.pending);
-        self.pending = bytes;
-        self.count = self.count.saturating_add(count);
     }
 
     /// Counts as sent what the connection carried for [`CONFIRM`] without failing.
     fn confirm(&mut self, now: tokio::time::Instant) {
-        while let Some((at, _, n)) = self.unconfirmed.front() {
+        while let Some((at, b)) = self.unconfirmed.front() {
             if now.saturating_duration_since(*at) < CONFIRM {
                 break;
             }
-            SENT.fetch_add(*n, Ordering::Relaxed);
+            SENT.fetch_add(b.count, Ordering::Relaxed);
+            QUEUED.fetch_sub(b.line_bytes, Ordering::Relaxed);
             self.unconfirmed.pop_front();
         }
     }
@@ -294,22 +316,37 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> End {
     let mut sink = [0u8; 512];
     let since = tokio::time::Instant::now();
+    let mut closed = false;
     loop {
-        if out.count > 0 {
-            let write = async {
-                s.write_all(&out.pending).await?;
-                s.flush().await
-            };
-            match tokio::time::timeout(WRITE_TIMEOUT, write).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => return End::Lost(e.to_string()),
-                Err(_) => return End::Lost("the collector takes nothing (10 s)".into()),
+        // One batch per turn, as long as the unconfirmed lines stay within their bound.
+        if out.unconfirmed_lines() < MAX_UNCONFIRMED {
+            if let Some(b) = out.pending.pop_front() {
+                let write = async {
+                    s.write_all(&b.bytes).await?;
+                    s.flush().await
+                };
+                let r = tokio::time::timeout(WRITE_TIMEOUT, write).await;
+                out.unconfirmed.push_back((tokio::time::Instant::now(), b));
+                match r {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => return End::Lost(e.to_string()),
+                    Err(_) => return End::Lost("the collector takes nothing (10 s)".into()),
+                }
+                report.check();
+                continue;
             }
-            let bytes = std::mem::take(&mut out.pending);
-            out.unconfirmed
-                .push_back((tokio::time::Instant::now(), bytes, out.count));
-            out.count = 0;
-            report.check();
+        }
+        if closed && out.pending.is_empty() {
+            // Shutting down: everything written, then TLS close_notify, then the collector's
+            // close (bounded by [`stop`]).
+            let _ = s.shutdown().await;
+            while let Ok(n) = s.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+            out.confirm(tokio::time::Instant::now() + CONFIRM);
+            return End::Stopped;
         }
         // The next moment something counts as confirmed: the oldest unconfirmed batch, or the
         // connection itself (a collector that refuses the client certificate under TLS 1.3 does
@@ -318,32 +355,22 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         let next = out
             .unconfirmed
             .front()
-            .map(|(at, _, _)| *at + CONFIRM)
+            .map(|(at, _)| *at + CONFIRM)
             .or((!connected).then(|| since + CONFIRM));
+        let take = !closed && out.pending.is_empty();
         tokio::select! {
-            m = rx.recv() => match m {
+            m = rx.recv(), if take => match m {
                 Some(f) => {
                     out.add(f);
                     // More that waits, up to one batch.
-                    while out.pending.len() < BATCH {
+                    while out.pending.back().is_some_and(|b| b.bytes.len() < BATCH) {
                         match rx.try_recv() {
                             Ok(f) => out.add(f),
                             Err(_) => break,
                         }
                     }
                 }
-                None => {
-                    // Shutting down: what is written, then TLS close_notify, then the
-                    // collector's close (bounded by [`stop`]).
-                    let _ = s.shutdown().await;
-                    while let Ok(n) = s.read(&mut sink).await {
-                        if n == 0 {
-                            break;
-                        }
-                    }
-                    out.confirm(tokio::time::Instant::now() + CONFIRM);
-                    return End::Stopped;
-                }
+                None => closed = true,
             },
             r = s.read(&mut sink) => match r {
                 Ok(0) => return End::Lost("closed by the collector".into()),

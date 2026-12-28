@@ -141,9 +141,12 @@ pub struct Report {
     pub problems: Vec<Problem>,
 }
 
-/// Chain values remembered to recognise repeated lines (the SIEM gets at most a few seconds of
-/// lines again after a reconnect).
-const REPEAT_WINDOW: usize = 1 << 16;
+/// SRV-SR-64: lines the SIEM forwarder sends again after a reconnect at most (it holds back
+/// further lines while this many are unconfirmed).
+pub const MAX_RESEND: u64 = 1 << 16;
+
+/// Chain values remembered to recognise repeated lines: twice what can be sent again.
+const REPEAT_WINDOW: usize = 1 << 17;
 
 const CHAIN_KEY: &str = ",\"chain\":\"";
 
@@ -178,8 +181,10 @@ pub fn verify_with<'a>(lines: impl IntoIterator<Item = &'a str>, anchors: &[Anch
     let mut order: std::collections::VecDeque<[u8; 32]> = std::collections::VecDeque::new();
     let mut taken = 0u64;
     let mut replay: Option<u64> = None;
+    let mut last = 0usize;
     for (i, raw) in lines.into_iter().enumerate() {
         let n = i.saturating_add(1);
+        last = n;
         if r.problems.len() >= 100 {
             break;
         }
@@ -301,6 +306,10 @@ pub fn verify_with<'a>(lines: impl IntoIterator<Item = &'a str>, anchors: &[Anch
         }
         prev = Some(value);
         seq = line_seq.saturating_add(1);
+    }
+    if replay.is_some() && r.problems.len() < 100 {
+        // The log ends inside a repeat: no resend looks like that.
+        r.problems.push(Problem::Broken(last));
     }
     // Anchors the log did not reach.
     let mut left: Vec<(String, u64)> = expected
@@ -430,6 +439,9 @@ mod tests {
         short.extend_from_slice(&lines[1..3]);
         short.extend_from_slice(&lines[4..]);
         assert!(!check(&short).problems.is_empty());
+        let mut appended = lines.clone();
+        appended.push(lines[2].clone());
+        assert_eq!(check(&appended).problems, [Problem::Broken(appended.len())]);
     }
 
     #[test]

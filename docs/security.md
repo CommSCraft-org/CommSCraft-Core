@@ -1093,7 +1093,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - what the collector sends is read and dropped;
     - only what the journal has: the lines follow SRV-SR-10 (no passwords, tokens, keys or
       message content); the client key and the TLS secrets are never logged.
-  - Bounds: the queue in lines and 64 MiB, a batch 64 KiB, 10 s per address for the handshake,
+  - Bounds: the queue in lines, 64 MiB of lines waiting or unconfirmed, 65 536 lines
+    unconfirmed (what `--verify-audit` recognises as repeated is twice that), a batch 64 KiB, 10 s per address for the handshake,
     10 s for a write, 2 s unconfirmed, 5 s at the end, at most 8 addresses per name.
   - Frameworks: see "SIEM forwarding against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.

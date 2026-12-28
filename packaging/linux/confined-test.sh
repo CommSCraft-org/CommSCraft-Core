@@ -153,9 +153,30 @@ load() {
         --prefix load --count 3 --rate 5 --watch 1 --hold 2 --authorized || fail "load generator: $1"
 }
 
-# The collector requires the client certificate and prints what it receives (both runs).
-openssl s_server -accept 6514 -cert "$T/siem.pem" -key "$T/siem.key" -CAfile "$T/ca.pem" \
-    -Verify 1 -verify_return_error -naccept 2 -quiet > "$T/siem.out" 2> "$T/siem.err" < /dev/null &
+# The collector (RFC 5425 over TLS) requires the client certificate and appends what it
+# receives (every connection, both runs).
+cat > "$T/siem.py" <<'EOF'
+import socket, ssl, sys, threading
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.verify_mode = ssl.CERT_REQUIRED
+ctx.load_verify_locations(sys.argv[1])
+ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+out = open(sys.argv[4], "ab", buffering=0)
+lock = threading.Lock()
+def serve(c):
+    try:
+        with ctx.wrap_socket(c, server_side=True) as s:
+            while data := s.recv(65536):
+                with lock:
+                    out.write(data)
+    except (OSError, ssl.SSLError) as e:
+        print("collector:", e, file=sys.stderr, flush=True)
+l = socket.create_server(("127.0.0.1", 6514))
+while True:
+    c, _ = l.accept()
+    threading.Thread(target=serve, args=(c,), daemon=True).start()
+EOF
+python3 -I "$T/siem.py" "$T/ca.pem" "$T/siem.pem" "$T/siem.key" "$T/siem.out" 2> "$T/siem.err" &
 SIEM=$!
 sleep 1
 systemctl start commscraft-core.service
@@ -176,7 +197,8 @@ sleep 1
 kill "$SIEM" 2>/dev/null || :
 wait "$SIEM" 2>/dev/null || :
 grep -q '"type":"chain-start"' "$T/siem.out" && grep -q '"event":"sign-in"' "$T/siem.out" ||
-    { cat "$T/siem.err" >&2; fail "the SIEM's collector got no audit lines"; }
+    { cat "$T/siem.err" >&2; journalctl -q --no-pager -o cat -u commscraft-core | grep syslog >&2
+      fail "the SIEM's collector got no audit lines"; }
 d=$(denials)
 [ -z "$d" ] || fail "denials while the server worked:
 $d"
