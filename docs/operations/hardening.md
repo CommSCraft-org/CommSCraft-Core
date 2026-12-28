@@ -53,7 +53,8 @@ full list with owners is [`docs/bsi/kompendium-2023.tsv`](../bsi/kompendium-2023
   (SRV-SR-64) are each a CA of their own that issues only those certificates.
 - [ ] **Keys at rest**: persistent chat key, end-to-end meeting root (`[e2ee] key_file`) and
   relay secret are 256-bit random files (`commscraft-core-admin e2ee-key`, `head -c 32
-  /dev/urandom`); kept only on the nodes that need them; rotated as in the operations handbook.
+  /dev/urandom`); kept only on the nodes that need them; rotated as in the operations handbook
+  (the persistent chat key cannot be rotated yet).
   SRV-SR-16, SRV-SR-24, SRV-SR-53, CON.1.A4.
 - [ ] **Database**: PostgreSQL with TLS, client certificate and synchronous replication as in
   `deploy/README.md`, step 5 (a password in the connection string is refused). APP.4.3.A16.

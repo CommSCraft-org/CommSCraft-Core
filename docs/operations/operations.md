@@ -51,9 +51,9 @@ Day-to-day operation of a CommSCraft Core pool. Installation and every configura
 - The journal has every line as JSON (`journalctl -u commscraft-core -o cat`); lines never carry
   passwords, tickets, keys or message content (SRV-SR-10).
 - Check the chain regularly and after every incident, against the anchors:
-  `journalctl -u commscraft-core -o cat | commscraft-core --verify-audit - --anchors CONFIG`.
-  Run it as the user `commscraft` (with `--anchors` it opens the store with the server's
-  credentials). The SIEM's copy checks the same way; lines sent again after a reconnect show as "repeated".
+  `journalctl -u commscraft-core -o cat | sudo -u commscraft commscraft-core --verify-audit - --anchors CONFIG`
+  (journalctl as root or a journal reader; the verifier as `commscraft`, which opens the store
+  with the server's credentials). The SIEM's copy checks the same way; lines sent again after a reconnect show as "repeated".
   With `--anchors` give the whole retained log: every anchored run must be in it, so a
   shortened period (`--since`) reports the older runs as `MissingRun`.
 - Keep the journal as long as the organisation's retention requires (`SystemMaxUse`,
@@ -80,6 +80,7 @@ Day-to-day operation of a CommSCraft Core pool. Installation and every configura
 | End-to-end meeting root (`[e2ee] key_file`) | new key from `commscraft-core-admin e2ee-key`, the old one to `previous_key_files` (at most 3) for seven days, the same on every front end |
 | Kerberos keytab | new key version in the directory; keep the old key version in the keytab next to the new one until issued service tickets expired; restart node by node |
 | Identity provider keys | fetched automatically; `commscraft-core-admin oidc-refresh` to fetch now |
+| Persistent chat key | cannot be rotated yet: the stored chats stay encrypted with it (a new key makes them unreadable) |
 | SIEM client certificate | new files in place, restart (connections are full handshakes) |
 
 ## Backup

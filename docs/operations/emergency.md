@@ -55,16 +55,18 @@ check the audit chain (`--verify-audit`) once the situation is stable.
 | Server certificate key | revoke at the CA, new key and certificate, restart node by node | check clients connect (`check-tls.sh`) |
 | Cluster node key | take the node out of the pool; the server checks no revocation lists, so a stolen node certificate stays valid at the peers until it expires: rotate the cluster CA (`deploy/README.md`, "Cluster") or rely on short-lived CSI certificates | revoke at the CA for the record |
 | Admin client certificate | remove its fingerprint from `[admin]` and restart node by node (that is what shuts it out; no revocation lists are checked) | revoke at the CA; review the audit log for that administrator's requests |
-| Kerberos keytab | new key version in the directory (the old keytab stops working), new keytab, restart | review sign-ins in the audit log |
+| Kerberos keytab | new key version in the directory, a new keytab with only the new key version (unlike a routine rotation, no overlap), restart | review sign-ins in the audit log |
 | Identity provider signing key | `commscraft-core-admin oidc-invalidate KEY-ID` (none named: all keys; approved by a second administrator when `oidc` is in `dual_control`), then `oidc-refresh` once the provider has new keys (SRV-SR-42) | add the key ID to `oidc.denied_key_ids` so that it stays refused after a restart |
 | Relay secret | new `secret_file` without `previous_secret_file` on every front end and relay, restart them all (old tokens are refused) | – |
 | End-to-end meeting root | new `key_file` without `previous_key_files`, restart all front ends (the old root is no longer announced) | – |
+| Persistent chat key | take persistent chat out of service and keep the stored chats away from the key's holders; the key cannot be rotated yet | – |
 
 ## An account is compromised
 
 - `commscraft-core-admin user-put SIP PRINCIPAL --disabled` or `user-delete SIP` (approved by a
   second administrator under the four-eyes principle); disable it in the directory too, so that
-  no new Kerberos tickets are issued.
+  no new Kerberos tickets are issued. An account in `[[users]]` of the configuration: remove the
+  entry and restart node by node (these accounts also sign in while the store is stale).
 - Every node then ends its sessions, registrations and media permissions within
   `directory_poll_seconds` (SRV-SR-34); new sign-ins are refused. Review its activity in the audit log
   (sign-ins, peers).
