@@ -11,8 +11,9 @@
 #     restart;
 #   - no denial of the server was logged while it worked;
 #   - the media relay listens on its default TURN ports (3478 UDP, 5349 TLS);
-#   - and the confinement holds: run in the domain or profile (which it enters, `--version`
-#     answers), the program cannot read a file that the file modes let anyone read.
+#   - and the confinement holds: started by systemd as root, the program runs (`--version`) but
+#     cannot read a file that the file modes let anyone read, and the denial names its domain
+#     or profile.
 set -eu
 
 P=$(realpath "$1")
@@ -158,17 +159,23 @@ $d"
 
 # The confinement holds: in the domain or profile the program runs, but cannot read a file that
 # the file modes let anyone read (labelled var_t under SELinux, outside the profile's paths).
-case "$MAC" in
-selinux) run() { runcon system_u:system_r:commscraft_core_t:s0 "$@"; } ;;
-apparmor) run() { aa-exec -p commscraft-core -- "$@"; } ;;
-esac
-run /usr/bin/commscraft-core --version | grep -q '^commscraft-core ' || fail "cannot run in the domain or profile"
+# run UNIT COMMAND...: started by systemd as root, as the service is (the caller's own domain
+# may not enter the server's, nor may the server write to the caller's pipes); its output from
+# the journal, its exit code from systemd-run.
+run() {
+    u=$1; shift
+    rc=0
+    systemd-run --quiet --wait --collect --unit "$u" "$@" || rc=$?
+    journalctl -q --no-pager -o cat -u "$u"
+    return "$rc"
+}
+run confined-test-version /usr/bin/commscraft-core --version | grep -q '^commscraft-core ' || fail "cannot run in the domain or profile"
 mkdir -p /srv/confined-test
 cp "$E/config.toml" /srv/confined-test/secret.toml
 chmod 0644 /srv/confined-test/secret.toml
 [ "$MAC" != selinux ] || restorecon -R /srv/confined-test
 mark
-out=$(run /usr/bin/commscraft-core --check-config /srv/confined-test/secret.toml 2>&1) &&
+out=$(run confined-test-secret /usr/bin/commscraft-core --check-config /srv/confined-test/secret.toml 2>&1) &&
     fail "read /srv/confined-test/secret.toml"
 rm -rf /srv/confined-test
 case "$out" in
@@ -176,5 +183,6 @@ case "$out" in
 *) fail "refused for another reason: $out" ;;
 esac
 sleep 1
+# The denial names the file and the server's domain or profile (the filter in denials).
 denials | grep -q secret.toml || fail "no denial logged for secret.toml"
 echo "confined test passed: $(basename "$P") as $LABEL"
