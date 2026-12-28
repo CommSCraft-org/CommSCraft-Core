@@ -1,0 +1,5 @@
+# File contexts of the CommSCraft Core (SRV-SR-63). The admin tool stays unconfined: an
+# administrator runs it.
+/usr/bin/commscraft-core	--	gen_context(system_u:object_r:commscraft_core_exec_t,s0)
+/etc/commscraft-core(/.*)?		gen_context(system_u:object_r:commscraft_core_etc_t,s0)
+/var/lib/commscraft-core(/.*)?		gen_context(system_u:object_r:commscraft_core_var_lib_t,s0)

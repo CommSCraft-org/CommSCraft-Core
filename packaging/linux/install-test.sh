@@ -6,6 +6,9 @@
 # system SQLite is not linked – then installs the same package again (the update path: scripts
 # run with an existing installation, a configuration of the operator stays), and removes it
 # (programs, units and the links of enabled nodes gone, the operator's configuration kept).
+# The confinement (SRV-SR-63): with the framework's tools installed first, the SELinux module is
+# in the policy store (and gone after removal) or the AppArmor profile parses against the
+# system's abstractions; containers enforce neither, packaging/linux/confined-test.sh does.
 set -eu
 
 P=$(realpath "$1")
@@ -38,7 +41,25 @@ check_etc() {
     [ "$m" = "750 root commscraft" ] || fail "/etc/commscraft-core is $m $1"
 }
 
+# The package's framework, from its contents.
+case "$KIND" in
+apt) MAC=apparmor ;;
+*) if rpm -qlp "$P" | grep -q '/selinux/packages/'; then MAC=selinux; else MAC=apparmor; fi ;;
+esac
+# extra PACKAGE...: the framework's tools, where the system's repositories have them.
+extra() {
+    case "$KIND" in
+    apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$@" ;;
+    dnf) dnf -y -q install "$@" ;;
+    zypper) zypper --non-interactive install "$@" ;;
+    esac
+}
 [ "$KIND" != apt ] || apt-get update -q
+case "$MAC.$KIND" in
+selinux.*) extra selinux-policy-targeted policycoreutils || echo "no SELinux tools here" ;;
+apparmor.zypper) extra apparmor-parser apparmor-abstractions || echo "no AppArmor tools here" ;;
+apparmor.*) extra apparmor || echo "no AppArmor tools here" ;;
+esac
 pm install
 
 commscraft-core --version | grep -q '^commscraft-core ' || fail "commscraft-core does not run"
@@ -68,6 +89,28 @@ for b in /usr/bin/commscraft-core /usr/bin/commscraft-core-admin; do
     case "$libs" in *"not found"*) fail "$b: $libs" ;; *sqlite*) fail "$b links the system SQLite" ;; esac
 done
 
+case "$MAC" in
+selinux)
+    if command -v semodule >/dev/null; then
+        semodule -l | grep -qx commscraft_core || fail "SELinux module not installed"
+        [ "$(matchpathcon -n /usr/bin/commscraft-core)" = system_u:object_r:commscraft_core_exec_t:s0 ] ||
+            fail "no file context for /usr/bin/commscraft-core"
+    else
+        echo "SELinux check skipped: no semodule"
+    fi
+    ;;
+apparmor)
+    [ -f /etc/apparmor.d/commscraft-core ] || fail "no AppArmor profile"
+    if command -v apparmor_parser >/dev/null; then
+        apparmor_parser -Q -K -T /etc/apparmor.d/commscraft-core || fail "AppArmor profile does not parse"
+    else
+        echo "AppArmor check skipped: no apparmor_parser"
+    fi
+    [ "$KIND" != apt ] || dpkg-query -W -f='${Conffiles}' commscraft-core | grep -q apparmor.d/commscraft-core ||
+        fail "AppArmor profile not a configuration file"
+    ;;
+esac
+
 # The update path: an operator's configuration stays.
 echo '# operator' > /etc/commscraft-core/config.toml
 pm reinstall
@@ -83,4 +126,7 @@ pm remove
 [ ! -e /usr/bin/commscraft-core ] || fail "program left after removal"
 [ ! -e /usr/lib/systemd/system/commscraft-core.service ] || fail "unit left after removal"
 [ -f /etc/commscraft-core/config.toml ] || fail "the operator's configuration was removed"
+if [ "$MAC" = selinux ] && command -v semodule >/dev/null; then
+    ! semodule -l | grep -qx commscraft_core || fail "SELinux module left after removal"
+fi
 echo "install test passed: $(basename "$P")"

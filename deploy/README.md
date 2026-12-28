@@ -28,6 +28,34 @@ capability; an edge on port 443 adds `CAP_NET_BIND_SERVICE` in a drop-in
 (`systemctl edit commscraft-core@NAME`: `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` and
 `AmbientCapabilities=CAP_NET_BIND_SERVICE`).
 
+### Mandatory access control (SELinux, AppArmor)
+
+The packages confine the server (SRV-SR-63; BSI SYS.1.3.A10). On RHEL 9/10 and compatible and on
+SLES 16 the package installs the SELinux policy module `commscraft_core` (domain
+`commscraft_core_t`; sources in `packaging/linux/selinux/`, built against the distribution's
+policy, installed at priority 200); on Debian, Ubuntu and SLES 15 it loads the AppArmor
+profile `/etc/apparmor.d/commscraft-core` (a configuration file: changes stay on updates).
+Both enforce: the server reads `/etc/commscraft-core`, writes `/var/lib/commscraft-core` and
+the Kerberos replay cache in its private `/var/tmp`, listens and connects on the network, and
+may do nothing else – no other files, no programs, no ptrace. `commscraft-core-admin` stays
+unconfined (an administrator runs it).
+
+- Check: `ps -eZ | grep commscraft-core` shows `commscraft_core_t` (SELinux) or
+  `commscraft-core (enforce)` (AppArmor).
+- Keys, certificates or trust anchors outside `/etc/commscraft-core` and the system's
+  certificate folders: SELinux – label them `commscraft_core_etc_t`
+  (`semanage fcontext -a -t commscraft_core_etc_t '/srv/keys(/.*)?'`, then `restorecon -R`);
+  AppArmor – add read rules in `/etc/apparmor.d/local/commscraft-core` and reload
+  (`apparmor_parser -r /etc/apparmor.d/commscraft-core`).
+- Ports: SIP (5061), HTTPS (443, 8443), TURN (3478, 5349) and the unreserved and ephemeral
+  ranges need nothing; another port the SELinux policy assigns to another service gets the
+  type `commscraft_core_port_t` (`semanage port -m -t commscraft_core_port_t -p tcp PORT`;
+  `-a` for a port without a type).
+- Denials: `ausearch -m AVC -c commscraft-core` or `journalctl -k | grep 'apparmor="DENIED"'`.
+  Never switch the framework off for the server; send what it denied as a bug report.
+- The `packages` workflow tests both enforcing (Rocky Linux 9 and 10, Ubuntu 24.04;
+  `packaging/linux/confined-test.sh`, `docs/security-tests.md` SRV-SR-63).
+
 ## Steps (manual installation)
 
 1. User and folders: system user and group `commscraft`; `/etc/commscraft-core` (0750 root:commscraft).

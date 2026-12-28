@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-26 (SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-28 (SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -1009,6 +1009,44 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     message.
   - Frameworks: see "Delivery-service messages in parts against the security frameworks"; the
     client's side is its SR-108.
+- **SRV-SR-63** The packages confine the server with the system's mandatory access control.
+  - Threat: an exploited flaw in the server (all its network input is hostile) runs with
+    everything its user may do: read other services' files and secrets readable by others,
+    run programs, write wherever the user may, and spread from there. The systemd hardening
+    of the unit narrows this, but not per file and not where the unit is replaced.
+  - Technique: the framework of each target, enforcing, installed and loaded by the package
+    before the service may start again:
+    - RHEL 9/10 and compatible, SLES 16: the SELinux policy module `commscraft_core`
+      (`packaging/linux/selinux/`), built against the distribution's own policy when the
+      package is built (a missing interface fails the build), installed at priority 200; the
+      package requires at least the policy it was built against. Domain
+      `commscraft_core_t`, entered only through `/usr/bin/commscraft-core`
+      (`commscraft_core_exec_t`).
+    - Debian, Ubuntu, SLES 15: the AppArmor profile `commscraft-core`
+      (`/etc/apparmor.d/commscraft-core`, a configuration file, with a local include).
+    - Both allow: read `/etc/commscraft-core` (configuration, certificates, keys, keytab;
+      own type), read and write `/var/lib/commscraft-core` (store, audit chain; own type,
+      nothing executable), the Kerberos replay cache in the unit's private `/var/tmp`, the
+      system's names, time zone, trust anchors and Kerberos configuration, the processors
+      and the cgroup's CPU quota; TCP and UDP sockets, binding SIP, HTTPS, TURN and the
+      unreserved and ephemeral ports (other ports: `commscraft_core_port_t`), connecting to LDAP,
+      PostgreSQL (also its Unix socket), HTTPS and unreserved ports; the capability to bind
+      port 443 only (the unit grants it only where it is needed).
+    - Nothing else: no other files, no programs but itself (the configuration check), no
+      ptrace, no other capability (no `dac_override`, `setuid`, `sys_admin`). The admin tool
+      stays unconfined: an administrator runs it.
+    - A system that has the framework but fails to load it is told so by the package; the
+      service would run unconfined, as on a system without the framework.
+  - Tests (`packages` workflow): every package's installation test finds the module in the
+    policy store with its file contexts, or the profile parsing against the system's
+    abstractions and registered as a configuration file; the module is gone after removal.
+    Enforcing: on Rocky Linux 9 and 10 in a virtual machine (SELinux) and on Ubuntu 24.04
+    (AppArmor) the packaged server runs in its domain or profile, gets ready, serves three
+    endpoints of the load generator (sign-in, presence, IM), also after a restart, writes its
+    store and audit chain, and logs no denial; run in the domain or profile, the program
+    is denied a file that the file modes let anyone read (and the denial is logged); the
+    media relay listens on its default TURN ports.
+  - Frameworks: see "Mandatory access control against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1393,6 +1431,19 @@ Checked before the build (SRV-SR-62); the client's side is its SR-108.
 | NIST SC-5 (inference). SRV-SR-61 | Content never in parts (400), so its allowance counts every content message as it came | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST SI-10 (High, documented). BSI CON.8.A5 (documented) | A part decodes by the library's bounded framing (count 2 … 5, index below count, data not empty and at most a part's size, nothing after it); a broken one is refused (400) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST AU-2, AU-9 (control titles) | Parts are as unread as single messages: nothing of them is logged | Named here |
+
+## Mandatory access control against the security frameworks
+
+Checked before the build (SRV-SR-63).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| BSI SYS.1.3.A10 (S, documented: services protected by an individual security architecture, e.g. AppArmor or SELinux) | Own SELinux domain or AppArmor profile, enforcing, installed and loaded by the package | `packages` workflow: `install-test.sh` (module in the store, profile parses), job `confined` (`confined-test.sh`) |
+| BSI SYS.1.3.A16 (H, documented: system calls limited for exposed services; profiles reviewed and new ones written where needed) | A profile of its own instead of an unconfined service; the unit's system call filter (`@system-service` without `@privileged @resources`) stays | Job `confined`: no denial while the server works, a world-readable file outside its paths denied |
+| NIST AC-6, CM-7 (control titles: least privilege, least functionality); SC-39 (High, documented: process isolation) | Only the server's own files, sockets and ports; no programs, ptrace or capability beyond binding port 443 | Job `confined` |
+| NIST AC-3 (control title) | The policy decides independently of the file modes: a file anyone may read under the modes stays closed to the domain | Job `confined`: a world-readable file outside its paths denied in the domain or profile, the denial logged |
+| NIST SI-4 (control title) | Denials go to the audit log or the kernel log, which the SIEM collects | Named here; `deploy/README.md` |
+| IEC 62443-3-3 SR 5.4, IEC 62443-4-2 CR 7.7 (inference: application partitioning, least functionality). ENS op.exp.2 (inference: security configuration). CIS Controls v8.1 4.1 (inference: secure configuration process) | Confinement shipped enforcing, no step for the operator | Job `confined` |
 
 ## Application sharing against the security frameworks
 

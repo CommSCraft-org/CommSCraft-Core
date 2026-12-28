@@ -13,6 +13,11 @@
 #   /usr/lib/tmpfiles.d/commscraft-core.conf (/etc/commscraft-core 0750 root:commscraft)
 #   /usr/share/doc/commscraft-core/ (README, configuration and krb5.conf examples, TLS check)
 #   /usr/share/licenses/commscraft-core/ (MIT, Apache-2.0)
+#   the server's mandatory access control (SRV-SR-63): on the RHEL family and SLES 16 the
+#     SELinux policy module /usr/share/selinux/packages/targeted/commscraft_core.pp.bz2, built
+#     here against the distribution's policy and installed by the package; on Debian, Ubuntu
+#     and SLES 15 the AppArmor profile /etc/apparmor.d/commscraft-core (a configuration file),
+#     loaded by the package. Both are enforcing, loaded before the service may start again.
 # The package creates the user and the configuration folder, never a configuration, a key or a
 # keytab; it neither enables nor starts the service (that needs the operator's configuration),
 # restarts it on an update only if it runs, and stops it on removal. The database is migrated
@@ -35,6 +40,15 @@ PKG=commscraft-core
 # The distribution and its version, for the file name (e.g. debian13, rocky9.7).
 DIST=$(. /etc/os-release && echo "$ID$VERSION_ID")
 BIN=${CARGO_TARGET_DIR:-target}/release
+# The target's mandatory access control (SRV-SR-63): SELinux on the RHEL family (Rocky, Alma
+# and RHEL name rhel or fedora in ID_LIKE) and on SLES 16, AppArmor on Debian, Ubuntu and SLES 15.
+# (Patterns in parentheses: bash 5.1 misreads a bare `pattern)` inside a command substitution.)
+MAC=$(. /etc/os-release && case " $ID ${ID_LIKE:-} " in
+(*" rhel "* | *" fedora "*) echo selinux ;;
+(*" suse "* | *" opensuse "*) case "$VERSION_ID" in (15*) echo apparmor ;; (*) echo selinux ;; esac ;;
+(*) echo apparmor ;;
+esac)
+SEMODULE=/usr/share/selinux/packages/targeted/commscraft_core.pp.bz2
 SUMMARY="CommSCraft Core – server for CommSCraft Connect"
 DESCRIPTION="A highly available communication server for the CommSCraft Connect client:
 registrar and authentication (Kerberos, TLS-DSK, OIDC tokens), presence, instant messaging,
@@ -75,14 +89,61 @@ install -m 0644 deploy/README.md deploy/config.example.toml deploy/krb5.conf.exa
     "$R/usr/share/doc/$PKG/"
 install -m 0755 deploy/check-tls.sh "$R/usr/share/doc/$PKG/"
 install -m 0644 LICENSE-MIT LICENSE-APACHE "$R/usr/share/licenses/$PKG/"
+case "$MAC" in
+selinux)
+    # Compiled against this distribution's reference policy; a missing interface fails here.
+    mkdir -p "$W/selinux" "$R${SEMODULE%/*}"
+    cp packaging/linux/selinux/commscraft_core.* "$W/selinux/"
+    make -C "$W/selinux" -f /usr/share/selinux/devel/Makefile commscraft_core.pp
+    bzip2 -9 -c "$W/selinux/commscraft_core.pp" > "$R$SEMODULE"
+    chmod 0644 "$R$SEMODULE"
+    ;;
+apparmor)
+    mkdir -p "$R/etc/apparmor.d"
+    install -m 0644 packaging/linux/apparmor/commscraft-core "$R/etc/apparmor.d/$PKG"
+    ;;
+esac
 
 # Maintainer script bodies, shared by both formats.
-AFTER='systemd-sysusers /usr/lib/sysusers.d/commscraft-core.conf || :
-systemd-tmpfiles --create /usr/lib/tmpfiles.d/commscraft-core.conf || :
-if [ -d /run/systemd/system ]; then
+SETUP='systemd-sysusers /usr/lib/sysusers.d/commscraft-core.conf || :
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/commscraft-core.conf || :'
+RESTART='if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
     systemctl try-restart commscraft-core.service '"'commscraft-core@*.service'"' || :
 fi'
+# The confinement is in force before the service may start again (SRV-SR-63), and leaves after
+# the service stopped, while the profile file is still there (before rpm removes it). Where the
+# system has the framework but loading fails, the package says so (the service would run
+# unconfined); systems without it (containers) skip the step. The steps are those of the
+# selinux-policy-devel RPM macros, written out: the same body serves DEB and RPM, and the policy
+# stays a dependency only where it is installed (containers without it need none).
+case "$MAC" in
+selinux)
+    # semodule loads the new policy itself where SELinux is enabled (no other tool needed).
+    CONFINE='if [ -x /usr/sbin/semodule ] && [ -d /etc/selinux/targeted ]; then
+    /usr/sbin/semodule -s targeted -X 200 -i '"$SEMODULE"' ||
+        echo "commscraft-core: SELinux policy module not installed, the server runs unconfined" >&2
+    if [ -e /sys/fs/selinux/enforce ]; then
+        /usr/sbin/restorecon -R /usr/bin/commscraft-core /etc/commscraft-core /var/lib/commscraft-core 2>/dev/null || :
+    fi
+fi'
+    UNCONFINE='if [ -x /usr/sbin/semodule ] && [ -d /etc/selinux/targeted ]; then
+    /usr/sbin/semodule -s targeted -X 200 -r commscraft_core || :
+fi'
+    ;;
+apparmor)
+    CONFINE='if command -v apparmor_parser >/dev/null && [ -r /sys/kernel/security/apparmor/profiles ]; then
+    apparmor_parser -r -T -W /etc/apparmor.d/commscraft-core ||
+        echo "commscraft-core: AppArmor profile not loaded, the server runs unconfined" >&2
+fi'
+    UNCONFINE='if command -v apparmor_parser >/dev/null && [ -r /sys/kernel/security/apparmor/profiles ]; then
+    apparmor_parser -R /etc/apparmor.d/commscraft-core 2>/dev/null || :
+fi'
+    ;;
+esac
+AFTER="$SETUP
+$CONFINE
+$RESTART"
 BEFORE_REMOVE='if [ -d /run/systemd/system ]; then
     systemctl stop commscraft-core.service '"'commscraft-core@*.service'"' || :
 fi
@@ -122,7 +183,10 @@ Description: $SUMMARY
 $(printf '%s\n' "$DESCRIPTION" | sed 's/^/ /')
 EOF
     printf '#!/bin/sh\nset -e\n%s' "$(when '"$1" = configure' "$AFTER")" > "$R/DEBIAN/postinst"
-    printf '#!/bin/sh\nset -e\n%s' "$(when '"$1" = remove' "$BEFORE_REMOVE")" > "$R/DEBIAN/prerm"
+    printf '#!/bin/sh\nset -e\n%s' "$(when '"$1" = remove' "$BEFORE_REMOVE
+$UNCONFINE")" > "$R/DEBIAN/prerm"
+    # The profile is the operator's to adapt: dpkg keeps changes on updates.
+    echo "/etc/apparmor.d/$PKG" > "$R/DEBIAN/conffiles"
     printf '#!/bin/sh\nset -e\n%s\n' "$AFTER_REMOVE" > "$R/DEBIAN/postrm"
     chmod 0755 "$R/DEBIAN/postinst" "$R/DEBIAN/prerm" "$R/DEBIAN/postrm"
     dpkg-deb --root-owner-group --build "$R" "$OUT/$PKG-$PKG_VERSION-$DIST-$(uname -m).deb"
@@ -138,6 +202,13 @@ URL: https://github.com/CommSCraft-org/CommSCraft-Core
 Requires: ca-certificates
 Requires: systemd
 Requires(post): systemd
+$(if [ "$MAC" = selinux ]; then
+        # The module is built against this policy version: an older policy may lack its types.
+        V=$(rpm -q --qf '%{VERSION}' selinux-policy-devel)
+        echo "Requires: (selinux-policy-targeted >= $V if selinux-policy-targeted)"
+        echo "Requires(post): (policycoreutils if selinux-policy-targeted)"
+        echo "Requires(preun): (policycoreutils if selinux-policy-targeted)"
+    fi)
 %global debug_package %{nil}
 %global __os_install_post %{nil}
 
@@ -151,7 +222,8 @@ cp -a $R/. %{buildroot}/
 $AFTER
 
 %preun
-$(when '"$1" -eq 0' "$BEFORE_REMOVE")
+$(when '"$1" -eq 0' "$BEFORE_REMOVE
+$UNCONFINE")
 
 %postun
 $AFTER_REMOVE
@@ -163,6 +235,10 @@ $AFTER_REMOVE
 /usr/lib/systemd/system/commscraft-core*.service
 /usr/lib/sysusers.d/$PKG.conf
 /usr/lib/tmpfiles.d/$PKG.conf
+$(case "$MAC" in
+    (selinux) echo "$SEMODULE" ;;
+    (apparmor) echo "%config(noreplace) /etc/apparmor.d/$PKG" ;;
+    esac)
 EOF
     rpmbuild --define "_topdir $W/rpm" --define "_rpmdir $OUT" \
         --define "_rpmfilename $PKG-$PKG_VERSION-$DIST-%{ARCH}.rpm" -bb "$W/$PKG.spec"
