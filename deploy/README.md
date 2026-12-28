@@ -615,6 +615,41 @@ journalctl -u commscraft-core -o cat | commscraft-core --verify-audit - \
 With SQLite the anchors are on the same host. Use PostgreSQL on other hosts, and forward the
 log to the SIEM, for protection against an attacker on the node.
 
+### SIEM: syslog over TLS (optional)
+
+`[syslog]` sends every log line also to the SIEM's collector (SRV-SR-64): syslog messages
+(RFC 5424) over TLS with mutual authentication (RFC 5425, port 6514; TLS 1.3 preferred, 1.2
+with ECDHE and AES-GCM, the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768
+first). The message is the sealed JSON line itself, so `commscraft-core --verify-audit` checks
+the SIEM's copy as it checks the journal (the run's `chain-start` record included).
+
+- PRI: the facility of `facility` (default `local0`); severity critical for `fatal`, warning
+  for `warn`, notice for `audit`, informational for the rest. MSGID: the line's type
+  (`audit`, `info`, …). HOSTNAME: `hostname` or `server.fqdn`; APP-NAME `commscraft-core`;
+  PROCID the process ID.
+- The collector must name the host of `server` in its certificate, issued by `ca`; it should
+  require the node's client certificate (`certificate`, `private_key`) and, ideally, check its
+  name. A DNS name with several addresses is tried address by address (a collector pair).
+- The journal stays the complete copy. The server never waits for the collector: lines queue
+  (`queue`, default 10 000) while it is away; a full queue drops lines, counts them
+  (`commscraft_syslog_dropped`) and says so once a minute. A line the collector did not take is
+  sent again after a reconnect (1 s, doubling up to 60 s), so the SIEM may see a line twice
+  (the same `seq` and `chain`). `/metrics` also has `commscraft_syslog_sent` and
+  `commscraft_syslog_connected`. The negotiated TLS version, cipher suite and group are logged
+  at each connection.
+- Example collector, rsyslog 8.2504 with OpenSSL 3.5 (tested):
+
+```
+module(load="imtcp" StreamDriver.Name="ossl" StreamDriver.Mode="1"
+       StreamDriver.AuthMode="x509/name" PermittedPeer=["pool01.example.org"]
+       StreamDriver.CAFile="/etc/rsyslog-tls/ca.pem" StreamDriver.CertFile="/etc/rsyslog-tls/siem.pem"
+       StreamDriver.KeyFile="/etc/rsyslog-tls/siem.key"
+       gnutlsPriorityString="MinProtocol=TLSv1.3\nGroups=SecP384r1MLKEM1024:SecP256r1MLKEM768")
+template(name="core" type="string" string="%msg%\n")
+ruleset(name="core") { action(type="omfile" file="/var/log/commscraft-core.log" template="core") stop }
+input(type="imtcp" port="6514" ruleset="core")
+```
+
 Kerberos realm on the client: since CommSCraft 1.7.7 the principal is the user name in UPN form,
 else the user in the domain given as DNS name (domain field, `--domain`), else in the SIP domain.
 When the SIP domain differs from the Active Directory domain, users enter the AD DNS domain.

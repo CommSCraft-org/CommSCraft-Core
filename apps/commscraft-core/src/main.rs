@@ -24,6 +24,7 @@ mod relay;
 #[cfg(test)]
 mod secrets_tests;
 mod server;
+mod syslog;
 mod tls;
 mod web;
 mod ws;

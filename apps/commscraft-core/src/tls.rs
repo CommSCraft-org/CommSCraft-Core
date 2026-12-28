@@ -31,6 +31,32 @@ pub(crate) fn identity(cert: &Path, key: &Path) -> Result<Identity, String> {
     Ok((chain, key))
 }
 
+/// A client with a certificate of its own, trusting only `ca` (edge tunnels, the SIEM): the
+/// server profile, TLS 1.3 and 1.2.
+pub(crate) fn mutual_client_config(
+    ca: &Path,
+    cert: &Path,
+    key: &Path,
+    what: &str,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    for c in CertificateDer::pem_file_iter(ca).map_err(|e| format!("{}: {e}", ca.display()))? {
+        let c = c.map_err(|e| format!("{}: {e}", ca.display()))?;
+        roots.add(c).map_err(|e| format!("{}: {e}", ca.display()))?;
+    }
+    if roots.is_empty() {
+        return Err(format!("{}: no certificate", ca.display()));
+    }
+    let (chain, key) = identity(cert, key)?;
+    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_client_auth_cert(chain, key)
+        .map_err(|e| format!("{what}: {e}"))?;
+    Ok(Arc::new(cfg))
+}
+
 /// Loads certificate chain and key and builds the server configuration (no client
 /// certificates on the SIP port; TLS-DSK runs inside SIP). `alpn`: offered protocols.
 pub fn server_config(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {

@@ -256,3 +256,14 @@ sip = "sip:alice@example.org"
 # private_key = "/etc/commscraft-core/tls/frontend-client.key"
 # web_url = "https://edge1.example.org"   # the edges' public origin: clients outside reach the
 #                                         # address book services there (DPoP tokens only)
+
+# Every log line also to the SIEM: syslog (RFC 5424) over TLS with mutual authentication
+# (RFC 5425, port 6514), the same hash-chained lines as the journal (SRV-SR-64).
+# [syslog]
+# server = "siem.example.org:6514"                       # the collector; its certificate names the host
+# ca = "/etc/commscraft-core/tls/siem-ca.pem"           # CA of the collector's certificate
+# certificate = "/etc/commscraft-core/tls/siem-client.pem"   # this node's client certificate
+# private_key = "/etc/commscraft-core/tls/siem-client.key"   # 0600, commscraft
+# facility = "local0"     # daemon, auth, authpriv, audit, local0 … local7
+# hostname = "pool01.example.org"   # HOSTNAME of the messages; default: server.fqdn
+# queue = 10000           # lines waiting for the collector (100 … 1000000); beyond, counted as dropped

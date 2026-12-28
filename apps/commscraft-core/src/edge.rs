@@ -1284,28 +1284,7 @@ pub fn start_links(link: &EdgeLink, ctx: LinkContext) -> Result<(), String> {
 
 /// TLS for the tunnels: the server profile, the edges' CA, our client certificate.
 fn client_config(link: &EdgeLink) -> Result<Arc<rustls::ClientConfig>, String> {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::CertificateDer;
-    let mut roots = rustls::RootCertStore::empty();
-    for c in CertificateDer::pem_file_iter(&link.ca)
-        .map_err(|e| format!("{}: {e}", link.ca.display()))?
-    {
-        let c = c.map_err(|e| format!("{}: {e}", link.ca.display()))?;
-        roots
-            .add(c)
-            .map_err(|e| format!("{}: {e}", link.ca.display()))?;
-    }
-    if roots.is_empty() {
-        return Err(format!("{}: no certificate", link.ca.display()));
-    }
-    let (chain, key) = crate::tls::identity(&link.certificate, &link.private_key)?;
-    let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(crate::tls::provider()))
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| e.to_string())?
-        .with_root_certificates(roots)
-        .with_client_auth_cert(chain, key)
-        .map_err(|e| format!("edge_link: {e}"))?;
-    Ok(Arc::new(cfg))
+    crate::tls::mutual_client_config(&link.ca, &link.certificate, &link.private_key, "edge_link")
 }
 
 /// Keeps one edge connected, waiting longer after each failure (1 s up to 30 s).

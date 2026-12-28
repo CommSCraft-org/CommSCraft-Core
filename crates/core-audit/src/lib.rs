@@ -19,6 +19,8 @@
 //! checks a log against them: a line that differs from its anchor, a log that ends before an
 //! anchored line (its end removed) and an anchored run missing from the log are found.
 
+pub mod syslog;
+
 use sha2::{Digest, Sha256};
 
 pub const SEED: [u8; 32] = [0; 32];
