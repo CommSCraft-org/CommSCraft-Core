@@ -85,17 +85,86 @@ Day-to-day operation of a CommSCraft Core pool. Installation and every configura
 
 ## Backup
 
-Back up, encrypted and off the node:
+Back up, encrypted and off the node (SRV-SR-65):
 
 - `/etc/commscraft-core` (configuration, certificates, keys, keytab) – the keys only into a
   backup with the same protection as the keys themselves; the persistent chat key never into the
   same backup as the database (without it the chats cannot be read, with it anyone can);
-- the store: PostgreSQL with its own backup (base backup and WAL archive, point-in-time
-  recovery), or the SQLite file in `/var/lib/commscraft-core` (stop the node and copy the
-  file; the distributions' `sqlite3` is older than the store needs);
+- the store: PostgreSQL with its own backup (below), or the SQLite file in
+  `/var/lib/commscraft-core` (stop the node and copy the file; the distributions' `sqlite3` is
+  older than the store needs);
 - `/var/lib/commscraft-core/audit-chain` (the chain's last value; without it the next run
   starts a fresh chain, which `--verify-audit` reports).
 
-A restore is the reverse with the service stopped; then `--check-config`, start, sign-in test,
-`--verify-audit`. Measured restore times will be added once the restore has been practised on
-a replicated PostgreSQL cluster.
+Encrypt backups with AES-256 (symmetric keys are not weakened to a practical degree by quantum
+computers) or, where the backup tool encrypts to a public key, with a hybrid post-quantum scheme
+(ML-KEM with an elliptic curve); a classical-only public-key scheme for backups kept for years can
+be recorded now and decrypted later. Keep a checksum list with every backup and check it before
+a restore.
+
+### PostgreSQL
+
+The store needs nothing beyond PostgreSQL's own tools (PostgreSQL 17 documentation, chapter 25
+"Backup and Restore"):
+
+- a continuous WAL archive: `pg_receivewal` on the backup host, connected over TLS with the
+  replication role's client certificate (`sslmode=verify-full`, no password), or `archive_command`;
+- a weekly full base backup: `pg_basebackup -X stream -c fast` from any member, checked with
+  `pg_verifybackup`;
+- daily incremental base backups (PostgreSQL 17: `summarize_wal = on`,
+  `pg_basebackup --incremental=PREVIOUS/backup_manifest`), merged for a restore with
+  `pg_combinebackup`;
+- after a restore: `pg_amcheck --heapallindexed` over the databases.
+
+Two cases, both practised:
+
+- **Data lost, cluster intact** (a wrong change, a deleted table): restore the base backup and the
+  WAL into a separate instance (its own port, socket only, `archive_mode = off`,
+  `synchronous_standby_names = ''`) with `recovery_target_time` just before the mistake and
+  `recovery_target_action = promote`; take what was lost from there. The cluster keeps running.
+- **Cluster lost:** stop every member; copy the WAL receiver's last `.partial` segment under its
+  name without the suffix (the receiver writes it under that name only when it is complete; it
+  holds the last transactions); remove the cluster from the DCS (`patronictl remove SCOPE`); put
+  the old data directories aside; start one member with a Patroni custom bootstrap
+  (`bootstrap.method` with a command that copies the base backup into the data directory and
+  `recovery_conf` with `restore_command` and `recovery_target_timeline: latest`); then start the
+  others, which clone from it. Keep the dynamic configuration (`patronictl show-config`) before:
+  the new cluster takes it from `bootstrap.dcs`.
+
+### Measured
+
+Lab, 2026-12-28: three members (Patroni 4.0, PostgreSQL 17, 2 vCPUs, 2 GB each), a test database
+of 606 MB (pgbench scale 40) next to the store; the core node with SQLite.
+
+| Step | Data | Time |
+|---|---|---|
+| Full base backup over TLS from the primary | 654 MB | 14.4 s (45 MB/s) |
+| `pg_verifybackup` of it | 654 MB | 1.7 s |
+| Incremental base backup after 60 s of writes (11 890 transactions) | 170 MB | 5.4 s |
+| `pg_combinebackup` full + incremental | 824 MB in | 9.7 s |
+| Point-in-time restore into a separate instance (copy 2.0 s, WAL replay 8.3 s, promotion) | 177 MB of WAL | 14.1 s |
+| Restore of the combined backup into a separate instance | – | 11.1 s |
+| `pg_amcheck --heapallindexed` of both databases | 615 MB | 5.2 s |
+| Cluster lost: start of the restored member until it accepts writes | 48 MB | 3.5 s |
+| Cluster lost: until the synchronous standby streams again (two members cloned) | – | about 24 s |
+| Core node: backup (stop, copy, start) | 1.1 MB | 0.19 s without service |
+| Core node: restore (stop, unpack, `--check-config`, start) | 1.1 MB | 0.30 s without service |
+
+The point-in-time restore stopped before the first commit after the target time: the rows of
+before were there, the table dropped after it was back. After the loss of the whole cluster
+every transaction committed before it was there (the `.partial` segment included). The WAL
+replay ran at about 21 MB/s; a restore takes the copy of the base backup plus the replay of
+the WAL since it, so daily incremental backups keep the replay short. Times on the operator's
+storage and data size differ; practise the restore regularly (BSI CON.3.A15) and record the
+times.
+
+### Restore of a node
+
+With the service stopped: unpack `/etc/commscraft-core` and the state directory, check
+owners and modes (`root:commscraft 0750` for `/etc/commscraft-core`, `0600` for keys, keytab
+and state files), `--check-config`, start, sign-in test, `--verify-audit`.
+
+If the node's own `audit-chain` survived, keep it instead of the backup's: the next run then
+continues the chain. With the backup's older value, `--verify-audit` reports exactly one `Gap`
+at the first run after the restore (measured); record the restore so that this gap can be
+explained.

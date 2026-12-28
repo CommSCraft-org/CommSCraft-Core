@@ -36,10 +36,10 @@ unversioned `Dokumentation/BSI/` (hashes in `Dokumentation/BSI/bestand.tsv`).
 
 | Catalogue | product | shared | operator | total |
 |---|---:|---:|---:|---:|
-| Kompendium 2023 (selected Bausteine) | 75 | 20 | 247 | 342 |
+| Kompendium 2023 (selected Bausteine) | 75 | 25 | 242 | 342 |
 | Grundschutz++ (product-relevant) | 84 | 12 | 2 | 98 |
 
-Product and shared Kompendium requirements by level: B 37, S 36, H 22.
+Product and shared Kompendium requirements by level: B 41, S 36, H 23.
 
 ## Notes
 

@@ -474,6 +474,29 @@ mod tests {
         assert_eq!(check(&lines).problems, [Problem::Gap(4)]);
     }
 
+    /// SRV-SR-65: a restore that puts back an older state file shows as one gap at the first run
+    /// after it; keeping the node's own state file through the restore shows nothing.
+    #[test]
+    fn a_restored_older_state_shows_as_one_gap() {
+        let (c1, mut lines) = run(None, 2);
+        let backed_up = parse_state(&c1.last()).unwrap();
+        // The run after the backup.
+        let (c2, second) = Chain::start(Some(backed_up), 200);
+        lines.push(second);
+        let kept = parse_state(&c2.last()).unwrap();
+        let mut keeping = lines.clone();
+        // Restored with the backup's state file.
+        let (_, restored) = Chain::start(Some(backed_up), 300);
+        lines.push(restored);
+        let r = check(&lines);
+        assert_eq!(r.problems, [Problem::Gap(5)]);
+        assert_eq!(r.fresh_runs, 1);
+        // Restored with the state file the node kept.
+        let (_, continued) = Chain::start(Some(kept), 300);
+        keeping.push(continued);
+        assert!(check(&keeping).problems.is_empty());
+    }
+
     #[test]
     fn unchained_or_garbled_json_lines_are_reported() {
         let (_, mut lines) = run(None, 2);

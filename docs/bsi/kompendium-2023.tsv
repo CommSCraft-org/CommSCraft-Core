@@ -36,16 +36,16 @@ CON.1.A18	H	Kryptografische Ersatzhardware	operator	-
 CON.1.A20	H	Manipulationserkennung für Hard- oder Software mit kryptografischen Funktionen	product	P6	Signierte Pakete, Integritätsprüfung	DET.4.9
 CON.2.A1	B	Umsetzung Standard-Datenschutzmodell	operator	-		
 CON.3.A1	B	Erhebung der Einflussfaktoren für Datensicherungen	operator	P6	Sicherungs- und Wiederherstellungsverfahren dokumentiert	
-CON.3.A2	B	Festlegung der Verfahrensweisen für die Datensicherung	operator	-		
+CON.3.A2	B	Festlegung der Verfahrensweisen für die Datensicherung	shared	P6	Verfahren im Betriebshandbuch: WAL-Archiv, Voll- und inkrementelle Basissicherung, Knotenzustand (SRV-SR-65)	
 CON.3.A4	B	Erstellung von Datensicherungsplänen	operator	-		
-CON.3.A5	B	Regelmäßige Datensicherung	operator	-		
+CON.3.A5	B	Regelmäßige Datensicherung	shared	P6	Regelmäßige Sicherung mit PostgreSQL-Werkzeugen; Zeitplan und Ausführung beim Betreiber	
 CON.3.A12	B	Sichere Aufbewahrung der Speichermedien für die Datensicherungen	operator	-		
-CON.3.A14	B	Schutz von Datensicherungen	operator	-		
-CON.3.A15	B	Regelmäßiges Testen der Datensicherungen	operator	-		
+CON.3.A14	B	Schutz von Datensicherungen	shared	P6	Schlüssel nur mit dem Schutz der Schlüssel, Prüfsummenliste je Sicherung	
+CON.3.A15	B	Regelmäßiges Testen der Datensicherungen	shared	P6	Wiederherstellung im Lab geübt und gemessen (Datenverlust, Clusterverlust, Knoten); Betreiber übt regelmäßig	
 CON.3.A6	S	Entwicklung eines Datensicherungskonzepts	operator	-		
 CON.3.A7	S	Beschaffung eines geeigneten Datensicherungssystems	operator	-		
 CON.3.A9	S	Voraussetzungen für die Online-Datensicherung	operator	-		
-CON.3.A13	H	Einsatz kryptografischer Verfahren bei der Datensicherung	operator	-		
+CON.3.A13	H	Einsatz kryptografischer Verfahren bei der Datensicherung	shared	P6	AES-256 oder hybrides Post-Quanten-Verfahren; Chat-Schlüssel getrennt von der Datenbanksicherung (SRV-SR-16/65)	
 CON.8.A2	B	Auswahl eines Vorgehensmodells	product	P6	Iterativ in Phasen (P0…P8) mit Pull-Requests, Review vor jedem Merge und CI als Abnahme	DEV.1.1
 CON.8.A3	B	Auswahl einer Entwicklungsumgebung	product	P6	Rust und cargo; Pakete mit fester Toolchain (1.100.1, rustup geprüft), Image mit dem Rust der per Digest gepinnten Basis; Build aus Git-Archiven	
 CON.8.A5	B	Sicheres Systemdesign	product	P6	Sans-I/O-Zustandsmaschinen, Grenzen für alle Eingaben, fail closed (SRV-SR-05/06), Rollen getrennt (SRV-SR-29)	DEV.2.1,DEV.3.4
