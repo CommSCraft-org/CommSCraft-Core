@@ -1,0 +1,53 @@
+# AppArmor profile of the CommSCraft Core (SRV-SR-63), enforcing: only what the server does –
+# read its configuration, keys and keytab in /etc/commscraft-core, keep its state in
+# /var/lib/commscraft-core, a Kerberos replay cache in the unit's private /var/tmp, listen and
+# connect on the network – and nothing else: no other files, no programs, no ptrace, no
+# capability but binding port 443 (which the unit grants only where it is needed).
+# Keys outside /etc/commscraft-core: add rules in /etc/apparmor.d/local/commscraft-core.
+abi <abi/3.0>,
+
+include <tunables/global>
+
+profile commscraft-core /usr/bin/commscraft-core {
+  include <abstractions/base>
+  include <abstractions/nameservice>
+  include <abstractions/kerberosclient>
+  include <abstractions/ssl_certs>
+
+  capability net_bind_service,
+
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+  network unix stream,
+  network netlink raw,
+
+  # systemd stops it; it signals nobody.
+  signal (receive) peer=unconfined,
+
+  # Its own program (ExecStartPre checks the configuration with it).
+  /usr/bin/commscraft-core mr,
+
+  # Configuration and keys: read only.
+  /etc/commscraft-core/ r,
+  /etc/commscraft-core/** r,
+
+  # State: read and write, nothing executable.
+  /var/lib/commscraft-core/ r,
+  /var/lib/commscraft-core/** rwk,
+
+  # The Kerberos replay cache.
+  owner /var/tmp/krb5_* rwk,
+
+  # Worker threads follow the processors and the cgroup's CPU quota.
+  @{sys}/devices/system/cpu/{online,possible} r,
+  @{sys}/fs/cgroup/** r,
+  owner @{PROC}/@{pid}/cgroup r,
+  owner @{PROC}/@{pid}/mountinfo r,
+
+  # PostgreSQL over its Unix socket.
+  /run/postgresql/.s.PGSQL.* rw,
+
+  include if exists <local/commscraft-core>
+}

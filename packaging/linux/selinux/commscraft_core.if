@@ -1,0 +1,7 @@
+## <summary>CommSCraft Core, a communication server for CommSCraft Connect (SRV-SR-63).</summary>
+## <desc>
+##	<p>
+##	The server runs in its own domain; no other domain is granted access to its
+##	configuration, keys or state.
+##	</p>
+## </desc>

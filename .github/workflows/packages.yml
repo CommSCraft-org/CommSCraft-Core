@@ -10,6 +10,9 @@
 # build directory only off tags, so that a release is built from nothing. On tags (job `release`)
 # every package is signed with Sigstore keyless signing, verified, covered by a build provenance
 # attestation and SHA256SUMS-packages, and added to the tag's GitHub release.
+# The confinement (SRV-SR-63, job `confined`): on Rocky Linux 9 and 10 in a virtual machine with
+# SELinux enforcing, and on the Ubuntu 24.04 runner itself with AppArmor enforcing, the package
+# runs its server in its domain or profile, serves the load generator and logs no denial.
 name: packages
 
 on:
@@ -53,10 +56,10 @@ jobs:
         include:
           - { name: debian12, image: &debian12 "debian:12@sha256:b67460dbc208490b4a9bc304fbf64bdbba683ac535343686e2fe5639eeffd9e6", format: deb, family: apt }
           - { name: debian13, image: &debian13 "debian:13@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c", format: deb, family: apt }
-          - { name: ubuntu24.04, image: &ubuntu2404 "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09", format: deb, family: apt }
+          - { name: ubuntu24.04, image: &ubuntu2404 "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09", format: deb, family: apt, loadgen: true }
           - { name: ubuntu26.04, image: &ubuntu2604 "ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd", format: deb, family: apt }
-          - { name: rhel9, image: &rocky9 "rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4", format: rpm, family: dnf }
-          - { name: rhel10, image: &rocky10 "rockylinux/rockylinux:10@sha256:d24beedc58f79b9e0e9289fedaa4fcbcbe692b1438883a86f177fd7c51053ca8", format: rpm, family: dnf }
+          - { name: rhel9, image: &rocky9 "rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4", format: rpm, family: dnf, loadgen: true }
+          - { name: rhel10, image: &rocky10 "rockylinux/rockylinux:10@sha256:d24beedc58f79b9e0e9289fedaa4fcbcbe692b1438883a86f177fd7c51053ca8", format: rpm, family: dnf, loadgen: true }
           - { name: sles15, image: "opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421", format: rpm, family: zypper }
           - { name: sles16, image: "opensuse/leap:16.0@sha256:709fcfbedc4c14104f43dfcdf601342d947c25051c8f9242bbff7d08965b52b4", format: rpm, family: zypper }
     container: ${{ matrix.image }}
@@ -72,10 +75,10 @@ jobs:
           dnf)
             # curl-minimal of the image provides curl.
             dnf -y install ca-certificates git gcc gcc-c++ make pkgconf-pkg-config clang \
-              clang-devel krb5-devel rpm-build findutils xz ;;
+              clang-devel krb5-devel rpm-build findutils xz selinux-policy-devel bzip2 ;;
           zypper)
             zypper --non-interactive install ca-certificates curl git gcc gcc-c++ make tar gzip \
-              pkg-config clang clang-devel krb5-devel rpm-build xz ;;
+              pkg-config clang clang-devel krb5-devel rpm-build xz selinux-policy-devel bzip2 ;;
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -118,6 +121,18 @@ jobs:
         run: cargo auditable build --release --locked -p commscraft-core -p commscraft-core-admin
       - name: Package
         run: sh packaging/linux/package.sh "${{ matrix.format }}" dist
+      # The load generator for the confinement test: a test tool, never part of a package.
+      - name: Load generator
+        if: matrix.loadgen
+        run: |
+          cargo build --release --locked -p commscraft-loadgen
+          mkdir -p loadgen && cp "${CARGO_TARGET_DIR:-target}/release/commscraft-loadgen" loadgen/
+      - if: matrix.loadgen
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: loadgen-${{ matrix.name }}
+          path: loadgen/commscraft-loadgen
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ matrix.name }}
@@ -156,12 +171,76 @@ jobs:
         run: |
           for p in pkg/dist/*; do sh pkg/packaging/linux/install-test.sh "$p"; done
 
+  # The confinement enforced (SRV-SR-63): SELinux in a Rocky Linux cloud image under KVM (pinned
+  # by checksum), AppArmor on the runner itself (Ubuntu 24.04, the same release as the package).
+  confined:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: rhel9
+            image: https://dl.rockylinux.org/pub/rocky/9.9/images/x86_64/Rocky-9-GenericCloud-Base-9.9-20261112.0.x86_64.qcow2
+            sha256: 4f88f4209de50813d8054ab97309e7169a580206a0c4ea04f375d36c4846d50e
+          - name: rhel10
+            image: https://dl.rockylinux.org/pub/rocky/10.3/images/x86_64/Rocky-10-GenericCloud-Base-10.3-20261112.0.x86_64.qcow2
+            sha256: 68eae06d402c8b19e7dca06e85bdc43a3476089afa3ee20d93d0d43cf9871e9e
+          - name: ubuntu24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: package-${{ matrix.name }}
+          path: pkg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: loadgen-${{ matrix.name }}
+          path: loadgen
+      - if: matrix.image
+        name: KVM and QEMU
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm.rules > /dev/null
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 qemu-utils genisoimage
+      - if: matrix.image
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: vm-image.qcow2
+          key: vm-image-${{ matrix.sha256 }}
+      - if: matrix.image
+        name: Cloud image (checksum verified)
+        env:
+          IMAGE_URL: ${{ matrix.image }}
+          IMAGE_SHA256: ${{ matrix.sha256 }}
+        run: |
+          [ -f vm-image.qcow2 ] || curl --proto '=https' --tlsv1.2 -sSfLo vm-image.qcow2 "$IMAGE_URL"
+          echo "${IMAGE_SHA256}  vm-image.qcow2" | sha256sum -c -
+      - if: matrix.image
+        name: SELinux enforcing in the virtual machine
+        run: |
+          for p in pkg/dist/*.rpm; do
+            sh packaging/linux/vm-test.sh vm-image.qcow2 "$p" loadgen/commscraft-loadgen
+          done
+      - if: ${{ !matrix.image }}
+        name: AppArmor enforcing on the runner
+        run: |
+          chmod +x loadgen/commscraft-loadgen
+          for p in pkg/dist/*.deb; do
+            sudo sh packaging/linux/confined-test.sh "$p" loadgen/commscraft-loadgen
+          done
+
   # Signatures and build provenance (Sigstore, keyless) and the release: only this job may hold
   # `id-token: write`, `attestations: write` and `contents: write`, and it runs no code of the
   # repository.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: install
+    needs: [install, confined]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
