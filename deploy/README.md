@@ -406,7 +406,7 @@ dependencies are embedded and found by the same scanners. The image runs as any 
 only writable place is `/var/lib/commscraft-core` (audit chain, Kerberos replay cache,
 SQLite). Ports inside are >= 1024: SIP 5061, cluster 5070, web services 8443, admin 9443,
 health 8444. Logs and audit events are JSON lines on stdout (hash-chained), ready for the
-platform's log collection.
+platform's log collection. Every pod of the chart passes Pod Security "restricted" (SRV-SR-66).
 
 **Scanning.** Save the image (`docker save commscraft-core:0.1.2 -o image.tar`) and scan
 the archive, e.g. `grype docker-archive:image.tar` and `trivy image --input image.tar`; both
