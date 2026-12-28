@@ -1044,7 +1044,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     (AppArmor) the packaged server runs in its domain or profile, gets ready, serves three
     endpoints of the load generator (sign-in, presence, IM), also after a restart, writes its
     store and audit chain, and logs no denial; run in the domain or profile, the program
-    cannot read `/etc/shadow`, which root may read without it.
+    is denied a file that the file modes let anyone read (and the denial is logged); the
+    media relay listens on its default TURN ports.
   - Frameworks: see "Mandatory access control against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
@@ -1438,9 +1439,9 @@ Checked before the build (SRV-SR-63).
 | Requirement | Measure | How it is secured |
 |---|---|---|
 | BSI SYS.1.3.A10 (S, documented: services protected by an individual security architecture, e.g. AppArmor or SELinux) | Own SELinux domain or AppArmor profile, enforcing, installed and loaded by the package | `packages` workflow: `install-test.sh` (module in the store, profile parses), job `confined` (`confined-test.sh`) |
-| BSI SYS.1.3.A16 (H, documented: system calls limited for exposed services; profiles reviewed and new ones written where needed) | A profile of its own instead of an unconfined service; the unit's system call filter (`@system-service` without `@privileged @resources`) stays | Job `confined`: no denial while the server works, `/etc/shadow` denied |
+| BSI SYS.1.3.A16 (H, documented: system calls limited for exposed services; profiles reviewed and new ones written where needed) | A profile of its own instead of an unconfined service; the unit's system call filter (`@system-service` without `@privileged @resources`) stays | Job `confined`: no denial while the server works, a world-readable file outside its paths denied |
 | NIST AC-6, CM-7 (control titles: least privilege, least functionality); SC-39 (High, documented: process isolation) | Only the server's own files, sockets and ports; no programs, ptrace or capability beyond binding port 443 | Job `confined` |
-| NIST AC-3 (control title) | The policy decides independently of the file modes: root's permission alone does not let the domain read another service's secret | Job `confined`: `/etc/shadow` denied in the domain or profile |
+| NIST AC-3 (control title) | The policy decides independently of the file modes: a file anyone may read under the modes stays closed to the domain | Job `confined`: a world-readable file outside its paths denied in the domain or profile, the denial logged |
 | NIST SI-4 (control title) | Denials go to the audit log or the kernel log, which the SIEM collects | Named here; `deploy/README.md` |
 | IEC 62443-3-3 SR 5.4, IEC 62443-4-2 CR 7.7 (inference: application partitioning, least functionality). ENS op.exp.2 (inference: security configuration). CIS Controls v8.1 4.1 (inference: secure configuration process) | Confinement shipped enforcing, no step for the operator | Job `confined` |
 
