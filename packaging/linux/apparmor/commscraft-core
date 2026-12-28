@@ -29,9 +29,13 @@ profile commscraft-core /usr/bin/commscraft-core {
   # Its own program (ExecStartPre checks the configuration with it).
   /usr/bin/commscraft-core mr,
 
-  # Configuration and keys: read only.
+  # Configuration and keys: read only (Kerberos locks the keytab while it reads it).
   /etc/commscraft-core/ r,
-  /etc/commscraft-core/** r,
+  /etc/commscraft-core/** rk,
+
+  # GSS-API mechanism configuration.
+  /etc/gss/mech.d/ r,
+  /etc/gss/mech.d/* r,
 
   # State: read and write, nothing executable.
   /var/lib/commscraft-core/ r,

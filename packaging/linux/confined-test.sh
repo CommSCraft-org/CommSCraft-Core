@@ -41,7 +41,7 @@ denials() {
 }
 
 case "$P" in
-*.deb) DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$P" ;;
+*.deb) apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q "$P" ;;
 *.rpm) dnf -y -q install "$P" ;;
 *) fail "not a package: $P" ;;
 esac
