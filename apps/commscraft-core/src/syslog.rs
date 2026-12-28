@@ -6,96 +6,121 @@
 //! - Never blocking the server: [`forward`] puts the message into a bounded queue
 //!   (`[syslog] queue`) and counts it as dropped when the queue is full (collector away or too
 //!   slow); the drops are reported once a minute at most, and in `/metrics`.
-//! - One connection; a message the collector did not take is sent again on the next one (at
-//!   least once: the SIEM may see a line twice, with the same `seq` and `chain`). Writes time
-//!   out after 10 s; reconnects wait 1 s, doubling up to 60 s.
+//!   The queue holds at most `queue` lines and 64 MiB of them.
+//! - One connection. Neither TLS nor [RFC 5425] acknowledge a message, so a batch counts as sent
+//!   once the connection has stayed up 2 s after its write; if it fails before, the batch goes
+//!   again on the next connection (the SIEM may see a line twice, with the same `seq` and
+//!   `chain`). A collector that refuses the client certificate does so right after the TLS 1.3
+//!   handshake: that loses nothing and backs off. What a collector loses that crashes later is
+//!   lost to the SIEM (the journal has it; the chain shows the gap). Writes time out after 10 s;
+//!   reconnects wait 1 s, doubling up to 60 s, plus up to 1 s of jitter, reset only after a
+//!   connection held 2 s. At the end of the run the queue is sent within 5 s ([`stop`]).
 //! - The collector sends nothing in this transport ([RFC 5425] §4.3): what it sends is read and
 //!   dropped, and its close ends the connection.
 
 use crate::audit;
 use crate::config::Syslog;
 use commscraft_core_audit::syslog::Header;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio_rustls::TlsConnector;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Seconds between reconnects at most (plus the jitter of [`crate::cluster::back_off`]).
+const MAX_BACKOFF: u64 = 60;
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 /// Messages written together at most (one TLS write).
 const BATCH: usize = 64 * 1024;
+/// Neither TLS nor [RFC 5425] acknowledge a message: a batch counts as taken once the
+/// connection has stayed up this long after its write, and goes again if it fails before.
+const CONFIRM: Duration = Duration::from_secs(2);
+/// Bytes of lines in the queue at most (the queue also bounds their number).
+const QUEUE_BYTES: usize = 64 * 1024 * 1024;
+/// Lines kept from before the configuration is read.
+const EARLY_MAX: usize = 256;
 
-struct Queue {
-    tx: mpsc::Sender<Vec<u8>>,
-    header: Header,
+/// A sealed line, its type and its time (Unix milliseconds); framed by the sending task, so the
+/// audit writer only moves it into the queue.
+type Line = (String, u64, String);
+
+enum State {
+    /// Before [`start`] or [`none`]: the run's first lines (`chain-start` first), at most
+    /// [`EARLY_MAX`], the rest counted as dropped.
+    Early(Vec<Line>),
+    On(mpsc::Sender<Line>),
+    Off,
 }
 
-static QUEUE: OnceLock<Queue> = OnceLock::new();
-
-/// Lines from before the configuration is read (the run's `chain-start` first), kept for the
-/// collector until [`start`] or [`none`]; at most [`EARLY_MAX`], the rest counted as dropped.
-static EARLY: std::sync::Mutex<Option<Vec<(String, u64, String)>>> =
-    std::sync::Mutex::new(Some(Vec::new()));
-const EARLY_MAX: usize = 256;
+/// Taken only by the audit writer (under its own lock, in the chain's order) and by [`start`].
+static STATE: Mutex<State> = Mutex::new(State::Early(Vec::new()));
 
 /// Messages the collector took, messages dropped for a full queue, and the connection.
 pub static SENT: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 pub static CONNECTED: AtomicBool = AtomicBool::new(false);
+/// Bytes of the lines in the queue.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// The sending task, for [`stop`].
+static TASK: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
 
 /// A sealed log line of type `kind` for the collector (called by the audit writer in the
-/// chain's order); nothing before [`start`].
-pub fn forward(kind: &str, line: &str) {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    if let Some(q) = QUEUE.get() {
-        return q.push(kind, ms, line);
-    }
-    if let Ok(mut g) = EARLY.lock() {
-        match g.as_mut() {
-            Some(early) if early.len() < EARLY_MAX => {
-                early.push((kind.to_string(), ms, line.to_string()));
-            }
-            Some(_) => {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
-            }
-            // Started while this line waited for the lock: the queue is there now.
-            None => {
-                if let Some(q) = QUEUE.get() {
-                    q.push(kind, ms, line);
-                }
-            }
-        }
-    }
-}
-
-/// No `[syslog]`: the early lines are not kept.
-pub fn none() {
-    if let Ok(mut g) = EARLY.lock() {
-        *g = None;
-    }
-}
-
-impl Queue {
-    /// Never waits: a full queue drops the message and counts it.
-    fn push(&self, kind: &str, unix_millis: u64, line: &str) {
-        if self
-            .tx
-            .try_send(self.header.frame(kind, unix_millis, line))
-            .is_err()
-        {
+/// chain's order). Never waits: a full queue drops the line and counts it.
+pub fn forward(kind: &str, line: String) {
+    let Ok(mut g) = STATE.lock() else {
+        return;
+    };
+    let entry = || {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        (kind.to_string(), ms, line)
+    };
+    match &mut *g {
+        State::Off => {}
+        State::Early(early) if early.len() < EARLY_MAX => early.push(entry()),
+        State::Early(_) => {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
+        State::On(tx) => send(tx, entry()),
     }
 }
 
-/// Starts forwarding to the configured collector.
+/// Never waits: a full queue (lines or [`QUEUE_BYTES`]) drops the line and counts it.
+fn send(tx: &mpsc::Sender<Line>, l: Line) {
+    let n = l.2.len();
+    if QUEUED.fetch_add(n, Ordering::Relaxed).saturating_add(n) > QUEUE_BYTES
+        || tx.try_send(l).is_err()
+    {
+        QUEUED.fetch_sub(n, Ordering::Relaxed);
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// At the end of the run: what is queued to the collector, within 5 s.
+pub async fn stop() {
+    if let Ok(mut g) = STATE.lock() {
+        // Dropping the sender ends the task's queue once it is empty.
+        *g = State::Off;
+    }
+    let task = TASK.lock().ok().and_then(|mut t| t.take());
+    if let Some(t) = task {
+        let _ = tokio::time::timeout(Duration::from_secs(5), t).await;
+    }
+}
+
+/// No `[syslog]`: nothing is kept.
+pub fn none() {
+    if let Ok(mut g) = STATE.lock() {
+        *g = State::Off;
+    }
+}
+
+/// Starts forwarding to the configured collector, the early lines first.
 pub fn start(cfg: &Syslog, fqdn: &str) -> Result<(), String> {
     let (host, port) = cfg.target()?;
     let header = cfg.header(fqdn)?;
@@ -106,19 +131,21 @@ pub fn start(cfg: &Syslog, fqdn: &str) -> Result<(), String> {
         "syslog",
     )?);
     let (tx, rx) = mpsc::channel(cfg.queue);
-    // The early lines first, under the lock that holds new ones back (the chain's order).
-    let mut early = EARLY.lock().map_err(|_| "syslog: poisoned".to_string())?;
-    let q = Queue { tx, header };
-    for (kind, ms, line) in early.take().unwrap_or_default() {
-        q.push(&kind, ms, &line);
+    let mut g = STATE.lock().map_err(|_| "syslog: poisoned".to_string())?;
+    let State::Early(early) = std::mem::replace(&mut *g, State::Off) else {
+        return Err("syslog: started twice".into());
+    };
+    for l in early {
+        send(&tx, l);
     }
-    QUEUE
-        .set(q)
-        .map_err(|_| "syslog: started twice".to_string())?;
-    drop(early);
-    tokio::spawn(async move {
-        run(&host, port, || connect(&host, port, &tls), rx).await;
+    *g = State::On(tx);
+    drop(g);
+    let task = tokio::spawn(async move {
+        run(&host, port, || connect(&host, port, &tls), header, rx).await;
     });
+    if let Ok(mut t) = TASK.lock() {
+        *t = Some(task);
+    }
     Ok(())
 }
 
@@ -127,23 +154,12 @@ async fn connect(
     port: u16,
     tls: &TlsConnector,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let name =
-        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-    let go = async {
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = tcp.set_nodelay(true);
-        tls.connect(name, tcp).await.map_err(|e| e.to_string())
-    };
-    let s = tokio::time::timeout(CONNECT_TIMEOUT, go)
-        .await
-        .map_err(|_| "timed out".to_string())??;
+    let s = crate::tls::connect(host, port, tls).await?;
     // What protects the lines on the way (SRV-SR-64: a post-quantum group where the collector
     // offers one).
     let c = s.get_ref().1;
     audit::info(&format!(
-        "syslog: {host}:{port}: {:?}, {:?}, {:?}",
+        "syslog: connected to {host}:{port}: {:?}, {:?}, {:?}",
         c.protocol_version(),
         c.negotiated_cipher_suite().map(|s| s.suite()),
         c.negotiated_key_exchange_group().map(|g| g.name())
@@ -152,23 +168,35 @@ async fn connect(
 }
 
 /// Keeps the collector connected until the queue closes.
-async fn run<S, F, Fut>(host: &str, port: u16, mut dial: F, mut rx: mpsc::Receiver<Vec<u8>>)
-where
+async fn run<S, F, Fut>(
+    host: &str,
+    port: u16,
+    mut dial: F,
+    header: Header,
+    mut rx: mpsc::Receiver<Line>,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<S, String>>,
 {
-    let mut backoff = Duration::from_secs(1);
-    let mut pending = Batch::default();
+    let mut backoff = 1;
+    let mut out = Outbox {
+        header,
+        pending: Vec::new(),
+        count: 0,
+        unconfirmed: VecDeque::new(),
+    };
     let mut report = Report::default();
     loop {
         match dial().await {
             Ok(mut s) => {
-                CONNECTED.store(true, Ordering::Relaxed);
-                backoff = Duration::from_secs(1);
-                audit::info(&format!("syslog: forwarding to {host}:{port}"));
-                let why = session(&mut s, &mut rx, &mut pending, &mut report).await;
-                CONNECTED.store(false, Ordering::Relaxed);
+                let why = session(&mut s, &mut rx, &mut out, &mut report).await;
+                if CONNECTED.swap(false, Ordering::Relaxed) {
+                    backoff = 1;
+                }
+                // What may not have reached the collector goes again (TLS and RFC 5425 have no
+                // acknowledgement; see [`CONFIRM`]).
+                out.requeue();
                 match why {
                     End::Stopped => return,
                     End::Lost(why) => audit::warn(&format!("syslog: {host}:{port}: {why}")),
@@ -177,8 +205,7 @@ where
             Err(e) => audit::warn(&format!("syslog: {host}:{port}: {e}")),
         }
         report.check();
-        tokio::time::sleep(backoff).await;
-        backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+        crate::cluster::back_off(&mut backoff, MAX_BACKOFF).await;
     }
 }
 
@@ -208,32 +235,63 @@ impl Report {
     }
 }
 
-/// Messages to write together.
-#[derive(Default)]
-struct Batch {
-    bytes: Vec<u8>,
+/// Messages to write (`pending`, `count` of them), and those written in the last [`CONFIRM`]
+/// (when, the bytes, how many).
+struct Outbox {
+    header: Header,
+    pending: Vec<u8>,
     count: u64,
+    unconfirmed: VecDeque<(tokio::time::Instant, Vec<u8>, u64)>,
 }
 
-impl Batch {
-    fn add(&mut self, frame: &[u8]) {
-        self.bytes.extend_from_slice(frame);
+impl Outbox {
+    fn add(&mut self, (kind, ms, line): Line) {
+        QUEUED.fetch_sub(line.len(), Ordering::Relaxed);
+        self.header.frame_into(&mut self.pending, &kind, ms, &line);
         self.count = self.count.saturating_add(1);
+    }
+
+    /// The unconfirmed messages before the pending ones, in their order.
+    fn requeue(&mut self) {
+        if self.unconfirmed.is_empty() {
+            return;
+        }
+        let mut bytes = Vec::new();
+        let mut count = 0u64;
+        for (_, b, n) in self.unconfirmed.drain(..) {
+            bytes.extend_from_slice(&b);
+            count = count.saturating_add(n);
+        }
+        bytes.append(&mut self.pending);
+        self.pending = bytes;
+        self.count = self.count.saturating_add(count);
+    }
+
+    /// Counts as sent what the connection carried for [`CONFIRM`] without failing.
+    fn confirm(&mut self, now: tokio::time::Instant) {
+        while let Some((at, _, n)) = self.unconfirmed.front() {
+            if now.saturating_duration_since(*at) < CONFIRM {
+                break;
+            }
+            SENT.fetch_add(*n, Ordering::Relaxed);
+            self.unconfirmed.pop_front();
+        }
     }
 }
 
-/// Sends until the connection fails (`pending` keeps what was not taken) or the queue closes.
+/// Sends until the connection fails or the queue closes (then the connection is closed).
 async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
-    rx: &mut mpsc::Receiver<Vec<u8>>,
-    pending: &mut Batch,
+    rx: &mut mpsc::Receiver<Line>,
+    out: &mut Outbox,
     report: &mut Report,
 ) -> End {
     let mut sink = [0u8; 512];
+    let since = tokio::time::Instant::now();
     loop {
-        if pending.count > 0 {
+        if out.count > 0 {
             let write = async {
-                s.write_all(&pending.bytes).await?;
+                s.write_all(&out.pending).await?;
                 s.flush().await
             };
             match tokio::time::timeout(WRITE_TIMEOUT, write).await {
@@ -241,30 +299,67 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
                 Ok(Err(e)) => return End::Lost(e.to_string()),
                 Err(_) => return End::Lost("the collector takes nothing (10 s)".into()),
             }
-            SENT.fetch_add(pending.count, Ordering::Relaxed);
-            *pending = Batch::default();
+            let bytes = std::mem::take(&mut out.pending);
+            out.unconfirmed
+                .push_back((tokio::time::Instant::now(), bytes, out.count));
+            out.count = 0;
             report.check();
         }
+        // The next moment something counts as confirmed: the oldest unconfirmed batch, or the
+        // connection itself (a collector that refuses the client certificate under TLS 1.3 does
+        // so after the handshake, at once).
+        let connected = CONNECTED.load(Ordering::Relaxed);
+        let next = out
+            .unconfirmed
+            .front()
+            .map(|(at, _, _)| *at + CONFIRM)
+            .or((!connected).then(|| since + CONFIRM));
         tokio::select! {
             m = rx.recv() => match m {
                 Some(f) => {
-                    pending.add(&f);
+                    out.add(f);
                     // More that waits, up to one batch.
-                    while pending.bytes.len() < BATCH {
+                    while out.pending.len() < BATCH {
                         match rx.try_recv() {
-                            Ok(f) => pending.add(&f),
+                            Ok(f) => out.add(f),
                             Err(_) => break,
                         }
                     }
                 }
-                None => return End::Stopped,
+                None => {
+                    // Shutting down: what is written, then TLS close_notify, then the
+                    // collector's close (bounded by [`stop`]).
+                    let _ = s.shutdown().await;
+                    while let Ok(n) = s.read(&mut sink).await {
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    out.confirm(tokio::time::Instant::now() + CONFIRM);
+                    return End::Stopped;
+                }
             },
             r = s.read(&mut sink) => match r {
                 Ok(0) => return End::Lost("closed by the collector".into()),
                 Ok(_) => {}
                 Err(e) => return End::Lost(e.to_string()),
             },
+            () = sleep_until(next) => {
+                let now = tokio::time::Instant::now();
+                if now >= since + CONFIRM && !CONNECTED.swap(true, Ordering::Relaxed) {
+                    audit::info("syslog: forwarding");
+                }
+                out.confirm(now);
+            }
         }
+    }
+}
+
+/// Until `at`, or forever.
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

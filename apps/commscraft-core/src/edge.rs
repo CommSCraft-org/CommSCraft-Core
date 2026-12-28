@@ -1291,7 +1291,7 @@ fn client_config(link: &EdgeLink) -> Result<Arc<rustls::ClientConfig>, String> {
 async fn link_loop(host: String, port: u16, tls: TlsConnector, ctx: LinkContext) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match connect(&host, port, &tls).await {
+        match crate::tls::connect(&host, port, &tls).await {
             Ok(stream) => {
                 audit::info(&format!("edge link: tunnel to {host}:{port} up"));
                 backoff = Duration::from_secs(1);
@@ -1309,25 +1309,6 @@ async fn link_loop(host: String, port: u16, tls: TlsConnector, ctx: LinkContext)
         tokio::time::sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
     }
-}
-
-async fn connect(
-    host: &str,
-    port: u16,
-    tls: &TlsConnector,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let name =
-        rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| e.to_string())?;
-    let go = async {
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .map_err(|e| e.to_string())?;
-        let _ = tcp.set_nodelay(true);
-        tls.connect(name, tcp).await.map_err(|e| e.to_string())
-    };
-    tokio::time::timeout(HANDSHAKE_TIMEOUT, go)
-        .await
-        .map_err(|_| "timed out".to_string())?
 }
 
 /// One tunnelled client connection on the front end.

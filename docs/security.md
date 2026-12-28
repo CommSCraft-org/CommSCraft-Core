@@ -1062,22 +1062,36 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - octet-counting frames over TLS after [RFC 5425] §4.3 (port 6514), certificate-based
       authentication of both sides (§4.2.1): the collector's certificate from the configured
       CA and for the configured host, the node's own client certificate always sent (the
-      section does not parse without it);
+      section does not parse without it), no session resumption (every connection a full
+      handshake with the client certificate checked again);
     - TLS in the server's profile (TR-02102-2): TLS 1.3 preferred ([RFC 9662] §4: SHOULD
       support and MUST prefer TLS 1.3), TLS 1.2 with ECDHE and AES-GCM only (its
       mandatory-to-implement `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` included, static RSA with
       CBC not offered: a MAY that TR-02102-2 rules out), the hybrid post-quantum groups
       SecP384r1MLKEM1024 and SecP256r1MLKEM768 first; version, suite and group logged at
       every connection;
-    - never blocking: a bounded queue (`queue`, 100 … 1 000 000 lines, default 10 000) that a
-      line enters without waiting; a full queue drops and counts the line (the journal keeps
-      it) and reports the drops once a minute at most; batches of up to 64 KiB, a write that
-      the collector does not take within 10 s ends the connection; reconnects after 1 s,
-      doubling up to 60 s; a line not taken is sent again (at least once; duplicates carry
-      the same `seq` and `chain`); what the collector sends is read and dropped;
+    - never blocking: a bounded queue (`queue`, 100 … 1 000 000 lines, default 10 000, and at
+      most 64 MiB) that a line enters without waiting; a full queue drops and counts the line
+      (the journal keeps it) and reports the drops once a minute at most; batches of up to
+      64 KiB, a write that the collector does not take within 10 s ends the connection;
+    - neither TLS nor RFC 5425 acknowledge a message: a batch counts as sent once the
+      connection has stayed up 2 s after its write, and goes again on the next connection if
+      it fails before (duplicates carry the same `seq` and `chain`). A collector that refuses
+      the client certificate does so after the TLS 1.3 handshake, at once: nothing is lost or
+      counted as sent, and the reconnect backs off (1 s, doubling up to 60 s, plus up to 1 s of
+      jitter, reset only after a connection held 2 s). Lines a collector loses that crashes
+      later are missing on the SIEM only (the journal has them; the chain shows the gap);
+    - each address of the collector's name in turn, each with its own 10 s for TCP and TLS
+      (a collector pair behind one name); at the end of the run, the queue (with the last
+      `shutting down` or fatal line) is sent and the connection closed, within 5 s;
+    - in a cluster from one file, `{node}` in the client certificate, key and `hostname`: each
+      node authenticates and names itself; the SELinux module allows connecting to
+      `syslog_tls_port_t` (6514);
+    - what the collector sends is read and dropped;
     - only what the journal has: the lines follow SRV-SR-10 (no passwords, tokens, keys or
       message content); the client key and the TLS secrets are never logged.
-  - Bounds: the queue in lines, a batch 64 KiB, 10 s for the handshake and for a write.
+  - Bounds: the queue in lines and 64 MiB, a batch 64 KiB, 10 s per address for the handshake,
+    10 s for a write, 2 s unconfirmed, 5 s at the end, at most 8 addresses per name.
   - Frameworks: see "SIEM forwarding against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
@@ -1487,8 +1501,8 @@ Checked before the build (SRV-SR-64).
 | BSI OPS.1.1.5.A12 (H, documented: log data encrypted in transit, stored logs signed). NIST SC-8, SC-8(1) (High, control titles) | TLS 1.3 preferred, TR-02102-2 profile, hybrid post-quantum groups first; the hash chain travels in every line (integrity of the stored copy; a signature of the stored copy is the SIEM's) | `syslog::tests::lines_reach_the_collector_over_mutual_tls`; lab: TLS 1.3, AES-256-GCM, SecP384r1MLKEM1024 |
 | NIST IA-3 (High, control title: device identification and authentication). RFC 5425 §4.2.1 (documented) | The collector's certificate from the configured CA and for the configured host; the node's client certificate always (configuration refused without it) | `syslog::tests::a_collector_of_another_ca_gets_nothing`, `config::tests::the_syslog_section_is_checked` |
 | NIST AU-9(2) (High, documented: audit records stored on a physically different system) | The copy on the collector; `--verify-audit` checks it there | Lab: the collector's copy verifies, the run linked |
-| NIST AU-5, AU-5(1), AU-5(2) (High, control titles: response to audit logging failures, alerts) | The collector away or slow never stops the service; dropped lines counted (`commscraft_syslog_dropped`), `commscraft_syslog_connected`, a warning at every loss and once a minute for drops; the local journal unaffected | `syslog::tests::a_lost_connection_loses_nothing_and_a_full_queue_never_waits`; lab: collector restarted, no line lost |
-| BSI OPS.1.1.5.A13 (H, documented: highly available logging infrastructure) | A collector name with several addresses is tried address by address; the queue bridges an outage | Named here (the infrastructure is the operator's) |
+| NIST AU-5, AU-5(1), AU-5(2) (High, control titles: response to audit logging failures, alerts) | The collector away or slow never stops the service; dropped lines counted (`commscraft_syslog_dropped`), `commscraft_syslog_connected`, a warning at every loss and once a minute for drops; the local journal unaffected | `syslog::tests::a_lost_connection_sends_again_what_was_not_confirmed`, `the_end_of_the_run_sends_the_queue_and_closes`; lab: collector restarted, no line lost |
+| BSI OPS.1.1.5.A13 (H, documented: highly available logging infrastructure) | A collector name with several addresses is tried address by address, each with its own timeout; the queue bridges an outage | Named here (the infrastructure is the operator's) |
 | CLAUDE.md (never log secrets), SRV-SR-10 | Only the journal's lines; no key, token or TLS secret | `syslog::tests::lines_reach_the_collector_over_mutual_tls` (the bytes are the lines) |
 | IEC 62443-3-3 SR 6.1, SR 2.8 (inference: audit log accessibility, auditable events). ENS op.exp.8 (inference: activity logging). CIS Controls v8.1 8.9 (inference: centralize audit logs) | As above | As above |
 

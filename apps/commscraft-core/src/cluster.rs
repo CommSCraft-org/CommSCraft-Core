@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 /// Time for the TLS handshake and the `Hello` exchange.
 pub(crate) const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Longest pause between reconnection attempts.
-const MAX_BACKOFF: u64 = 10;
+pub(crate) const MAX_BACKOFF: u64 = 10;
 
 pub type Shared = Arc<Mutex<Membership>>;
 
@@ -410,7 +410,7 @@ pub async fn start(
                     // The TLS server name already proved the id.
                     session(tls, addr, Some(&id), &|_| true, &ctx).await;
                 }
-                back_off(&mut backoff).await;
+                back_off(&mut backoff, MAX_BACKOFF).await;
             }
         });
     }
@@ -457,15 +457,18 @@ pub(crate) fn keep_identity(cfg: Arc<Cluster>, id: Arc<NodeIdentity>) {
     });
 }
 
-/// Waits `backoff` seconds before the next dial, then doubles it up to [`MAX_BACKOFF`]. The
-/// jitter from the clock's sub-second part keeps restarted nodes from dialling in step.
-pub(crate) async fn back_off(backoff: &mut u64) {
+/// Waits `backoff` seconds before the next dial, then doubles it up to `max`. The jitter from
+/// the clock's sub-second part keeps restarted nodes from dialling in step.
+pub(crate) async fn back_off(backoff: &mut u64, max: u64) {
     let jitter = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::from(d.subsec_millis()))
         .unwrap_or(0);
-    tokio::time::sleep(Duration::from_millis(*backoff * 1000 + jitter)).await;
-    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+    tokio::time::sleep(Duration::from_millis(
+        backoff.saturating_mul(1000).saturating_add(jitter),
+    ))
+    .await;
+    *backoff = backoff.saturating_mul(2).min(max);
 }
 
 /// One dial within [`HANDSHAKE`]: TCP to `address`, TLS with server name `name`.

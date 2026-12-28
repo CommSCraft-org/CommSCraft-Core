@@ -629,15 +629,25 @@ the SIEM's copy as it checks the journal (the run's `chain-start` record include
   PROCID the process ID.
 - The collector must name the host of `server` in its certificate, issued by `ca`; it should
   require the node's client certificate (`certificate`, `private_key`) and, ideally, check its
-  name. A DNS name with several addresses is tried address by address (a collector pair).
+  name. Every connection is a full handshake (no session resumption), so the collector checks
+  the certificate each time. A DNS name with several addresses is tried address by address, each with its own 10 s
+  (a collector pair). In a cluster from one file, `{node}` in `certificate`, `private_key` and
+  `hostname` gives each node its own (e.g. `hostname = "{node}.pool.example.org"`). Under
+  SELinux the module allows port 6514 (`syslog_tls_port_t`); another port needs that type
+  (`semanage port -a -t syslog_tls_port_t -p tcp PORT`).
 - The journal stays the complete copy. The server never waits for the collector: lines queue
-  (`queue`, default 10 000) while it is away; a full queue drops lines, counts them
-  (`commscraft_syslog_dropped`) and says so once a minute. A line the collector did not take is
-  sent again after a reconnect (1 s, doubling up to 60 s), so the SIEM may see a line twice
-  (the same `seq` and `chain`). `/metrics` also has `commscraft_syslog_sent` and
-  `commscraft_syslog_connected`. The negotiated TLS version, cipher suite and group are logged
-  at each connection.
-- Example collector, rsyslog 8.2504 with OpenSSL 3.5 (tested):
+  (`queue`, default 10 000, at most 64 MiB) while it is away; a full queue drops lines, counts
+  them (`commscraft_syslog_dropped`) and says so once a minute. TLS and RFC 5425 have no
+  acknowledgement: a batch counts as sent (`commscraft_syslog_sent`) once the connection held
+  2 s after its write, else it goes again after the reconnect (1 s, doubling up to 60 s, plus
+  up to 1 s of jitter), so the SIEM may see a line twice (the same `seq` and `chain`); a
+  collector that crashes after that can lose lines (the chain shows the gap). At the end of a
+  run the queue is sent within 5 s. `/metrics` also has `commscraft_syslog_connected`. The
+  negotiated TLS version, cipher suite and group are logged at each connection.
+- Example collector, rsyslog 8.2504 with OpenSSL 3.5 (tested). In our test it checked
+  `PermittedPeer` on the first connection only and accepted the refused node on its next
+  connection: give the collector a CA that issues only the nodes' client certificates, so
+  that the certificate check alone admits nobody else.
 
 ```
 module(load="imtcp" StreamDriver.Name="ossl" StreamDriver.Mode="1"

@@ -71,6 +71,15 @@ openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -subj /CN=co
 printf 'subjectAltName=DNS:core.example.test\nextendedKeyUsage=serverAuth\n' > "$T/ext"
 openssl x509 -req -in "$T/server.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial -days 2 \
     -extfile "$T/ext" -out "$T/server.pem" 2>/dev/null
+# The SIEM's collector (SRV-SR-64) and the node's client certificate for it.
+printf 'subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n' > "$T/ext"
+printf 'subjectAltName=DNS:core.example.test\nextendedKeyUsage=clientAuth\n' > "$T/client-ext"
+for c in siem:ext client:client-ext; do
+    openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes -subj "/CN=${c%%:*}" \
+        -keyout "$T/${c%%:*}.key" -out "$T/${c%%:*}.csr" 2>/dev/null
+    openssl x509 -req -in "$T/${c%%:*}.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial \
+        -days 2 -extfile "$T/${c#*:}" -out "$T/${c%%:*}.pem" 2>/dev/null
+done
 head -c 18 /dev/urandom | base64 > "$T/load.pw"
 head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > "$T/relay.key"
 printf 'addent -password -p sip/core.example.test@EXAMPLE.TEST -k 1 -e aes256-cts-hmac-sha384-192\n%s\nwkt %s\nq\n' \
@@ -96,6 +105,12 @@ address = "192.0.2.10"
 bind = "0.0.0.0"
 tcp_port = 5349
 
+[syslog]
+server = "localhost:6514"
+ca = "$E/tls/ca.pem"
+certificate = "$E/tls/client.pem"
+private_key = "$E/tls/client.key"
+
 [ntlm_test_mode]
 insecure = true
 netbios_domain = "EXAMPLE"
@@ -113,8 +128,8 @@ EOF
 done
 # In place with their modes: secrets 0600 for the service, the configuration 0640.
 install -d -o commscraft -g commscraft -m 0750 "$E/tls"
-install -o commscraft -g commscraft -m 0600 "$T/server.key" "$E/tls/"
-install -o commscraft -g commscraft -m 0644 "$T/server.pem" "$E/tls/"
+install -o commscraft -g commscraft -m 0600 "$T/server.key" "$T/client.key" "$E/tls/"
+install -o commscraft -g commscraft -m 0644 "$T/server.pem" "$T/client.pem" "$T/ca.pem" "$E/tls/"
 install -o commscraft -g commscraft -m 0600 "$T/load.pw" "$T/server.keytab" "$T/relay.key" "$E/"
 install -m 0644 "$T/krb5.conf" "$E/"
 install -g commscraft -m 0640 "$T/config.toml" "$E/"
@@ -138,6 +153,11 @@ load() {
         --prefix load --count 3 --rate 5 --watch 1 --hold 2 --authorized || fail "load generator: $1"
 }
 
+# The collector requires the client certificate and prints what it receives (both runs).
+openssl s_server -accept 6514 -cert "$T/siem.pem" -key "$T/siem.key" -CAfile "$T/ca.pem" \
+    -Verify 1 -verify_return_error -naccept 2 -quiet > "$T/siem.out" 2> "$T/siem.err" < /dev/null &
+SIEM=$!
+sleep 1
 systemctl start commscraft-core.service
 ready
 pid=$(systemctl show -P MainPID commscraft-core.service)
@@ -153,6 +173,10 @@ load "after a restart"
 [ -s /var/lib/commscraft-core/audit-chain ] || fail "no audit chain written"
 systemctl stop commscraft-core.service
 sleep 1
+kill "$SIEM" 2>/dev/null || :
+wait "$SIEM" 2>/dev/null || :
+grep -q '"type":"chain-start"' "$T/siem.out" && grep -q '"event":"sign-in"' "$T/siem.out" ||
+    { cat "$T/siem.err" >&2; fail "the SIEM's collector got no audit lines"; }
 d=$(denials)
 [ -z "$d" ] || fail "denials while the server worked:
 $d"

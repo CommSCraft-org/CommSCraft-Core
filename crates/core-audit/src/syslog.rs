@@ -81,18 +81,26 @@ impl Header {
     /// One framed message: `MSG-LEN SP SYSLOG-MSG`. A `kind` that is no valid MSGID becomes `-`
     /// (the NILVALUE); `unix_millis` is the time of the line.
     pub fn frame(&self, kind: &str, unix_millis: u64, msg: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.frame_into(&mut out, kind, unix_millis, msg);
+        out
+    }
+
+    /// [`Header::frame`] appended to `out`.
+    pub fn frame_into(&self, out: &mut Vec<u8>, kind: &str, unix_millis: u64, msg: &str) {
         let pri = u16::from(self.facility.code()) * 8 + u16::from(severity(kind));
         let msgid = field(kind, 32).unwrap_or("-");
-        let message = format!(
-            "<{pri}>1 {} {} {} {} {msgid} - {msg}",
+        let head = format!(
+            "<{pri}>1 {} {} {} {} {msgid} - ",
             timestamp(unix_millis),
             self.hostname,
             self.app_name,
             self.procid
         );
-        let mut out = format!("{} ", message.len()).into_bytes();
-        out.extend_from_slice(message.as_bytes());
-        out
+        let len = head.len().saturating_add(msg.len());
+        out.extend_from_slice(format!("{len} ").as_bytes());
+        out.extend_from_slice(head.as_bytes());
+        out.extend_from_slice(msg.as_bytes());
     }
 }
 

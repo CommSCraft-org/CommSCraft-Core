@@ -271,12 +271,19 @@ fn main() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            match rt.block_on(server::run(cfg)) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
-                    audit::fatal(&e);
-                    ExitCode::from(1)
+            let ok = rt.block_on(async {
+                let r = server::run(cfg).await;
+                if let Err(e) = &r {
+                    audit::fatal(e);
                 }
+                // SRV-SR-64: the last lines to the SIEM too.
+                syslog::stop().await;
+                r.is_ok()
+            });
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
             }
         }
         _ => {

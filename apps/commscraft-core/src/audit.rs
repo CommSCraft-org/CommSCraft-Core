@@ -85,7 +85,7 @@ pub fn init() {
     let w = Writer { chain, state };
     let _ = emit(&first, &w);
     // SRV-SR-64: the run's first record too, so that the SIEM links the runs.
-    crate::syslog::forward("chain-start", &first);
+    crate::syslog::forward("chain-start", first);
     if let Ok(mut g) = WRITER.lock() {
         *g = Some(w);
     }
@@ -150,7 +150,7 @@ pub fn line(kind: &str, fields: &[(&str, String)]) {
             let sealed = w.chain.seal(&s);
             let state_failed = emit(&sealed, w);
             // SRV-SR-64: the same sealed line to the SIEM, in the chain's order.
-            crate::syslog::forward(kind, &sealed);
+            crate::syslog::forward(kind, sealed);
             if state_failed {
                 drop(g);
                 // SRV-SR-45: a controlled warning; the next run would not continue the chain.

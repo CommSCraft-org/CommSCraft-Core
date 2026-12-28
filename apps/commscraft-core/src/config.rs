@@ -1584,6 +1584,12 @@ impl Config {
             c.node = n.to_string();
             c.certificate = fill(&c.certificate);
             c.private_key = fill(&c.private_key);
+            // SRV-SR-64: each node with its own client certificate and HOSTNAME.
+            if let Some(l) = cfg.syslog.as_mut() {
+                l.certificate = fill(&l.certificate);
+                l.private_key = fill(&l.private_key);
+                l.hostname = l.hostname.as_ref().map(|h| h.replace("{node}", n));
+            }
         }
         cfg.check()?;
         Ok(cfg)
@@ -2647,6 +2653,20 @@ sdes = false
         // Mutual authentication is not optional.
         let t = base.replace("certificate = \"/c.pem\"\n", "");
         assert!(Config::parse(&format!("{GOOD}\n{t}")).is_err());
+        // One file for the cluster: each node its own client certificate and HOSTNAME.
+        let cluster = "[cluster]\nnode = \"x\"\nlisten = \"0.0.0.0:5070\"\nca = \"/c\"\ncertificate = \"/n\"\nprivate_key = \"/k\"\n[[cluster.nodes]]\nid = \"fe-0\"\naddress = \"fe-0.fe:5070\"\nsip = \"fe-0.example.org:5061\"\n[[cluster.nodes]]\nid = \"fe-1\"\naddress = \"fe-1.fe:5070\"\nsip = \"fe-1.example.org:5061\"\n";
+        let per_node = base
+            .replace("/c.pem", "/siem/{node}.pem")
+            .replace("/c.key", "/siem/{node}.key");
+        let c = Config::parse_for(
+            &format!("{GOOD}\n{cluster}{per_node}hostname = \"{{node}}.pool.example.test\"\n"),
+            Some("fe-1"),
+        )
+        .unwrap();
+        let l = c.syslog.as_ref().unwrap();
+        assert_eq!(l.certificate, PathBuf::from("/siem/fe-1.pem"));
+        assert_eq!(l.private_key, PathBuf::from("/siem/fe-1.key"));
+        assert_eq!(l.hostname.as_deref(), Some("fe-1.pool.example.test"));
     }
 
     #[test]
