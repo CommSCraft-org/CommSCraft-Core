@@ -489,8 +489,8 @@ mod tests {
         let (_, restored) = Chain::start(Some(backed_up), 300);
         lines.push(restored);
         let r = check(&lines);
-        assert_eq!(r.problems, [Problem::Gap(5)]);
-        assert_eq!(r.fresh_runs, 1);
+        // One gap; the restored run names a predecessor, so it is no fresh start.
+        assert_eq!((r.problems, r.fresh_runs), (vec![Problem::Gap(5)], 1));
         // Restored with the state file the node kept.
         let (_, continued) = Chain::start(Some(kept), 300);
         keeping.push(continued);

@@ -49,7 +49,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 | T10 | Compromised node impersonates others | B2 | SR-13 |
 | T11 | Tampered audit log or configuration | B6 | SR-14 |
 | T12 | Malicious dependency | build | SR-15 |
-| T13 | Data at rest disclosed (backup, disk) | B3 | SR-16 |
+| T13 | Data at rest disclosed (backup, disk) | B3 | SR-16, SR-65 |
 | T14 | Credentials sent to wrong host via Autodiscover redirect | B1 | SR-17 |
 | T15 | User certificate for somebody else, weak or foreign keys, foreign CA in TLS-DSK | B1 | SR-02, SR-18 |
 
@@ -1105,24 +1105,28 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - Technique (`docs/operations/operations.md` "Backup"):
     - PostgreSQL with its own tools only: continuous WAL archive (`pg_receivewal` over TLS with
       the replication role's client certificate, `sslmode=verify-full`, no password), full and
-      incremental base backups (PostgreSQL 17 `summarize_wal`, `pg_combinebackup`), each
-      checked with `pg_verifybackup`, after a restore `pg_amcheck --heapallindexed`;
+      incremental base backups (PostgreSQL 17 `summarize_wal`, `pg_combinebackup`), checked
+      with `pg_verifybackup`, after a restore `pg_amcheck --heapallindexed`;
     - two procedures, both practised and measured in the lab: point-in-time restore into a
       separate instance while the cluster runs, and the loss of the whole Patroni cluster (a
       custom bootstrap from the backup, the last partial WAL segment included, the other
       members cloned);
-    - the node's state (`/etc/commscraft-core`, the state directory) with the service stopped,
-      measured at 0.19 s without service for a backup and 0.30 s for a restore;
-    - the persistent chat key never in the database's backup (SRV-SR-16: the stored chats are
-      AES-256-GCM, the key is what protects them); backups encrypted with AES-256 or a hybrid
-      post-quantum public-key scheme, never a classical-only one (records kept for years);
-      a checksum list with every backup;
+    - the node's state (`/etc/commscraft-core`, the state directory) with the service stopped
+      (well under a second without service, measured);
+    - the persistent chat key in an archive of its own, never with the database or the state
+      directory (SRV-SR-16: the stored chats are AES-256-GCM, the key is what protects them);
+      backups encrypted with AES-256 or a hybrid post-quantum public-key scheme, never a
+      classical-only one (records kept for years); a checksum list with every backup; at least
+      one copy the pool and its administrators' daily accounts cannot change or delete
+      (write-once storage or a pulling backup host), against ransomware;
     - a restore that puts back an older `audit-chain` shows as exactly one `Gap` at the first
-      run after it (`--verify-audit`, SRV-SR-14/45); keeping the node's own state file through
-      the restore shows nothing. Lines of the runs after the backup stay in the journal and the
-      SIEM (SRV-SR-64).
+      run after it, in a log that still holds the runs before the restore: the journal if it
+      survived, otherwise the SIEM's copy (`--verify-audit`, SRV-SR-14/45/64); on an empty
+      journal alone the restore is not visible. Keeping the node's own state file through the
+      restore shows nothing.
   - Bounds: the restore time is the copy of the base backup plus the replay of the WAL since
-    it (measured 21 MB/s in the lab); daily incremental base backups bound the replay.
+    it; daily incremental base backups bound the replay. Measured: operations handbook,
+    "Measured".
   - Frameworks: see "Backup and restore against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
@@ -1543,13 +1547,12 @@ Checked before the drill (SRV-SR-65).
 
 | Requirement | Measure | How it is secured |
 |---|---|---|
-| BSI CON.3.A2, A5 (B, titles: procedures, regular backup). NIST CP-9 (High, control title: system backup). CIS Controls v8.1 11.2 (inference: automated backups) | WAL archive, full and incremental base backups, the node's state; the procedure in the operations handbook | `docs/operations/operations.md` "Backup"; lab drill 2026-12-28 |
-| BSI CON.3.A15 (B, title: regular testing of backups). NIST CP-9(1) (High, control enhancement title: testing for reliability and integrity), CP-4 (High, title: contingency plan testing). CIS 11.5 (inference) | Restore practised for lost data and for a lost cluster; `pg_verifybackup`, `pg_amcheck`, sign-in test, `--verify-audit` | Lab drill with measured times (operations handbook) |
-| NIST CP-10, CP-10(2) (High, control titles: system recovery and reconstitution, transaction recovery). IEC 62443-3-3 SR 7.4 (inference: control system recovery and reconstitution) | Point-in-time recovery to a chosen time; every committed transaction back after the loss of the cluster | Lab: the rows before the target there, the table dropped after it back; 500 of 500 rows written just before the loss |
-| BSI CON.3.A13 (H, title: cryptographic procedures for backups), CON.3.A14 (B, title: protection of backups). NIST CP-9(8) (High, enhancement title: cryptographic protection). CIS 11.3 (inference: protect recovery data). ENS mp.info.6 (inference: backups) | AES-256 or a hybrid post-quantum public-key scheme; the chat key apart from the database; keys only with the protection of the keys | `core-store` `rooms_and_sealed_chats_are_stored` (another key opens nothing, SRV-SR-16); operations handbook |
+| BSI CON.3.A2, A5 (B, titles: procedures, regular backup). NIST CP-9 (High, control title: system backup). CIS Controls v8.1 11.2 (inference: automated backups). IEC 62443-3-3 SR 7.3 (inference: control system backup) | WAL archive, full and incremental base backups, the node's state; the procedure in the operations handbook | `docs/operations/operations.md` "Backup"; lab drill 2026-12-28 |
+| BSI CON.3.A15 (B, title: regular testing of backups). NIST CP-9(1) (High, control enhancement title: testing for reliability and integrity), CP-4 (High, title: contingency plan testing). CIS 11.5 (inference). ENS op.cont.3 (inference: periodic tests of continuity) | Restore practised for lost data and for a lost cluster; `pg_verifybackup`, `pg_amcheck`, sign-in test, `--verify-audit` | Lab drill with measured times (operations handbook) |
+| NIST CP-10, CP-10(2) (High, control titles: system recovery and reconstitution, transaction recovery). IEC 62443-3-3 SR 7.4 (inference: control system recovery and reconstitution) | Point-in-time recovery to a chosen time; every committed transaction back after the loss of the cluster | Lab drill (operations handbook, "Measured") |
+| BSI CON.3.A13 (H, title: cryptographic procedures for backups), CON.3.A14 (B, title: protection of backups). NIST CP-9(8) (High, enhancement title: cryptographic protection). CIS 11.3 (inference: protect recovery data), 11.4 (inference: an isolated instance of recovery data). ENS mp.info.6 (inference: backups) | AES-256 or a hybrid post-quantum public-key scheme; the chat key in an archive of its own; keys only with the protection of the keys; one copy the pool cannot change or delete | `core-store` `rooms_and_sealed_chats_are_stored` (another key opens nothing, SRV-SR-16); operations handbook |
 | NIST CP-9(3) (High, enhancement title: separate storage for critical information). BSI CON.3.A12 (B, title: secure storage of backup media) | The chat key and the other keys in a backup of their own | Operations handbook (operator's storage) |
-| NIST AU-9 (High, title: protection of audit information). BSI OPS.1.1.5.A12 (H) | A restore of an older chain state is visible as one gap | `commscraft-core-audit` `tests::a_restored_older_state_shows_as_one_gap`; lab: one `Gap` with the backup's state, none with the kept one |
-| IEC 62443-3-3 SR 7.3 (inference: control system backup). ENS op.cont.3 (inference: periodic tests of continuity) | As above | As above |
+| NIST AU-9 (High, title: protection of audit information). BSI OPS.1.1.5.A12 (H) | A restore of an older chain state is visible as one gap in the journal or the SIEM's copy | `commscraft-core-audit` `tests::a_restored_older_state_shows_as_one_gap`; lab: one `Gap` with the backup's state, none with the kept one |
 
 ## Application sharing against the security frameworks
 

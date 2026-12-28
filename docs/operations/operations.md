@@ -85,22 +85,24 @@ Day-to-day operation of a CommSCraft Core pool. Installation and every configura
 
 ## Backup
 
-Back up, encrypted and off the node (SRV-SR-65):
+Back up, encrypted and off the node (SRV-SR-65), in separate archives:
 
-- `/etc/commscraft-core` (configuration, certificates, keys, keytab) – the keys only into a
-  backup with the same protection as the keys themselves; the persistent chat key never into the
-  same backup as the database (without it the chats cannot be read, with it anyone can);
+- the persistent chat key (`[persistent_chat] key_file`) in an archive of its own, never with
+  the database or the state directory (without it the chats cannot be read, with it anyone
+  can); the other keys only into a backup with the same protection as the keys themselves;
+- `/etc/commscraft-core` without the chat key (configuration, certificates, keys, keytab);
 - the store: PostgreSQL with its own backup (below), or the SQLite file in
   `/var/lib/commscraft-core` (stop the node and copy the file; the distributions' `sqlite3` is
   older than the store needs);
 - `/var/lib/commscraft-core/audit-chain` (the chain's last value; without it the next run
   starts a fresh chain, which `--verify-audit` reports).
 
-Encrypt backups with AES-256 (symmetric keys are not weakened to a practical degree by quantum
-computers) or, where the backup tool encrypts to a public key, with a hybrid post-quantum scheme
-(ML-KEM with an elliptic curve); a classical-only public-key scheme for backups kept for years can
-be recorded now and decrypted later. Keep a checksum list with every backup and check it before
-a restore.
+Encrypt backups with AES-256 or, where the backup tool encrypts to a public key, with a hybrid
+post-quantum scheme (ML-KEM with ECDH), never a classical-only one (SRV-SR-65). Keep a checksum
+list with every backup and check it before a restore. Keep at least one copy that the pool and
+its administrators' daily accounts cannot change or delete (write-once storage, or a backup
+host that pulls and is not reachable from the pool), so that an attacker who takes the pool
+cannot take the backups with it.
 
 ### PostgreSQL
 
@@ -109,27 +111,35 @@ The store needs nothing beyond PostgreSQL's own tools (PostgreSQL 17 documentati
 
 - a continuous WAL archive: `pg_receivewal` on the backup host, connected over TLS with the
   replication role's client certificate (`sslmode=verify-full`, no password), or `archive_command`;
-- a weekly full base backup: `pg_basebackup -X stream -c fast` from any member, checked with
-  `pg_verifybackup`;
+- a weekly full base backup: `pg_basebackup -X stream -c fast` from any member;
 - daily incremental base backups (PostgreSQL 17: `summarize_wal = on`,
   `pg_basebackup --incremental=PREVIOUS/backup_manifest`), merged for a restore with
   `pg_combinebackup`;
+- every backup, and a combined one, checked with `pg_verifybackup`;
+- the Patroni dynamic configuration (`patronictl show-config`), saved with every full backup;
 - after a restore: `pg_amcheck --heapallindexed` over the databases.
 
 Two cases, both practised:
 
-- **Data lost, cluster intact** (a wrong change, a deleted table): restore the base backup and the
-  WAL into a separate instance (its own port, socket only, `archive_mode = off`,
-  `synchronous_standby_names = ''`) with `recovery_target_time` just before the mistake and
-  `recovery_target_action = promote`; take what was lost from there. The cluster keeps running.
-- **Cluster lost:** stop every member; copy the WAL receiver's last `.partial` segment under its
-  name without the suffix (the receiver writes it under that name only when it is complete; it
-  holds the last transactions); remove the cluster from the DCS (`patronictl remove SCOPE`); put
-  the old data directories aside; start one member with a Patroni custom bootstrap
-  (`bootstrap.method` with a command that copies the base backup into the data directory and
-  `recovery_conf` with `restore_command` and `recovery_target_timeline: latest`); then start the
-  others, which clone from it. Keep the dynamic configuration (`patronictl show-config`) before:
-  the new cluster takes it from `bootstrap.dcs`.
+- **Data lost, cluster intact** (a wrong change, a deleted table): copy the base backup into a
+  separate instance; add to its `postgresql.auto.conf` its own port, socket only,
+  `archive_mode = off`, `synchronous_standby_names = ''`, a `restore_command` that copies from
+  the WAL archive, `recovery_target_time` just before the mistake and
+  `recovery_target_action = promote`; create `recovery.signal` (without it the target is
+  ignored and the instance stops at the end of the backup); start it and take what was lost
+  from there. The cluster keeps running.
+- **Cluster lost:**
+  1. stop every member and the WAL receiver;
+  2. copy the receiver's last `.partial` segment under its name without the suffix (the
+     receiver renames it only when it is complete; it holds the last transactions);
+  3. remove the cluster from the DCS (`patronictl remove SCOPE`) and put the old data
+     directories aside;
+  4. start one member with a Patroni custom bootstrap: `bootstrap.method` with a command that
+     copies the base backup into the data directory, `recovery_conf` with `restore_command` and
+     `recovery_target_timeline: latest`, and the saved dynamic configuration in
+     `bootstrap.dcs`;
+  5. start the others, which clone from it; then the WAL receiver against the new primary
+     (the archive continues on the new timeline) and a new full base backup.
 
 ### Measured
 
@@ -147,24 +157,26 @@ of 606 MB (pgbench scale 40) next to the store; the core node with SQLite.
 | `pg_amcheck --heapallindexed` of both databases | 615 MB | 5.2 s |
 | Cluster lost: start of the restored member until it accepts writes | 48 MB | 3.5 s |
 | Cluster lost: until the synchronous standby streams again (two members cloned) | – | about 24 s |
-| Core node: backup (stop, copy, start) | 1.1 MB | 0.19 s without service |
+| Core node: backup (stop, two archives: chat key, the rest; start) | 1.1 MB | 0.19 s without service |
 | Core node: restore (stop, unpack, `--check-config`, start) | 1.1 MB | 0.30 s without service |
 
 The point-in-time restore stopped before the first commit after the target time: the rows of
 before were there, the table dropped after it was back. After the loss of the whole cluster
-every transaction committed before it was there (the `.partial` segment included). The WAL
-replay ran at about 21 MB/s; a restore takes the copy of the base backup plus the replay of
+every transaction committed before it was there (500 of 500 rows written just before, the
+`.partial` segment included). The WAL replay ran at about 21 MB/s; a restore takes the copy of the base backup plus the replay of
 the WAL since it, so daily incremental backups keep the replay short. Times on the operator's
 storage and data size differ; practise the restore regularly (BSI CON.3.A15) and record the
 times.
 
 ### Restore of a node
 
-With the service stopped: unpack `/etc/commscraft-core` and the state directory, check
-owners and modes (`root:commscraft 0750` for `/etc/commscraft-core`, `0600` for keys, keytab
-and state files), `--check-config`, start, sign-in test, `--verify-audit`.
+With the service stopped:
 
-If the node's own `audit-chain` survived, keep it instead of the backup's: the next run then
-continues the chain. With the backup's older value, `--verify-audit` reports exactly one `Gap`
-at the first run after the restore (measured); record the restore so that this gap can be
-explained.
+1. if the node's own `audit-chain` survived, set it aside: the next run then continues the
+   chain. With the backup's older value instead, `--verify-audit` over the journal or the SIEM
+   copy that still holds the runs before the restore reports exactly one `Gap` at the first
+   run after it (measured); record the restore so that this gap can be explained;
+2. unpack `/etc/commscraft-core`, the chat key and the state directory, put the surviving
+   `audit-chain` back;
+3. check owners and modes as in [`hardening.md`](hardening.md) ("File modes"),
+   `--check-config`, start, sign-in test, `--verify-audit`.
