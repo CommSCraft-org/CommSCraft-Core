@@ -82,16 +82,14 @@ miscfiles_read_localization(commscraft_core_t)
 miscfiles_read_generic_certs(commscraft_core_t)
 kerberos_use(commscraft_core_t)
 
-# Listeners: SIP over TLS (5061), HTTPS (443, 8443), TURN, the operator's own port type, and the
-# unreserved and ephemeral ranges (WebSocket, health, cluster, edge tunnel, relay, media).
+# Listeners: SIP over TLS (5061), HTTPS (443, 8443), the operator's own port type, and the
+# unreserved and ephemeral ranges (WebSocket, health, cluster, edge tunnel, TURN on 3478 and
+# 5349 – no type of their own in the RHEL policy –, relay, media).
 corenet_tcp_bind_generic_node(commscraft_core_t)
 corenet_udp_bind_generic_node(commscraft_core_t)
 corenet_tcp_bind_sip_port(commscraft_core_t)
 corenet_udp_bind_sip_port(commscraft_core_t)
 corenet_tcp_bind_http_port(commscraft_core_t)
-# The media relay's TURN ports (3478 UDP, 5349 TLS) are labelled stun_port_t.
-corenet_udp_bind_stun_port(commscraft_core_t)
-corenet_tcp_bind_stun_port(commscraft_core_t)
 corenet_tcp_bind_all_unreserved_ports(commscraft_core_t)
 corenet_udp_bind_all_unreserved_ports(commscraft_core_t)
 corenet_tcp_bind_all_ephemeral_ports(commscraft_core_t)
