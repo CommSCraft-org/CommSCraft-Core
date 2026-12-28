@@ -5,13 +5,13 @@
 # volume kinds).
 #   tools/check-pod-security.sh [chart directory]
 # Without a reachable cluster only the static checks run; CHECK_CLUSTER=1 makes a missing
-# cluster an error. With one, a namespace of its own (enforce and warn "restricted") takes every
-# rendering as a server-side dry run: a warning or a refusal fails the check.
+# cluster an error. With one, a namespace of its own that warns (and enforces) "restricted" takes
+# every rendering's workloads as a server-side dry run: admission only warns about workload
+# objects (it refuses bare pods), and a warning fails the check.
 set -eu
 CHART=${1:-$(dirname "$0")/../deploy/helm/commscraft-core}
 fail() { echo "check-pod-security: $*" >&2; exit 1; }
-OUT=${TMPDIR:-/var/tmp}/check-pod-security.$$
-mkdir -p "$OUT"
+OUT=$(mktemp -d "${TMPDIR:-/var/tmp}/check-pod-security.XXXXXX")
 NS=""
 cleanup() {
   [ -z "$NS" ] || kubectl delete namespace "$NS" --wait=false >/dev/null 2>&1 || true
@@ -31,30 +31,33 @@ for v in "" "--set relay.enabled=true" "--set relay.enabled=true --set av.enable
   helm template t "$CHART" $v > "$OUT/v$i.yaml" || fail "variant $i does not render: $v"
 done
 
-# Static: what neither profile allows, in any variant; every pod and container hardened.
+# Static: the check without a cluster, and what admission does not look at (a read-only root,
+# the service account token, no capability added at all, no sysctls or SELinux options). Keys
+# in block or flow style ("{name: sip, hostPort: 5061}").
 for f in "$OUT"/v*.yaml; do
   n=$(basename "$f")
   for bad in 'hostNetwork: true' 'hostPID: true' 'hostIPC: true' 'privileged: true' \
     'hostPath:' 'hostPort:' 'procMount:' 'sysctls:' 'add:' 'allowPrivilegeEscalation: true' \
     'readOnlyRootFilesystem: false' 'runAsNonRoot: false' 'runAsUser: 0$' 'seLinuxOptions:' \
     'hostProcess:' 'appArmorProfile:'; do
-    grep -qE "^ *$bad" "$f" && fail "$n: $bad"
+    grep -qE "(^ *|[{,] *)$bad" "$f" && fail "$n: $bad"
   done
   pods=$(grep -cE '^kind: (StatefulSet|Deployment|DaemonSet|Job|CronJob|Pod)$' "$f")
   [ "$(grep -c 'runAsNonRoot: true' "$f")" -eq "$pods" ] || fail "$n: a pod without runAsNonRoot"
   [ "$(grep -c 'type: RuntimeDefault' "$f")" -eq "$pods" ] || fail "$n: a pod without the runtime's seccomp profile"
   [ "$(grep -c 'automountServiceAccountToken: false' "$f")" -eq "$pods" ] || fail "$n: a pod with a service account token"
-  esc=$(grep -c 'allowPrivilegeEscalation: false' "$f")
-  [ "$esc" -ge "$pods" ] || fail "$n: privilege escalation not off"
-  [ "$(grep -c 'drop: \[ALL\]' "$f")" -eq "$esc" ] || fail "$n: a container keeps capabilities"
-  [ "$(grep -c 'readOnlyRootFilesystem: true' "$f")" -eq "$esc" ] || fail "$n: a writable root file system"
+  # One image line per container.
+  ctrs=$(grep -cE '^ *image: ' "$f")
+  [ "$(grep -c 'allowPrivilegeEscalation: false' "$f")" -eq "$ctrs" ] || fail "$n: privilege escalation not off"
+  [ "$(grep -c 'drop: \[ALL\]' "$f")" -eq "$ctrs" ] || fail "$n: a container keeps capabilities"
+  [ "$(grep -c 'readOnlyRootFilesystem: true' "$f")" -eq "$ctrs" ] || fail "$n: a writable root file system"
 done
 # The defaults name no UID, GID or fsGroup: OpenShift assigns them from the namespace's range
 # (a fixed one outside it is refused there).
-grep -qE '^ *(runAsUser|runAsGroup|fsGroup|supplementalGroups):' "$OUT/v1.yaml" "$OUT/v4.yaml" \
+grep -qE '(^ *|[{,] *)(runAsUser|runAsGroup|fsGroup|supplementalGroups):' "$OUT"/v[1-6].yaml \
   && fail "the defaults fix a UID or group"
 
-# Admission: a namespace of its own with the restricted profile enforced and warned.
+# Admission: a namespace of its own with the restricted profile warned and enforced.
 if ! kubectl version >/dev/null 2>&1; then
   [ "${CHECK_CLUSTER:-0}" = 1 ] && fail "no cluster reachable"
   echo "pod security static checks ok ($i variants; no cluster: admission check skipped)"

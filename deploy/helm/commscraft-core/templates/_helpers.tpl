@@ -156,7 +156,7 @@ spec:
 {{- end }}
 {{- end -}}
 
-{{/* Pod hardening shared by front ends and media nodes (restricted-v2, SRV-SR-48). */}}
+{{/* Pod hardening shared by front ends and media nodes (restricted-v2, SRV-SR-66). */}}
 {{- define "cs.podSecurity" -}}
 runAsNonRoot: true
 seccompProfile:
