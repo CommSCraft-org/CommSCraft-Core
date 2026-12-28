@@ -436,7 +436,7 @@ fn start_turn(
     tokio::spawn(async move {
         if let Err(e) = crate::relay::run(turn, at, status, rrx).await {
             audit::fatal(&e);
-            std::process::exit(1);
+            crate::syslog::exit(1).await;
         }
     });
     Ok(handoff)
@@ -518,11 +518,11 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 Ok(Err(e)) => {
                     // A listener the configuration asks for must run: stop the whole server.
                     audit::fatal(&format!("{what}: {e}"));
-                    std::process::exit(1);
+                    crate::syslog::exit(1).await;
                 }
                 Err(_) => {
                     audit::fatal(&format!("{what}: task failed"));
-                    std::process::exit(1);
+                    crate::syslog::exit(1).await;
                 }
             }
         });

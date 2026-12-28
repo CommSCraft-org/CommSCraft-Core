@@ -1076,14 +1076,17 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
       64 KiB, a write that the collector does not take within 10 s ends the connection;
     - neither TLS nor RFC 5425 acknowledge a message: a batch counts as sent once the
       connection has stayed up 2 s after its write, and goes again on the next connection if
-      it fails before (duplicates carry the same `seq` and `chain`). A collector that refuses
+      it fails before (duplicates carry the same `seq` and `chain`; `--verify-audit` skips an
+      exact repeat of the last lines in their order and counts it; any other repeat is a
+      problem). A collector that refuses
       the client certificate does so after the TLS 1.3 handshake, at once: nothing is lost or
       counted as sent, and the reconnect backs off (1 s, doubling up to 60 s, plus up to 1 s of
       jitter, reset only after a connection held 2 s). Lines a collector loses that crashes
       later are missing on the SIEM only (the journal has them; the chain shows the gap);
     - each address of the collector's name in turn, each with its own 10 s for TCP and TLS
       (a collector pair behind one name); at the end of the run, the queue (with the last
-      `shutting down` or fatal line) is sent and the connection closed, within 5 s;
+      `shutting down` or fatal line, also before a fatal exit from a task) is sent and the
+      connection closed, within 5 s;
     - in a cluster from one file, `{node}` in the client certificate, key and `hostname`: each
       node authenticates and names itself; the SELinux module allows connecting to
       `syslog_tls_port_t` (6514);

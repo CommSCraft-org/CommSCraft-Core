@@ -621,7 +621,8 @@ log to the SIEM, for protection against an attacker on the node.
 (RFC 5424) over TLS with mutual authentication (RFC 5425, port 6514; TLS 1.3 preferred, 1.2
 with ECDHE and AES-GCM, the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768
 first). The message is the sealed JSON line itself, so `commscraft-core --verify-audit` checks
-the SIEM's copy as it checks the journal (the run's `chain-start` record included).
+the SIEM's copy as it checks the journal (the run's `chain-start` record included; lines sent
+again after a reconnect are recognised and counted as repeated, a changed repeat is a problem).
 
 - PRI: the facility of `facility` (default `local0`); severity critical for `fatal`, warning
   for `warn`, notice for `audit`, informational for the rest. MSGID: the line's type

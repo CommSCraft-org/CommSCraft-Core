@@ -101,6 +101,12 @@ fn send(tx: &mpsc::Sender<Line>, l: Line) {
     }
 }
 
+/// Ends the process after a fatal error, the queue sent first (within 5 s).
+pub async fn exit(code: i32) -> ! {
+    stop().await;
+    std::process::exit(code)
+}
+
 /// At the end of the run: what is queued to the collector, within 5 s.
 pub async fn stop() {
     if let Ok(mut g) = STATE.lock() {

@@ -121,8 +121,8 @@ fn verify_audit(path: &str, anchors: Option<(&str, Option<&str>)>) -> ExitCode {
     };
     let r = commscraft_core_audit::verify_with(text.lines(), &expected);
     println!(
-        "{} chained line(s), {} run(s), {} without predecessor",
-        r.lines, r.runs, r.fresh_runs
+        "{} chained line(s), {} run(s), {} without predecessor, {} repeated",
+        r.lines, r.runs, r.fresh_runs, r.repeated
     );
     for p in &r.problems {
         println!("problem: {p:?}");
