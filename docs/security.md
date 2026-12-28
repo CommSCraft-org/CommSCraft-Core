@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-28 (SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2026-12-28 (SRV-SR-66 every pod under Pod Security restricted and OpenShift restricted-v2, checked by admission in CI and run with an OpenShift UID in the lab; SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -1128,6 +1128,37 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     it; daily incremental base backups bound the replay. Measured: operations handbook,
     "Measured".
   - Frameworks: see "Backup and restore against the security frameworks".
+- **SRV-SR-66** Every pod of the chart runs under Pod Security "restricted" and OpenShift's
+  `restricted-v2` without extra rights.
+  - Threat: a server process taken over through a flaw gains more than its own files: root in
+    the container, capabilities, host namespaces or paths, a writable image, new privileges
+    through set-user-ID programs, system calls the runtime's profile blocks; a chart that needs
+    an exception (a privileged SCC, a namespace without the restricted profile) widens this
+    for everything else in the namespace.
+  - Technique (Helm chart, `cs.podSecurity`, `cs.containerSecurity`; image
+    `deploy/container/Containerfile`):
+    - every pod: `runAsNonRoot`, the runtime's seccomp profile, no service account token, no
+      host network, PID, IPC, ports or paths; every container: no privilege escalation, a
+      read-only root file system, every capability dropped and none added (all ports inside
+      are >= 1024);
+    - volumes only of the kinds both profiles allow (ConfigMap, Secret 0440, CSI for the node
+      identity, PersistentVolumeClaim or emptyDir for the state);
+    - no UID, GID or fsGroup in the defaults: OpenShift assigns them from the namespace's
+      range (`MustRunAsRange`), elsewhere the operator sets `podSecurityContext`; the image
+      runs as any UID in group 0 (its only writable directory group 0, mode 0770);
+    - `tools/check-pod-security.sh` (CI job `pod-security`, a kind cluster pinned by digest):
+      seven chart variants (defaults, relay, A/V on the front ends, media nodes, the former
+      shared node keys, the route, OpenShift's UID and fsGroup) checked statically and as a
+      server-side dry run in a namespace that enforces and warns "restricted"; a warning or a
+      refusal fails.
+  - Lab: the front ends and media nodes as UID 1000680000, group 0 and that fsGroup in a
+    namespace enforcing "restricted": ready, the audit chain continued from the state volume,
+    the node identity from the CSI driver read, cluster links up, PostgreSQL over client
+    certificates; 300 sign-ins with presence and IM without a failure.
+  - Open: a run on OpenShift itself (SELinux MCS labels per namespace, the SCC admission);
+    the settings above are what `restricted-v2` checks (OpenShift Container Platform 4
+    documentation, "Managing security context constraints"; inference for the volume list).
+  - Frameworks: see "Pod security against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1512,6 +1543,17 @@ Checked before the build (SRV-SR-62); the client's side is its SR-108.
 | NIST SC-5 (inference). SRV-SR-61 | Content never in parts (400), so its allowance counts every content message as it came | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST SI-10 (High, documented). BSI CON.8.A5 (documented) | A part decodes by the library's bounded framing (count 2 … 5, index below count, data not empty and at most a part's size, nothing after it); a broken one is refused (400) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST AU-2, AU-9 (control titles) | Parts are as unread as single messages: nothing of them is logged | Named here |
+
+## Pod security against the security frameworks
+
+Checked before the build (SRV-SR-66).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| Kubernetes Pod Security Standards, profile "restricted" (documented) | Every field the profile checks, in every variant | `tools/check-pod-security.sh` (admission dry run, CI job `pod-security`); lab namespace enforcing "restricted" |
+| OpenShift SCC `restricted-v2` (documented: arbitrary UID from the namespace's range, capabilities dropped, no privilege escalation, runtime seccomp profile) | No UID or group in the defaults; image for any UID in group 0 | Variant with OpenShift's UID and fsGroup in the check; lab pods as UID 1000680000, group 0 |
+| NIST SP 800-190 §4.4 (documented: run containers with a read-only root file system, as non-root, with minimal privileges). NIST SP 800-53 AC-6, CM-7 (High, control titles: least privilege, least functionality) | Read-only root, non-root, no capabilities, no shell or package manager in the image | As above; image build (`deploy/container/Containerfile`) |
+| BSI SYS.1.6 (containerisation), APP.4.4 (Kubernetes) (inference: Bausteine named, requirements not mapped here). CIS Kubernetes Benchmark §5.2 (inference: policies against privileged and host-sharing pods). IEC 62443-3-3 SR 7.7 (inference: least functionality). ENS op.exp.2 (inference: security configuration) | As above | As above |
 
 ## Mandatory access control against the security frameworks
 

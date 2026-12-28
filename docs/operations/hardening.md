@@ -25,6 +25,11 @@ full list with owners is [`docs/bsi/kompendium-2023.tsv`](../bsi/kompendium-2023
 
 ## 2. Operating system and service
 
+- [ ] On **Kubernetes or OpenShift**: the namespace enforces Pod Security "restricted" (label
+  `pod-security.kubernetes.io/enforce=restricted`); on OpenShift the default SCC
+  `restricted-v2`, never `anyuid` or a privileged SCC for the chart; set no UID there (OpenShift
+  assigns it), elsewhere `podSecurityContext.fsGroup`. SRV-SR-66.
+
 - [ ] Install the **distribution package** (DEB/RPM): it creates the system user, the folder
   modes and the hardened unit and confines the server (SRV-SR-63). Never switch SELinux or
   AppArmor off for it; label extra paths and check it as in `deploy/README.md`, "Mandatory
