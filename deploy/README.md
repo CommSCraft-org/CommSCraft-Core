@@ -52,10 +52,8 @@ unconfined (an administrator runs it).
   `commscraft_core_port_t` (`semanage port -a -t commscraft_core_port_t -p tcp PORT`).
 - Denials: `ausearch -m AVC -c commscraft-core` or `journalctl -k | grep 'apparmor="DENIED"'`.
   Never switch the framework off for the server; send what it denied as a bug report.
-- The `packages` workflow tests both enforcing: on Rocky Linux 9 and 10 in a virtual machine
-  and on Ubuntu 24.04 the packaged server serves the load generator, also after a restart,
-  without a denial, and cannot read `/etc/shadow` in its domain or profile
-  (`packaging/linux/confined-test.sh`, `packaging/linux/vm-test.sh`).
+- The `packages` workflow tests both enforcing (Rocky Linux 9 and 10, Ubuntu 24.04;
+  `packaging/linux/confined-test.sh`, `docs/security-tests.md` SRV-SR-63).
 
 ## Steps (manual installation)
 

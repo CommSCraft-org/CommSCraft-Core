@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs packaging/linux/confined-test.sh in a throwaway virtual machine (SRV-SR-63): `vm-test.sh
-# CLOUD-IMAGE.qcow2 PACKAGE [LOADGEN]`. The image (a distribution's cloud image, e.g. Rocky
+# CLOUD-IMAGE.qcow2 PACKAGE LOADGEN`. The image (a distribution's cloud image, e.g. Rocky
 # Linux GenericCloud, SELinux enforcing) boots once from a copy-on-write overlay under KVM
 # behind QEMU's user-mode NAT (the package manager may fetch what the package requires);
 # cloud-init (NoCloud seed) runs the test from the seed disk, which also carries the package;
@@ -10,14 +10,14 @@ set -eu
 
 IMAGE=$(realpath "$1")
 PKG=$(realpath "$2")
-LOADGEN=${3:+$(realpath "$3")}
+LOADGEN=$(realpath "$3")
 W=$(mktemp -d "${TMPDIR:-/var/tmp}/vm-test.XXXXXX")
 trap 'rm -rf "$W"' EXIT
 HERE=$(dirname "$(realpath "$0")")
 
 mkdir -p "$W/seed"
 cp "$PKG" "$HERE/confined-test.sh" "$W/seed/"
-[ -z "$LOADGEN" ] || cp "$LOADGEN" "$W/seed/loadgen"
+cp "$LOADGEN" "$W/seed/loadgen"
 printf 'instance-id: confined-test\nlocal-hostname: confined-test\n' > "$W/seed/meta-data"
 # The seed disk is mounted read-only; the test runs from a copy. Its output goes to the second
 # serial port, apart from the console's boot messages; its exit code via a file after it.
@@ -28,8 +28,7 @@ runcmd:
     - -c
     - |
       mkdir -p /run/ct /run/ct-seed && mount -o ro LABEL=cidata /run/ct-seed && cp /run/ct-seed/* /run/ct/
-      chmod +x /run/ct/loadgen 2>/dev/null
-      { sh /run/ct/confined-test.sh /run/ct/$(basename "$PKG") $([ -z "$LOADGEN" ] || echo /run/ct/loadgen); echo \$? > /run/ct/rc; } 2>&1 > /dev/ttyS1
+      { sh /run/ct/confined-test.sh /run/ct/$(basename "$PKG") /run/ct/loadgen; echo \$? > /run/ct/rc; } > /dev/ttyS1 2>&1
       echo "CT-EXIT=\$(cat /run/ct/rc 2>/dev/null || echo unknown)" > /dev/ttyS1
       poweroff
 EOF

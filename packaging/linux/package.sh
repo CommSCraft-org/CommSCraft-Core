@@ -93,8 +93,7 @@ case "$MAC" in
 selinux)
     # Compiled against this distribution's reference policy; a missing interface fails here.
     mkdir -p "$W/selinux" "$R${SEMODULE%/*}"
-    cp packaging/linux/selinux/commscraft_core.te packaging/linux/selinux/commscraft_core.fc \
-        packaging/linux/selinux/commscraft_core.if "$W/selinux/"
+    cp packaging/linux/selinux/commscraft_core.* "$W/selinux/"
     make -C "$W/selinux" -f /usr/share/selinux/devel/Makefile commscraft_core.pp
     bzip2 -9 -c "$W/selinux/commscraft_core.pp" > "$R$SEMODULE"
     chmod 0644 "$R$SEMODULE"
@@ -114,7 +113,9 @@ RESTART='if [ -d /run/systemd/system ]; then
 fi'
 # The confinement is in force before the service may start again (SRV-SR-63). Where the
 # system has the framework but loading fails, the package says so (the service would run
-# unconfined); systems without it (containers) skip the step.
+# unconfined); systems without it (containers) skip the step. The steps are those of the
+# selinux-policy-devel RPM macros, written out: the same body serves DEB and RPM, and the policy
+# stays a dependency only where it is installed (containers without it need none).
 case "$MAC" in
 selinux)
     CONFINE='if [ -x /usr/sbin/semodule ] && [ -d /etc/selinux/targeted ]; then
@@ -122,8 +123,7 @@ selinux)
         echo "commscraft-core: SELinux policy module not installed, the server runs unconfined" >&2
     if /usr/sbin/selinuxenabled 2>/dev/null; then
         /usr/sbin/load_policy || :
-        /usr/sbin/restorecon -R /usr/bin/commscraft-core /etc/commscraft-core || :
-        [ ! -d /var/lib/commscraft-core ] || /usr/sbin/restorecon -R /var/lib/commscraft-core || :
+        /usr/sbin/restorecon -R /usr/bin/commscraft-core /etc/commscraft-core /var/lib/commscraft-core 2>/dev/null || :
     fi
 fi'
     UNCONFINE='if [ -x /usr/sbin/semodule ] && [ -d /etc/selinux/targeted ]; then
