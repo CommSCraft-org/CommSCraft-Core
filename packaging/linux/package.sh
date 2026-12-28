@@ -42,10 +42,11 @@ DIST=$(. /etc/os-release && echo "$ID$VERSION_ID")
 BIN=${CARGO_TARGET_DIR:-target}/release
 # The target's mandatory access control (SRV-SR-63): SELinux on the RHEL family (Rocky, Alma
 # and RHEL name rhel or fedora in ID_LIKE) and on SLES 16, AppArmor on Debian, Ubuntu and SLES 15.
+# (Patterns in parentheses: bash 5.1 misreads a bare `pattern)` inside a command substitution.)
 MAC=$(. /etc/os-release && case " $ID ${ID_LIKE:-} " in
-*" rhel "* | *" fedora "*) echo selinux ;;
-*" suse "* | *" opensuse "*) case "$VERSION_ID" in 15*) echo apparmor ;; *) echo selinux ;; esac ;;
-*) echo apparmor ;;
+(*" rhel "* | *" fedora "*) echo selinux ;;
+(*" suse "* | *" opensuse "*) case "$VERSION_ID" in (15*) echo apparmor ;; (*) echo selinux ;; esac ;;
+(*) echo apparmor ;;
 esac)
 SEMODULE=/usr/share/selinux/packages/targeted/commscraft_core.pp.bz2
 SUMMARY="CommSCraft Core – server for CommSCraft Connect"
@@ -235,8 +236,8 @@ $AFTER_REMOVE
 /usr/lib/sysusers.d/$PKG.conf
 /usr/lib/tmpfiles.d/$PKG.conf
 $(case "$MAC" in
-    selinux) echo "$SEMODULE" ;;
-    apparmor) echo "%config(noreplace) /etc/apparmor.d/$PKG" ;;
+    (selinux) echo "$SEMODULE" ;;
+    (apparmor) echo "%config(noreplace) /etc/apparmor.d/$PKG" ;;
     esac)
 EOF
     rpmbuild --define "_topdir $W/rpm" --define "_rpmdir $OUT" \

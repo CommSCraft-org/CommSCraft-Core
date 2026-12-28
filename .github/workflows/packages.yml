@@ -61,7 +61,7 @@ jobs:
           - { name: rhel9, image: &rocky9 "rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4", format: rpm, family: dnf, loadgen: true }
           - { name: rhel10, image: &rocky10 "rockylinux/rockylinux:10@sha256:d24beedc58f79b9e0e9289fedaa4fcbcbe692b1438883a86f177fd7c51053ca8", format: rpm, family: dnf, loadgen: true }
           - { name: sles15, image: "opensuse/leap:15.6@sha256:79be7751205ea84559990fb76b1bec71e38d6fad41c70a4f6c921b803b58f421", format: rpm, family: zypper }
-          - { name: sles16, image: "opensuse/leap:16.0@sha256:709fcfbedc4c14104f43dfcdf601342d947c25051c8f9242bbff7d08965b52b4", format: rpm, family: zypper }
+          - { name: sles16, image: "opensuse/leap:16.0@sha256:709fcfbedc4c14104f43dfcdf601342d947c25051c8f9242bbff7d08965b52b4", format: rpm, family: zypper, selinux: true }
     container: ${{ matrix.image }}
     steps:
       - name: Build tools and libraries
@@ -78,7 +78,7 @@ jobs:
               clang-devel krb5-devel rpm-build findutils xz selinux-policy-devel bzip2 ;;
           zypper)
             zypper --non-interactive install ca-certificates curl git gcc gcc-c++ make tar gzip \
-              pkg-config clang clang-devel krb5-devel rpm-build xz selinux-policy-devel bzip2 ;;
+              pkg-config clang clang-devel krb5-devel rpm-build xz ${{ matrix.selinux && 'selinux-policy-devel bzip2' || '' }} ;;
           esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
