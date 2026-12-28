@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -444,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-admin"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -457,14 +457,14 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-audit"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "commscraft-core-auth"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-sip-identity",
  "commscraft-sip-msg",
@@ -475,11 +475,11 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-avmcu"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "commscraft-core-certprov"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-ocauthws",
  "commscraft-sipae",
@@ -493,14 +493,14 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-cluster"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "sha2",
 ]
 
 [[package]]
 name = "commscraft-core-conf"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-conf",
  "commscraft-core-auth",
@@ -512,11 +512,11 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-edge"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "commscraft-core-frontend"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-avedgea",
  "commscraft-conf",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-gssapi"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-core-ldap",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-ldap"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-store",
  "rustls",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-ntlm"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-ntlm",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-presence"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-presence",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-provisioning"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-core-qoe",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-proxy"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-sip-msg",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-qoe"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-qoe",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-registrar"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-sip-msg",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-relay"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-avedgea",
  "commscraft-sip-msg",
@@ -650,7 +650,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-store"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "ring",
  "rusqlite",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-tlsdsk"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-core-auth",
  "commscraft-core-certprov",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-token"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-core-web"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-abs",
  "commscraft-conf",
@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "commscraft-loadgen"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "commscraft-presence",
  "commscraft-register",
