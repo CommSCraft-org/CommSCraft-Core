@@ -13,6 +13,8 @@ policy_module(commscraft_core, 1.0.0)
 type commscraft_core_t;
 type commscraft_core_exec_t;
 init_daemon_domain(commscraft_core_t, commscraft_core_exec_t)
+# The unit sets NoNewPrivileges=yes: systemd may enter the domain all the same.
+init_nnp_daemon_domain(commscraft_core_t)
 
 # Configuration, certificates, keys and the keytab (DAC: 0750 root:commscraft, keys 0600).
 type commscraft_core_etc_t;
@@ -54,6 +56,8 @@ files_search_etc(commscraft_core_t)
 # State: read and write, nothing executable.
 manage_dirs_pattern(commscraft_core_t, commscraft_core_var_lib_t, commscraft_core_var_lib_t)
 manage_files_pattern(commscraft_core_t, commscraft_core_var_lib_t, commscraft_core_var_lib_t)
+# SQLite maps its shared-memory index (write-ahead log).
+allow commscraft_core_t commscraft_core_var_lib_t:file map;
 files_var_lib_filetrans(commscraft_core_t, commscraft_core_var_lib_t, dir)
 files_search_var_lib(commscraft_core_t)
 

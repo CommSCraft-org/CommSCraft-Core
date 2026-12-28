@@ -37,7 +37,7 @@ denials() {
     {
         journalctl -k -q --no-pager --since "@$MARK_TIME" 2>/dev/null || :
         if [ -r /var/log/audit/audit.log ]; then tail -n "+$((MARK_AUDIT + 1))" /var/log/audit/audit.log; fi
-    } | grep -E 'avc: +denied|apparmor="DENIED"' | grep -E 'commscraft_core_t|profile="commscraft-core' || :
+    } | grep -E 'avc: +denied|apparmor="DENIED"' | grep commscraft || :
 }
 
 case "$P" in
@@ -45,9 +45,16 @@ case "$P" in
 *.rpm) dnf -y -q install "$P" ;;
 *) fail "not a package: $P" ;;
 esac
+# ktutil for the test keytab.
+command -v ktutil >/dev/null || case "$P" in
+*.deb) DEBIAN_FRONTEND=noninteractive apt-get install -y -q krb5-user ;;
+*.rpm) dnf -y -q install krb5-workstation ;;
+esac
 mark
 
-# A throwaway test PKI and configuration (documentation names, loopback only).
+# A throwaway test PKI, keytab and configuration (documentation names, loopback only). The
+# server always accepts Kerberos: its keytab holds a random key, its realm comes from a
+# krb5.conf of the test (a drop-in of the unit names it until the next boot).
 E=/etc/commscraft-core
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -61,6 +68,12 @@ printf 'subjectAltName=DNS:core.example.test\nextendedKeyUsage=serverAuth\n' > "
 openssl x509 -req -in "$T/server.csr" -CA "$T/ca.pem" -CAkey "$T/ca.key" -CAcreateserial -days 2 \
     -extfile "$T/ext" -out "$E/tls/server.pem" 2>/dev/null
 head -c 18 /dev/urandom | base64 > "$E/load.pw"
+printf 'addent -password -p sip/core.example.test@EXAMPLE.TEST -k 1 -e aes256-cts-hmac-sha384-192\n%s\nwkt %s\nq\n' \
+    "$(head -c 24 /dev/urandom | base64)" "$E/server.keytab" | ktutil > /dev/null
+printf '[libdefaults]\ndefault_realm = EXAMPLE.TEST\npermitted_enctypes = aes256-cts-hmac-sha384-192\n' > "$E/krb5.conf"
+mkdir -p /run/systemd/system/commscraft-core.service.d
+printf '[Service]\nEnvironment=KRB5_CONFIG=%s/krb5.conf\n' "$E" > /run/systemd/system/commscraft-core.service.d/test.conf
+systemctl daemon-reload
 cp "$E/load.pw" "$T/load.pw"
 {
     printf '[server]\nfqdn = "core.example.test"\nlisten = "127.0.0.1:5061"\n'
@@ -76,8 +89,9 @@ cp "$E/load.pw" "$T/load.pw"
         printf '[[users]]\nprincipal = "load0000%s@EXAMPLE.TEST"\nsip = "sip:load0000%s@example.test"\n' "$i" "$i"
     done
 } > "$E/config.toml"
-chown -R commscraft:commscraft "$E/tls" "$E/load.pw"
-chmod 0600 "$E/tls/server.key" "$E/load.pw"
+chown -R commscraft:commscraft "$E/tls" "$E/load.pw" "$E/server.keytab"
+chmod 0600 "$E/tls/server.key" "$E/load.pw" "$E/server.keytab"
+chmod 0644 "$E/krb5.conf"
 chmod 0640 "$E/config.toml"
 chgrp commscraft "$E/config.toml"
 [ "$MAC" != selinux ] || restorecon -R "$E"
