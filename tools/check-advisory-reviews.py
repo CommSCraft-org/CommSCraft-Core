@@ -32,7 +32,18 @@ def check(path: pathlib.Path, today: datetime.date) -> tuple[list[str], int]:
     count = 0
     review = None
     after_entry = False
+    section = None
+    in_ignore = False
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        # Only the list `ignore = [ … ]` of the section `[advisories]` holds exceptions (bans,
+        # skips and the like elsewhere name crates too).
+        header = re.match(r"\s*\[([^\[\]]+)\]\s*(#.*)?$", line)
+        if header:
+            section, in_ignore = header.group(1).strip(), False
+        if section == "advisories" and re.match(r"\s*ignore\s*=\s*\[", line):
+            in_ignore = True
+        if not in_ignore:
+            continue
         # A comment after entries starts the next block: it needs a date of its own.
         if after_entry and line.strip().startswith("#"):
             review, after_entry = None, False
@@ -57,6 +68,9 @@ def check(path: pathlib.Path, today: datetime.date) -> tuple[list[str], int]:
         # A date covers the entries up to the next blank line or the end of the list.
         if not line.strip() or line.strip().startswith("]"):
             review, after_entry = None, False
+        # The list ends with the line whose code ends in its closing bracket.
+        if line.split("#", 1)[0].rstrip().endswith("]"):
+            in_ignore = False
     # Every entry the tools read must have been seen here, whatever its form.
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     listed = len(data.get("advisories", {}).get("ignore", []))
