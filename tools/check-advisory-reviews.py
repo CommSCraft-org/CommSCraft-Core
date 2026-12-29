@@ -16,9 +16,11 @@ import datetime
 import pathlib
 import re
 import sys
+import tomllib
 
 FILES = [".cargo/audit.toml", "deny.toml"]
-ADVISORY = re.compile(r'"(RUSTSEC-\d{4}-\d{4})"')
+# An ignored advisory by its ID (either quote) or, in cargo deny, by its crate.
+ADVISORY = re.compile(r"""["'](RUSTSEC-\d{4}-\d{4})["']|\bcrate\s*=\s*["']([^"']+)["']""")
 REVIEW = re.compile(r"#\s*review by (\d{4}-\d{2}-\d{2})\b")
 MAX_AHEAD = datetime.timedelta(days=366)
 
@@ -41,8 +43,9 @@ def check(path: pathlib.Path, today: datetime.date) -> tuple[list[str], int]:
             except ValueError:
                 problems.append(f"{path}:{number}: not a date: {found.group(1)}")
                 review = None
-            continue
-        for advisory in ADVISORY.findall(line):
+        # The entries of the line itself, also before a trailing review comment.
+        for match in ADVISORY.finditer(line.split("#", 1)[0]):
+            advisory = match.group(1) or f"crate {match.group(2)}"
             count += 1
             after_entry = True
             if review is None:
@@ -54,6 +57,11 @@ def check(path: pathlib.Path, today: datetime.date) -> tuple[list[str], int]:
         # A date covers the entries up to the next blank line or the end of the list.
         if not line.strip() or line.strip().startswith("]"):
             review, after_entry = None, False
+    # Every entry the tools read must have been seen here, whatever its form.
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    listed = len(data.get("advisories", {}).get("ignore", []))
+    if listed != count:
+        problems.append(f"{path}: {listed} ignored advisories, but only {count} in a form this check reads")
     return problems, count
 
 
