@@ -42,7 +42,8 @@ def check(path: pathlib.Path, today: datetime.date) -> tuple[list[str], int]:
             section, in_ignore = header.group(1).strip(), False
         if section == "advisories" and re.match(r"\s*ignore\s*=\s*\[", line):
             in_ignore = True
-        if not in_ignore:
+        # A date may also stand just before the list, in the section's comment.
+        if section != "advisories":
             continue
         # A comment after entries starts the next block: it needs a date of its own.
         if after_entry and line.strip().startswith("#"):
@@ -55,7 +56,7 @@ def check(path: pathlib.Path, today: datetime.date) -> tuple[list[str], int]:
                 problems.append(f"{path}:{number}: not a date: {found.group(1)}")
                 review = None
         # The entries of the line itself, also before a trailing review comment.
-        for match in ADVISORY.finditer(line.split("#", 1)[0]):
+        for match in ADVISORY.finditer(line.split("#", 1)[0] if in_ignore else ""):
             advisory = match.group(1) or f"crate {match.group(2)}"
             count += 1
             after_entry = True
