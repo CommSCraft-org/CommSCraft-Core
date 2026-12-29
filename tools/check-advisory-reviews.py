@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Every ignored RustSec advisory carries a date by which it is looked at again.
 
+Shared with CommSCraft Connect (scripts/check_advisory_reviews.py there): keep both the same.
+
 `deny.toml` (cargo deny) and, where present, `.cargo/audit.toml` (cargo audit) may ignore
 advisories – so far only notices of unmaintained crates, each with its reason and the condition
 under which the entry goes. Each entry also needs a line `# review by YYYY-MM-DD` in the comment
@@ -21,9 +23,11 @@ REVIEW = re.compile(r"#\s*review by (\d{4}-\d{2}-\d{2})\b")
 MAX_AHEAD = datetime.timedelta(days=366)
 
 
-def check(path: pathlib.Path, today: datetime.date) -> list[str]:
-    """The problems of one file: entries without a review date, past or too far ahead."""
+def check(path: pathlib.Path, today: datetime.date) -> tuple[list[str], int]:
+    """The problems of one file (entries without a review date, past or too far ahead) and how
+    many entries it has."""
     problems = []
+    count = 0
     review = None
     after_entry = False
     for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
@@ -39,6 +43,7 @@ def check(path: pathlib.Path, today: datetime.date) -> list[str]:
                 review = None
             continue
         for advisory in ADVISORY.findall(line):
+            count += 1
             after_entry = True
             if review is None:
                 problems.append(f"{path}:{number}: {advisory} has no '# review by YYYY-MM-DD'")
@@ -49,7 +54,7 @@ def check(path: pathlib.Path, today: datetime.date) -> list[str]:
         # A date covers the entries up to the next blank line or the end of the list.
         if not line.strip() or line.strip().startswith("]"):
             review, after_entry = None, False
-    return problems
+    return problems, count
 
 
 def main() -> int:
@@ -59,8 +64,9 @@ def main() -> int:
     for name in FILES:
         path = pathlib.Path(name)
         if path.exists():
-            count += len(ADVISORY.findall(path.read_text(encoding="utf-8")))
-            problems += check(path, today)
+            found, n = check(path, today)
+            problems += found
+            count += n
     for p in problems:
         print(p)
     if problems:

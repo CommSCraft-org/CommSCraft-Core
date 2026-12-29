@@ -1,8 +1,8 @@
 # Security rules → regression tests
 
-Status: P1, 2026-12-15; states reviewed 2026-12-29. A rule without tests is marked `planned (Pn)`; it must have tests before
-its phase ends. `partly` and `open:` name exactly what is still missing; a rule whose tests are listed under another
-rule says so.
+Status: P1, 2026-12-15; states reviewed 2026-12-29. A rule without tests is marked
+`planned (Pn)`; it must have tests before its phase ends. `partly` and `open:` name exactly what
+is still missing; a rule whose tests are listed under another rule says so.
 
 | Rule | Tests | State |
 |---|---|---|

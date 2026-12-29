@@ -64,21 +64,22 @@ jobs:
           cp LICENSE-MIT LICENSE-APACHE SECURITY.md "pkg/commscraft-core-${VERSION}/"
           tar -C pkg -czf "dist/commscraft-core-${VERSION}-linux-x86_64-ubi10.tar.gz" "commscraft-core-${VERSION}"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+      # One scan: known HIGH or CRITICAL findings with a fix fail the run; those without a fixed
+      # version cannot (nothing to update to) but are listed with their count in the summary, so a
+      # green run says how many there are.
       - name: Scan the image (operating system packages and the Rust programs)
         run: |
           gunzip -c "dist/commscraft-core-${VERSION}-image.tar.gz" > /tmp/image.tar
           trivy image --input /tmp/image.tar --scanners vuln --severity HIGH,CRITICAL \
-            --ignore-unfixed --exit-code 1 --no-progress
-      # Findings without a fixed version do not fail the run (nothing to update to), but they are
-      # listed, so a green run says how many there are.
-      - name: HIGH and CRITICAL findings without a fix (listed, not failing)
-        run: |
-          trivy image --input /tmp/image.tar --scanners vuln --severity HIGH,CRITICAL \
             --format json --exit-code 0 --no-progress --quiet > /tmp/scan.json
-          jq -r '[.Results[]? | .Vulnerabilities[]? | select((.FixedVersion // "") == "")]
-            | "Unfixed HIGH/CRITICAL findings in the image: \(length)",
-              (.[] | "- \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion)")' \
+          jq -r '[.Results[]? | .Vulnerabilities[]?]
+            | (map(select((.FixedVersion // "") != "")) | "HIGH/CRITICAL findings with a fix: \(length)",
+                (.[] | "- \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion), fixed in \(.FixedVersion)")),
+              (map(select((.FixedVersion // "") == "")) | "HIGH/CRITICAL findings without a fix: \(length)",
+                (.[] | "- \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion)"))' \
             /tmp/scan.json | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e '[.Results[]? | .Vulnerabilities[]? | select((.FixedVersion // "") != "")] | length == 0' \
+            /tmp/scan.json > /dev/null
       - name: Scan the lock files and the deployment files
         run: |
           trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --no-progress .
