@@ -69,6 +69,16 @@ jobs:
           gunzip -c "dist/commscraft-core-${VERSION}-image.tar.gz" > /tmp/image.tar
           trivy image --input /tmp/image.tar --scanners vuln --severity HIGH,CRITICAL \
             --ignore-unfixed --exit-code 1 --no-progress
+      # Findings without a fixed version do not fail the run (nothing to update to), but they are
+      # listed, so a green run says how many there are.
+      - name: HIGH and CRITICAL findings without a fix (listed, not failing)
+        run: |
+          trivy image --input /tmp/image.tar --scanners vuln --severity HIGH,CRITICAL \
+            --format json --exit-code 0 --no-progress --quiet > /tmp/scan.json
+          jq -r '[.Results[]? | .Vulnerabilities[]? | select((.FixedVersion // "") == "")]
+            | "Unfixed HIGH/CRITICAL findings in the image: \(length)",
+              (.[] | "- \(.Severity) \(.VulnerabilityID) in \(.PkgName) \(.InstalledVersion)")' \
+            /tmp/scan.json | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Scan the lock files and the deployment files
         run: |
           trivy fs --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --no-progress .

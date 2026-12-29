@@ -63,6 +63,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Every ignored advisory has a review date ahead (deny.toml)
+        run: python3 -I tools/check-advisory-reviews.py
       - name: Toolchain
         run: rustup toolchain install stable --profile minimal && rustup default stable
       - name: cargo-deny (pinned)

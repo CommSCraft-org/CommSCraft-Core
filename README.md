@@ -31,6 +31,7 @@ uncomment the `[patch]` section of an untracked `.cargo/config.toml` (do not com
 - [docs/bsi/](docs/bsi/README.md) – BSI requirement list, TR-02102 check, conflicts and decisions
 - [docs/operations/](docs/operations/README.md) – hardening guide, operations and emergency handbooks
 - [docs/capacity.md](docs/capacity.md) – capacity targets
+- [docs/connect-components.md](docs/connect-components.md) – the CommSCraft Connect crates the core uses, their pinned version and what changed since
 - [docs/evidence/roles.md](docs/evidence/roles.md) – server roles → specification sections
 - [docs/architecture/data-model.md](docs/architecture/data-model.md),
   [docs/architecture/cluster-protocol.md](docs/architecture/cluster-protocol.md) – own design
