@@ -198,6 +198,10 @@ impl commscraft_core_auth::Acceptor for NoKerberos {
 struct Everyone;
 
 impl commscraft_core_auth::Directory for Everyone {
+    fn certificate_valid(&self, _principal: &str, _valid_from: u64) -> bool {
+        true
+    }
+
     fn may_use(&self, _principal: &str, _aor: &str) -> bool {
         true
     }

@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2026-12-29 (image findings without a fix listed in every scan; review dates for ignored advisories; SRV-SR-66 every pod under Pod Security restricted and OpenShift restricted-v2, checked through admission in CI and run with an OpenShift UID in the lab; SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2027-01-02 (SRV-SR-67 user certificates of TLS-DSK revoked per address by their issue time; image findings without a fix listed in every scan; review dates for ignored advisories; SRV-SR-66 every pod under Pod Security restricted and OpenShift restricted-v2, checked through admission in CI and run with an OpenShift UID in the lab; SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -1162,6 +1162,37 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     the settings above are what `restricted-v2` checks (OpenShift Container Platform 4
     documentation, "Managing security context constraints"; inference for the volume list).
   - Frameworks: see "Pod security against the security frameworks".
+- **SRV-SR-67** User certificates of TLS-DSK are revoked per address by their issue time.
+  - Threat: a user certificate taken from a device (or a device lost) signs in as its user for
+    up to its validity (180 days by default, at most 365) while the account stays enabled;
+    disabling the account (SRV-SR-34) stops it, but also every other way the user signs in.
+  - Technique: `POST /v1/users/<sip>/certificates/revoke` (role `users`;
+    `commscraft-core-admin user-revoke-certificates <sip>`) stores in the store that every
+    certificate of that address issued until now is revoked (`certificate_revocations`, one
+    row per address with the latest time, never moved back; a row older than any certificate
+    can be is removed) and raises the directory's revision in the same transaction. Every node
+    loads the revocations with the users (SRV-SR-34: within `poll_seconds`, at once on the node
+    that made the change and on the nodes it announces it to). A certificate counts as issued
+    at its notBefore plus the service's back-dating (300 s; the service back-dates less when a
+    revocation of the address lies within it, so a certificate issued after a revocation in
+    the same second does not count as revoked); one issued until the revocation
+    gets the signed 403 at its third round trip (§3.3.5.2 step 9, audited as refused with the
+    principal), and the sessions already signed in with one end (audit `session-revoked`, the
+    connection closes). A user who keeps the account needs a new certificate from the
+    certificate service (Kerberos); certificates issued after the revocation sign in, the
+    revoked one stays refused.
+  - Fail closed: a node that cannot read the store keeps the revocations it loaded last (none
+    is lifted); the directory trait has no default for the check, so no wrapper of it can pass
+    a revoked certificate.
+  - No four-eyes rule (SRV-SR-44) for it: it only takes access away, and waiting for a second
+    administrator would keep a stolen certificate usable. Audited as
+    `admin-certificates-revoked` with the administrator, the address and the time.
+  - Not offered: revoking a single certificate by its serial number (the service keeps no
+    inventory of what it issued; revoking all of an address is what a lost device needs),
+    and CRL or OCSP (only this server trusts its user CA; the revocation lives where the
+    certificates are checked). Revoking the users of the configuration file works the same way
+    when a store is configured; without a store, rotate the user CA.
+  - Frameworks: see "Certificate revocation against the security frameworks".
 - **SRV-SR-47** Kerberos inside TLS is bound to the TLS channel where the protocol allows it.
   - Threat: a Kerberos token for `HTTP/<host>` taken from one TLS connection (or relayed by
     a party that ends TLS with the client) and replayed in another. Kerberos itself only
@@ -1546,6 +1577,17 @@ Checked before the build (SRV-SR-62); the client's side is its SR-108.
 | NIST SC-5 (inference). SRV-SR-61 | Content never in parts (400), so its allowance counts every content message as it came | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST SI-10 (High, documented). BSI CON.8.A5 (documented) | A part decodes by the library's bounded framing (count 2 … 5, index below count, data not empty and at most a part's size, nothing after it); a broken one is refused (400) | `core-conf::tests::e2ee::large_messages_go_in_parts_both_ways` |
 | NIST AU-2, AU-9 (control titles) | Parts are as unread as single messages: nothing of them is logged | Named here |
+
+## Certificate revocation against the security frameworks
+
+Checked before the build (SRV-SR-67).
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| NIST SP 800-53 Rev. 5 IA-5(2) (High baseline; PKI-based authentication, certificate status checked – control text, mapping inference). IEC 62443-3-3 SR 1.9 (strength of public key authentication, revocation status – inference) | Every TLS-DSK sign-in checks the certificate's issue time against the revocation of its address; signed-in sessions with such a certificate end | `core-frontend` `tls_dsk_sign_in::a_revoked_certificate_gets_403_and_a_new_one_signs_in`, `revoking_the_certificate_ends_the_session`; `commscraft-core` `config::tests::revoked_certificates_are_those_issued_until_the_revocation` |
+| BSI IT-Grundschutz ORP.4.A2 (Einrichtung, Änderung und Entzug von Berechtigungen; Kompendium 2023, title documented). CIS Controls v8.1 6.2 (access revoking process). ENS Alta op.acc.5 (authentication mechanism – inference) | An administrator revokes an address's certificates through the admin API at once, on every node within the directory's deadline, without waiting for a second administrator | `core-web` `admin::tests::certificates_are_revoked_by_the_users_role`; `core-store` `tests::certificate_revocations_keep_the_latest_time` |
+| NIST AC-3, SC-24 (control titles: access enforcement, fail in known state) | Store out: the last revocations stay; the directory check has no default, so every wrapper passes it on | `core-auth` trait without default (compile-time); SRV-SR-34 tests |
+| NIST AU-2, AU-3 (control titles) | The revocation is audited with administrator, address and time; refused sign-ins and ended sessions as before | `core-web` `admin::tests::certificates_are_revoked_by_the_users_role` |
 
 ## Pod security against the security frameworks
 

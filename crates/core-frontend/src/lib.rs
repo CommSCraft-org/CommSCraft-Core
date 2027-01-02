@@ -271,6 +271,10 @@ struct Guarded<'a> {
 }
 
 impl Directory for Guarded<'_> {
+    fn certificate_valid(&self, principal: &str, valid_from: u64) -> bool {
+        self.inner.certificate_valid(principal, valid_from)
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         self.blocked
             .blocked_until(&principal.to_string(), self.now)

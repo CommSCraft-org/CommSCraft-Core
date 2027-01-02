@@ -325,6 +325,7 @@ impl NtlmExchange for Exchange {
             principal: account.principal.clone(),
             mic: Box::new(mic),
             lifetime: None,
+            valid_from: None,
         })
     }
 }

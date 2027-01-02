@@ -114,6 +114,7 @@ impl Acceptor for KerberosAcceptor {
             principal,
             mic: Box::new(KerberosMic(ctx)),
             lifetime,
+            valid_from: None,
         })
     }
 }

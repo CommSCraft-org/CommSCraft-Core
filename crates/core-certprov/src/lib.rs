@@ -42,8 +42,9 @@ pub const MIN_RSA_BITS: usize = 3000;
 pub const MAX_RSA_BITS: usize = 8192;
 /// Upper bound of the validity of an issued certificate.
 pub const MAX_VALIDITY_DAYS: u64 = 365;
-/// Back-dating of notBefore against clock skew.
-const SKEW: u64 = 300;
+/// Back-dating of notBefore against clock skew (a certificate was issued this long after its
+/// notBefore; SRV-SR-67 compares issue times).
+pub const SKEW: u64 = 300;
 
 const NS_SOAP: &str = "http://schemas.xmlsoap.org/soap/envelope/";
 const NS_AUTH: &str = "http://schemas.microsoft.com/OCS/AuthWebServices/";
@@ -280,8 +281,24 @@ impl CertIssuer {
     }
 
     /// Checks the CSR and issues the certificate (DER). `now`: Unix seconds; `serial`: 16
-    /// random bytes from the OS.
+    /// random bytes from the OS. notBefore is back-dated by [`SKEW`].
     pub fn issue(&self, req: &Request, now: u64, serial: [u8; 16]) -> Result<Vec<u8>, Code> {
+        self.issue_from(req, now.saturating_sub(SKEW), now, serial)
+    }
+
+    /// [`Self::issue`] with notBefore `not_before` (at most `now`, at most [`SKEW`] before it):
+    /// SRV-SR-67 back-dates less when a revocation of the address lies within the skew, so that
+    /// a certificate issued after the revocation does not count as issued before it.
+    pub fn issue_from(
+        &self,
+        req: &Request,
+        not_before: u64,
+        now: u64,
+        serial: [u8; 16],
+    ) -> Result<Vec<u8>, Code> {
+        if not_before > now || now.saturating_sub(not_before) > SKEW {
+            return Err(Code::InternalError);
+        }
         if req.csr.len() > MAX_CSR {
             return Err(Code::InvalidCsr);
         }
@@ -324,8 +341,7 @@ impl CertIssuer {
         ))
         .map_err(|_| Code::InvalidCsr)?;
         let device = guid(&req.device_id).ok_or(Code::InvalidDeviceId)?;
-        let not_before =
-            i64::try_from(now.saturating_sub(SKEW)).map_err(|_| Code::InternalError)?;
+        let not_before = i64::try_from(not_before).map_err(|_| Code::InternalError)?;
         let not_after =
             i64::try_from(now.saturating_add(self.validity)).map_err(|_| Code::InternalError)?;
         let mut serial = serial;

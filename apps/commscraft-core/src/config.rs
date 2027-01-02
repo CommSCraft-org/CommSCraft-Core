@@ -1937,7 +1937,11 @@ impl Config {
             }
         }
         let aors = map.values().flatten().cloned().collect();
-        Directory { map, aors }
+        Directory {
+            map,
+            aors,
+            certificates_revoked: BTreeMap::new(),
+        }
     }
 
     /// The certificate service's URL for the TLS-DSK challenge (`sts-uri`), if TLS-DSK is on.
@@ -2125,6 +2129,8 @@ pub struct Directory {
     map: BTreeMap<String, Vec<String>>,
     /// Every AOR of an enabled user.
     aors: std::collections::BTreeSet<String>,
+    /// SRV-SR-67: address → its user certificates issued until then (Unix seconds) are revoked.
+    certificates_revoked: BTreeMap<String, u64>,
 }
 
 impl Directory {
@@ -2132,9 +2138,31 @@ impl Directory {
     pub fn aors(&self) -> &std::collections::BTreeSet<String> {
         &self.aors
     }
+
+    /// SRV-SR-67: the certificate revocations in place (address, revoked until).
+    pub fn certificate_revocations(&self) -> Vec<(String, u64)> {
+        self.certificates_revoked
+            .iter()
+            .map(|(a, t)| (a.clone(), *t))
+            .collect()
+    }
+
+    /// SRV-SR-67: the store's certificate revocations (address, revoked until).
+    pub fn with_certificate_revocations(mut self, revoked: Vec<(String, u64)>) -> Self {
+        self.certificates_revoked = revoked.into_iter().collect();
+        self
+    }
 }
 
 impl commscraft_core_auth::Directory for Directory {
+    /// SRV-SR-67: our certificate service back-dates notBefore by its clock skew, so a
+    /// certificate was issued at notBefore + skew; those issued until the revocation are out.
+    fn certificate_valid(&self, principal: &str, valid_from: u64) -> bool {
+        self.certificates_revoked
+            .get(principal)
+            .is_none_or(|until| valid_from.saturating_add(commscraft_core_certprov::SKEW) > *until)
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         // TLS-DSK: the user certificate names the SIP address itself (`sip:user@domain`, from our
         // own user CA); it may sign in as exactly that address while the user is enabled.
@@ -3040,6 +3068,27 @@ sdes = false
         assert!(
             Config::parse(&GOOD.replace("alice@CONTOSO.TEST", "sip:alice@example.test")).is_err()
         );
+    }
+
+    /// SRV-SR-67: certificates issued until the revocation (notBefore + the issuer's
+    /// back-dating) are out, later ones and other addresses' are not.
+    #[test]
+    fn revoked_certificates_are_those_issued_until_the_revocation() {
+        use commscraft_core_auth::Directory as _;
+        let skew = commscraft_core_certprov::SKEW;
+        let d = Config::parse(GOOD)
+            .unwrap()
+            .directory(&[])
+            .with_certificate_revocations(vec![("sip:alice@example.test".into(), 10_000)]);
+        let a = "sip:alice@example.test";
+        assert!(!d.certificate_valid(a, 10_000 - skew));
+        assert!(!d.certificate_valid(a, 0));
+        assert!(d.certificate_valid(a, 10_001 - skew));
+        assert!(d.certificate_valid("sip:bob@example.test", 0));
+        assert!(Config::parse(GOOD)
+            .unwrap()
+            .directory(&[])
+            .certificate_valid(a, 0));
     }
 
     #[test]

@@ -72,6 +72,15 @@ check the audit chain (`--verify-audit`) once the situation is stable.
   `directory_poll_seconds` (SRV-SR-34); new sign-ins are refused. Review its activity in the audit log
   (sign-ins, peers).
 
+## A device with a user certificate is lost
+
+- `commscraft-core-admin user-revoke-certificates SIP` (no second administrator needed): every
+  TLS-DSK certificate of that address issued until now is refused on every node within
+  `directory_poll_seconds`, the sessions signed in with one end (SRV-SR-67). The user keeps the
+  account; on the user's other devices the client needs a new certificate from the certificate
+  service (the revoked one stays refused with 403). If the Kerberos password may be known too,
+  disable the account as above.
+
 ## Attack on availability
 
 - Shows: many refused connections, load shedding (SRV-SR-07, SRV-SR-41), rising latencies.

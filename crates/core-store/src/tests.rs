@@ -68,6 +68,49 @@ fn user_changes_raise_the_directory_revision() {
     });
 }
 
+/// SRV-SR-67: a revocation of an address's certificates is kept with its latest time, never
+/// moved back, forgotten once no certificate can be that old, and raises the revision.
+#[test]
+fn certificate_revocations_keep_the_latest_time() {
+    block_on(async {
+        let s = Store::open_sqlite(Path::new(":memory:")).unwrap();
+        assert!(s.certificate_revocations().await.unwrap().is_empty());
+        s.revoke_certificates("sip:a@example.org", 2_000, 0)
+            .await
+            .unwrap();
+        s.revoke_certificates("sip:a@example.org", 1_000, 0)
+            .await
+            .unwrap();
+        s.revoke_certificates("sip:b@example.org", 1_500, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.certificate_revocations().await.unwrap(),
+            vec![
+                ("sip:a@example.org".to_string(), 2_000),
+                ("sip:b@example.org".to_string(), 1_500)
+            ]
+        );
+        assert_eq!(s.directory_revision().await.unwrap(), 3);
+        // b's revocation is older than any certificate can be: forgotten.
+        s.revoke_certificates("sip:a@example.org", 3_000, 1_600)
+            .await
+            .unwrap();
+        assert_eq!(
+            s.certificate_revocations().await.unwrap(),
+            vec![("sip:a@example.org".to_string(), 3_000)]
+        );
+        for bad in [
+            "alice@example.org",
+            "sip:A@example.org",
+            "sip:a b@example.org",
+        ] {
+            assert!(s.revoke_certificates(bad, 1, 0).await.is_err(), "{bad}");
+        }
+        assert_eq!(s.directory_revision().await.unwrap(), 4);
+    });
+}
+
 #[test]
 fn a_reopened_database_keeps_data_and_schema() {
     let dir = std::env::temp_dir().join(format!("core-store-test-{}", std::process::id()));
@@ -222,6 +265,26 @@ fn postgres_when_available() {
             assert_eq!(s.directory_revision().await.unwrap(), rev);
             assert!(!s.delete_user("sip:a@example.org' OR '1'='1").await.unwrap());
             assert!(s.delete_user("sip:a@example.org").await.unwrap());
+            // SRV-SR-67: the latest revocation wins across nodes and raises the revision.
+            let rev = s.directory_revision().await.unwrap();
+            s.revoke_certificates("sip:a@example.org", 2_000, 0)
+                .await
+                .unwrap();
+            s2.revoke_certificates("sip:a@example.org", 1_000, 0)
+                .await
+                .unwrap();
+            assert_eq!(
+                s2.certificate_revocations().await.unwrap(),
+                vec![("sip:a@example.org".to_string(), 2_000)]
+            );
+            assert_eq!(s.directory_revision().await.unwrap(), rev + 2);
+            s.revoke_certificates("sip:b@example.org", 3_000, 2_500)
+                .await
+                .unwrap();
+            assert_eq!(
+                s.certificate_revocations().await.unwrap(),
+                vec![("sip:b@example.org".to_string(), 3_000)]
+            );
             // SRV-SR-43: one claim per proof across connections (nodes), concurrently too.
             let id: [u8; 32] = std::array::from_fn(|i| (i as u8) ^ (std::process::id() as u8));
             let now = 1_900_000_000 + u64::from(std::process::id() % 1000);
@@ -260,6 +323,7 @@ fn postgres_when_available() {
                      DROP TABLE meeting_views; DROP TABLE meeting_users; DROP TABLE meetings; \
                      DROP TABLE ab_members; DROP TABLE ab_groups; DROP TABLE ab_people; \
                      DROP TABLE ab_meta; DROP TABLE sip_users; DROP TABLE directory_revision; \
+                     DROP TABLE certificate_revocations; \
                      DROP TABLE schema_version;",
                 )
                 .await

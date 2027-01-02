@@ -14,9 +14,88 @@ use rcgen::{
 struct Dir;
 
 impl Directory for Dir {
+    fn certificate_valid(&self, _principal: &str, _valid_from: u64) -> bool {
+        true
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         principal == "alice@EXAMPLE.TEST" && aor == "sip:alice@example.test"
     }
+}
+
+/// alice's certificates issued until `until` are revoked (as the server's directory does it:
+/// notBefore plus the back-dating).
+struct Revoked {
+    until: u64,
+}
+
+impl Directory for Revoked {
+    fn certificate_valid(&self, principal: &str, valid_from: u64) -> bool {
+        principal != "sip:alice@example.test"
+            || valid_from + commscraft_core_certprov::SKEW > self.until
+    }
+
+    fn may_use(&self, principal: &str, aor: &str) -> bool {
+        Dir.may_use(principal, aor)
+    }
+}
+
+fn not_before(xml: &str) -> u64 {
+    let der = commscraft_ocauthws::parse_certificate_answer(xml, "sip:alice@example.test").unwrap();
+    let (_, c) = x509_parser::parse_x509_certificate(&der).unwrap();
+    c.validity().not_before.timestamp() as u64
+}
+
+/// SRV-SR-67: a certificate issued in the second of a revocation is back-dated less, so it does
+/// not count as revoked; without a revocation it is back-dated fully; a revocation beyond the
+/// skew (another node's clock ahead) refuses the issue.
+#[test]
+fn a_certificate_issued_after_a_revocation_is_not_revoked() {
+    let issuer = issuer();
+    let t = now();
+    let skew = commscraft_core_certprov::SKEW;
+    for (until, expected) in [(0, t - skew), (t, t - skew + 1), (t + 10, t - skew + 11)] {
+        let dir = Revoked { until };
+        let cx = Context {
+            issuer: &issuer,
+            directory: &dir,
+            now: t,
+            serial: [0xab; 16],
+        };
+        let (resp, audit) = handle(
+            &post(&client_body("alice@example.test"), None),
+            "alice@EXAMPLE.TEST",
+            &cx,
+        );
+        assert!(matches!(audit, CertAudit::Issued { .. }), "{audit:?}");
+        let nb = not_before(&String::from_utf8(resp.body).unwrap());
+        assert_eq!(nb, expected, "{until}");
+        assert!(dir.certificate_valid("sip:alice@example.test", nb));
+    }
+    let dir = Revoked {
+        until: t + skew + 1,
+    };
+    let cx = Context {
+        issuer: &issuer,
+        directory: &dir,
+        now: t,
+        serial: [0xab; 16],
+    };
+    let (_, audit) = handle(
+        &post(&client_body("alice@example.test"), None),
+        "alice@EXAMPLE.TEST",
+        &cx,
+    );
+    assert!(
+        matches!(
+            audit,
+            CertAudit::Refused {
+                code: "InternalError",
+                ..
+            }
+        ),
+        "{audit:?}"
+    );
 }
 
 fn issuer() -> CertIssuer {

@@ -124,6 +124,9 @@ fn the_client_handshake_completes_and_the_keys_match() {
         (179 * 86_400..=180 * 86_400).contains(&lifetime),
         "{lifetime}"
     );
+    // SRV-SR-67: the certificate's notBefore (issued now, back-dated by the clock skew).
+    let from = accepted.valid_from.unwrap();
+    assert!((now() - 400..=now() - 300).contains(&from), "{from}");
 
     // The client signs with the client key; the server checks with it, and the other way round.
     let msg = b"<auth-scheme:TLS-DSK><register>";
@@ -204,7 +207,7 @@ fn the_principal_comes_from_a_plain_sip_address_cn() {
     assert!(identity_of(b"\x30\x00").is_err());
 }
 
-fn identity_of(der: &[u8]) -> Result<(String, u64), String> {
+fn identity_of(der: &[u8]) -> Result<(String, u64, u64), String> {
     super::identity(der)
 }
 
