@@ -7,8 +7,10 @@
 //! Besides "no panic": a decoded message encodes to the same message again, a message sent in
 //! parts comes back whole, the service sends only to who is a member before or after the
 //! message (the committer, the members, the ones it welcomes), and its member list never holds
-//! anyone twice. A commit that names someone twice or adds a member never reaches the service:
-//! the Core refuses it first (`core-conf`), and so does the target.
+//! anyone twice. What the Core refuses before the service (`core-conf`: a creation at another
+//! epoch than 0; a commit not from the committer, at the last epoch, naming someone twice, adding
+//! a member or one who left and was not removed yet, or removing a non-member) never reaches it
+//! here either.
 #![no_main]
 use commscraft_e2ee::ds::{Ds, Out};
 use commscraft_e2ee::wire::{Assembler, CredentialRequest, CredentialResponse, DsMessage};
@@ -27,12 +29,58 @@ fn check(before: &[String], ds: &Ds, joining: Option<&str>, outs: &[Out]) {
     }
 }
 
-/// What the Core refuses before the service: a commit that names someone twice or adds a
-/// member.
-fn refused_by_the_core(ds: &Ds, m: &DsMessage) -> bool {
-    let twice = |v: &[String]| v.iter().enumerate().any(|(i, a)| v.iter().skip(i + 1).any(|b| b == a));
-    matches!(m, DsMessage::Commit { added, removed, .. }
-        if twice(added) || twice(removed) || added.iter().any(|a| ds.members().contains(a)))
+/// The service with what the Core keeps and refuses around it (`core-conf` `Group`).
+#[derive(Default)]
+struct Core {
+    ds: Ds,
+    /// Members who left and whom no commit has removed yet.
+    leaving: Vec<String>,
+}
+
+impl Core {
+    fn leave(&mut self, uri: &str) -> Vec<Out> {
+        if self.ds.members().iter().any(|m| m == uri) && !self.leaving.iter().any(|l| l == uri) {
+            self.leaving.push(uri.to_owned());
+        }
+        let outs = self.ds.leave(uri);
+        if self.ds.members().is_empty() {
+            self.leaving.clear();
+        }
+        outs
+    }
+
+    fn refused(&self, uri: &str, m: &DsMessage) -> bool {
+        let twice = |v: &[String]| v.iter().enumerate().any(|(i, a)| v.iter().skip(i + 1).any(|b| b == a));
+        let members = self.ds.members();
+        match m {
+            DsMessage::Created { epoch } => *epoch != 0,
+            DsMessage::Commit { epoch, added, removed, .. } => {
+                self.ds.committer() != Some(uri)
+                    || *epoch == u64::MAX
+                    || twice(added)
+                    || twice(removed)
+                    || added.iter().any(|a| members.contains(a) || (self.leaving.contains(a) && !removed.contains(a)))
+                    || removed.iter().any(|r| !members.contains(r) && !self.leaving.contains(r))
+            }
+            _ => false,
+        }
+    }
+
+    /// A message the Core lets through: the service's answer, the Core's bookkeeping.
+    fn receive(&mut self, uri: &str, m: DsMessage) -> Option<Vec<Out>> {
+        if self.refused(uri, &m) {
+            return None;
+        }
+        let removed = match &m {
+            DsMessage::Commit { removed, .. } => removed.clone(),
+            _ => Vec::new(),
+        };
+        let outs = self.ds.receive(uri, m)?;
+        if outs.first().is_some_and(|o| matches!(o.message, DsMessage::Accepted { .. })) {
+            self.leaving.retain(|l| !removed.contains(l));
+        }
+        Some(outs)
+    }
 }
 
 /// A decoded message encodes to itself; in parts it comes back whole.
@@ -52,7 +100,7 @@ fn round_trip(m: &DsMessage) {
 }
 
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
-    let mut ds = Ds::new();
+    let mut core = Core::default();
     let mut assemblers: [Assembler; 3] = Default::default();
     let mut rest = data;
     // Frames: operation, user, length (2 octets), body.
@@ -62,38 +110,35 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
         rest = next;
         let u = usize::from(*user) % USERS.len();
         let uri = USERS[u];
-        let before = ds.members().to_vec();
+        let before = core.ds.members().to_vec();
         match op % 6 {
             0 => {
-                let (_reply, outs) = ds.join(uri, body.to_vec());
-                check(&before, &ds, Some(uri), &outs);
+                let (_reply, outs) = core.ds.join(uri, body.to_vec());
+                check(&before, &core.ds, Some(uri), &outs);
             }
             1 => {
-                let epoch = body.iter().fold(0u64, |e, b| e.wrapping_mul(31).wrapping_add(u64::from(*b)));
-                let outs = ds.created(uri, epoch);
-                check(&before, &ds, None, &outs);
+                // The creation as the Core lets it through (epoch 0).
+                if let Some(outs) = core.receive(uri, DsMessage::Created { epoch: 0 }) {
+                    check(&before, &core.ds, None, &outs);
+                }
             }
             2 => {
-                let outs = ds.leave(uri);
-                check(&before, &ds, None, &outs);
+                let outs = core.leave(uri);
+                check(&before, &core.ds, None, &outs);
             }
             3 => {
                 if let Ok(m) = DsMessage::decode(body) {
                     round_trip(&m);
-                    if !refused_by_the_core(&ds, &m) {
-                        if let Some(outs) = ds.receive(uri, m) {
-                            check(&before, &ds, Some(uri), &outs);
-                        }
+                    if let Some(outs) = core.receive(uri, m) {
+                        check(&before, &core.ds, Some(uri), &outs);
                     }
                 }
             }
             4 => {
                 if let Some(a) = assemblers.get_mut(u) {
                     if let Ok(Some(m)) = a.receive(body) {
-                        if !refused_by_the_core(&ds, &m) {
-                            if let Some(outs) = ds.receive(uri, m) {
-                                check(&before, &ds, Some(uri), &outs);
-                            }
+                        if let Some(outs) = core.receive(uri, m) {
+                            check(&before, &core.ds, Some(uri), &outs);
                         }
                     }
                 }
@@ -103,7 +148,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
                 let _ = CredentialResponse::decode(body);
             }
         }
-        let members = ds.members();
+        let members = core.ds.members();
         for (i, m) in members.iter().enumerate() {
             assert!(!members.iter().skip(i + 1).any(|o| o == m), "a member twice");
         }
