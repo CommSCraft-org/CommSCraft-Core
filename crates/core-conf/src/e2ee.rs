@@ -197,11 +197,13 @@ impl Group {
         if !fits {
             return Err((413, "Request Entity Too Large"));
         }
-        // A commit names each member once: the service would otherwise add a member twice,
-        // send it everything twice and keep it after it leaves (counted as a member, its next
-        // join refused).
+        // A commit names each member once and adds nobody who is a member already (the
+        // creator can get itself offered by joining twice before its creation): the service
+        // would otherwise list a member twice, send it everything twice and keep it after it
+        // leaves (counted as a member and as the committer, its next join refused).
         if let DsMessage::Commit { added, removed, .. } = &message {
-            if twice(added) || twice(removed) {
+            let members = self.ds.members();
+            if twice(added) || twice(removed) || added.iter().any(|a| members.contains(a)) {
                 return Err(BAD);
             }
         }

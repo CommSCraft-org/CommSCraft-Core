@@ -2239,6 +2239,18 @@ mod e2ee {
             assert_eq!(status(&out), 400);
             assert!(got(&out, BOB, "cb").is_empty());
         }
+        // Nor one that adds a member: alice, who joined twice before her creation, was
+        // offered herself.
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
+        assert_eq!(status(&out), 200);
+        let again = DsMessage::Commit {
+            epoch: 0,
+            commit: vec![3; 4],
+            added: vec![ALICE.into()],
+            removed: vec![],
+            welcome: vec![4; 4],
+        };
+        assert_eq!(status(&ds(&mut e, ALICE, "ea", "ca", &ta, &again)), 400);
         let commit = DsMessage::Commit {
             epoch: 0,
             commit: vec![3; 4],

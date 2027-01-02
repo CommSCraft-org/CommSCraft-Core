@@ -7,8 +7,8 @@
 //! Besides "no panic": a decoded message encodes to the same message again, a message sent in
 //! parts comes back whole, the service sends only to who is a member before or after the
 //! message (the committer, the members, the ones it welcomes), and its member list never holds
-//! anyone twice. A commit that names someone twice never reaches the service: the Core refuses
-//! it first (`core-conf`), and so does the target.
+//! anyone twice. A commit that names someone twice or adds a member never reaches the service:
+//! the Core refuses it first (`core-conf`), and so does the target.
 #![no_main]
 use commscraft_e2ee::ds::{Ds, Out};
 use commscraft_e2ee::wire::{Assembler, CredentialRequest, CredentialResponse, DsMessage};
@@ -27,10 +27,12 @@ fn check(before: &[String], ds: &Ds, joining: Option<&str>, outs: &[Out]) {
     }
 }
 
-/// What the Core refuses before the service: a commit that names someone twice.
-fn refused_by_the_core(m: &DsMessage) -> bool {
+/// What the Core refuses before the service: a commit that names someone twice or adds a
+/// member.
+fn refused_by_the_core(ds: &Ds, m: &DsMessage) -> bool {
     let twice = |v: &[String]| v.iter().enumerate().any(|(i, a)| v.iter().skip(i + 1).any(|b| b == a));
-    matches!(m, DsMessage::Commit { added, removed, .. } if twice(added) || twice(removed))
+    matches!(m, DsMessage::Commit { added, removed, .. }
+        if twice(added) || twice(removed) || added.iter().any(|a| ds.members().contains(a)))
 }
 
 /// A decoded message encodes to itself; in parts it comes back whole.
@@ -78,7 +80,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             3 => {
                 if let Ok(m) = DsMessage::decode(body) {
                     round_trip(&m);
-                    if !refused_by_the_core(&m) {
+                    if !refused_by_the_core(&ds, &m) {
                         if let Some(outs) = ds.receive(uri, m) {
                             check(&before, &ds, Some(uri), &outs);
                         }
@@ -88,7 +90,7 @@ libfuzzer_sys::fuzz_target!(|data: &[u8]| {
             4 => {
                 if let Some(a) = assemblers.get_mut(u) {
                     if let Ok(Some(m)) = a.receive(body) {
-                        if !refused_by_the_core(&m) {
+                        if !refused_by_the_core(&ds, &m) {
                             if let Some(outs) = ds.receive(uri, m) {
                                 check(&before, &ds, Some(uri), &outs);
                             }
