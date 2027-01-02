@@ -2057,14 +2057,14 @@ impl Config {
             .collect()
     }
 
-    /// The `wss://` URL named in `/.well-known/commscraft` (SRV-SR-28 checked); `None` when SIP
-    /// over WebSocket is off.
     /// How long an edge or relay serves on after SIGTERM (`[health] stop_linger_seconds`):
     /// nothing without `[health]`, where no probe could report it not ready.
     pub fn stop_linger(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.health.as_ref().map_or(0, |h| h.stop_linger_seconds))
     }
 
+    /// The `wss://` URL named in `/.well-known/commscraft` (SRV-SR-28 checked); `None` when SIP
+    /// over WebSocket is off.
     pub fn websocket_url(&self) -> Result<Option<String>, String> {
         let Some(w) = &self.websocket else {
             return Ok(None);
@@ -2513,7 +2513,7 @@ sdes = false
         assert!(admin("dual_control = [\"other\"]", &two).is_err());
     }
 
-    /// SRV-SR-28: the URL of `/.well-known/commscraft` is checked when the file is read.
+    /// SRV-SR-56: the stop linger of an edge or relay: none without `[health]`, else 1 … 60 s.
     #[test]
     fn the_stop_linger_is_bounded() {
         let c = Config::parse(GOOD).unwrap();
@@ -2542,6 +2542,7 @@ sdes = false
         }
     }
 
+    /// SRV-SR-28: the URL of `/.well-known/commscraft` is checked when the file is read.
     #[test]
     fn the_websocket_url_is_checked_at_start_up() {
         assert_eq!(Config::parse(GOOD).unwrap().websocket_url(), Ok(None));

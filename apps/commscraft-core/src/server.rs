@@ -1746,6 +1746,7 @@ mod tests {
         let r = tokio::time::timeout(std::time::Duration::from_secs(3), stop).await;
         assert!(matches!(r, Ok(Ok(Ok(())))), "ended after the linger");
     }
+
     #[test]
     fn draining_ends_when_empty_alone_or_late() {
         use super::drained;
