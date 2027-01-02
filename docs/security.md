@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2027-01-02 (SRV-SR-56 media and edge nodes stop at once on SIGTERM, a media node's conferences move within a second; SRV-SR-37 a node certificate from an issuer whose clock is a little ahead is taken at the start and at the next check, not refused; SRV-SR-14 every audit line names its node; SRV-SR-02 failed sign-ins at the web services counted per source and blocked with 429; SRV-SR-67 user certificates of TLS-DSK revoked per address by their issue time; image findings without a fix listed in every scan; review dates for ignored advisories; SRV-SR-66 every pod under Pod Security restricted and OpenShift restricted-v2, checked through admission in CI and run with an OpenShift UID in the lab; SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2027-01-02 (SRV-SR-56 an edge or relay reports not ready and serves 5 s more at SIGTERM; SRV-SR-56 media and edge nodes stop at once on SIGTERM, a media node's conferences move within a second; SRV-SR-37 a node certificate from an issuer whose clock is a little ahead is taken at the start and at the next check, not refused; SRV-SR-14 every audit line names its node; SRV-SR-02 failed sign-ins at the web services counted per source and blocked with 429; SRV-SR-67 user certificates of TLS-DSK revoked per address by their issue time; image findings without a fix listed in every scan; review dates for ignored advisories; SRV-SR-66 every pod under Pod Security restricted and OpenShift restricted-v2, checked through admission in CI and run with an OpenShift UID in the lab; SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -803,15 +803,21 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     one per leg. A node with many legs thus cannot flood the front end and the clients
     with notifications. Answers that come too late end the same way, all of one pass at
     once.
-  - A node without a front end (media, edge, relay) handles SIGTERM and SIGINT and ends at
-    once, with its last log lines sent to the SIEM (SRV-SR-64). Before, it had no handler: in
-    a container it runs as PID 1, where the kernel ignores a signal without one, so a deleted
-    pod (rolling update, node drain) ran on until SIGKILL at the end of the grace period
-    (30 s by default). Its links now close at once and the conferences move within a second
-    (measured in a k3s lab with three clients in a video meeting: loss seen after 0.6 s, all
-    three in again with audio and video after 1.1 s; before 30.1 s and 30.6 s). It has
-    nothing to drain: it keeps no registrations, and its legs cannot move without the
-    clients.
+  - A node without a front end (media, edge, relay) handles SIGTERM and SIGINT, with its
+    last log lines sent to the SIEM (SRV-SR-64). Before, it had no handler: in a container it
+    runs as PID 1, where the kernel ignores a signal without one, so a deleted pod (rolling
+    update, node drain) ran on until SIGKILL at the end of the grace period (30 s by
+    default).
+    - A media node ends at once. Its links close and the conferences move within a second
+      (measured in a k3s lab with three clients in a video meeting: loss seen after 0.6 s,
+      all three in again with audio and video after 1.1 s; before 30.1 s and 30.6 s). It has
+      nothing to drain: it keeps no registrations, and its legs cannot move without the
+      clients; the front ends reach it directly, not through a load balancer.
+    - An edge or relay carries clients' connections and allocations behind a load balancer
+      or Service. It first reports not ready (`/readyz` 503) and serves on for 5 s, so new
+      clients are sent elsewhere before its ports close (inference: time for the readiness
+      probe, every 5 s in the chart, and the endpoint removal to reach the load balancers),
+      then ends. A second SIGINT ends it at once.
   - Kubernetes (Helm `mediaNodes`): a StatefulSet of its own with roles `media` and `relay`
     only – no SIP listener and no SIP key (the health probes use the pod's node certificate),
     no store, no keytab, nothing kept across restarts. Each pod has its own node key
