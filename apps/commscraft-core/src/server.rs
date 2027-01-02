@@ -442,19 +442,14 @@ fn start_turn(
     Ok(handoff)
 }
 
-/// How long an edge or relay keeps serving after SIGTERM, reported not ready (`/readyz` 503):
-/// time for load balancers and Kubernetes (readiness every 5 s, endpoint removal) to stop
-/// sending new clients here, so that who reconnects lands on another node, not on a closed
-/// port (inference: a few seconds of propagation, well inside the grace period).
-const STOP_LINGER: Duration = Duration::from_secs(5);
-
 /// Runs a node without a front end (media, edge, relay) until its role ends or the process is
 /// asked to stop (SIGTERM from systemd or Kubernetes, SIGINT), instead of running on until the
 /// grace period ends in SIGKILL (as PID 1 in a container it ignores a signal it has no handler
 /// for). A media node ends at once (`linger` zero): its links close, so the front ends move its
 /// conferences now and the clients join again on another node; it keeps no registrations and
 /// its legs cannot move without the clients. An edge or relay carries clients' connections
-/// and allocations: it reports not ready first and serves on for `linger`, then ends.
+/// and allocations: it reports not ready first and serves on for `linger`
+/// (`[health] stop_linger_seconds`), so load balancers take it out first, then ends.
 async fn until_stopped(
     role: impl std::future::Future<Output = Result<(), String>>,
     linger: Duration,
@@ -605,7 +600,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             let revocations = shared.relay_revocations.get().cloned();
             return until_stopped(
                 crate::edge::run(cfg.clone(), shared.status.clone(), handoff, revocations),
-                STOP_LINGER,
+                cfg.stop_linger(),
                 &shared.status,
             )
             .await;
@@ -620,7 +615,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         }
         return until_stopped(
             std::future::pending::<Result<(), String>>(),
-            STOP_LINGER,
+            cfg.stop_linger(),
             &shared.status,
         )
         .await;

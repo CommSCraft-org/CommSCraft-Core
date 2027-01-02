@@ -66,6 +66,9 @@ sqlite = "/var/lib/commscraft-core/store.db"
 # authentication, answers only live/ready); not ready while starting or draining.
 # [health]
 # listen = "0.0.0.0:8444"
+# stop_linger_seconds = 15             # edge/relay: serve on after SIGTERM while /readyz is 503,
+#                                      # so load balancers take the node out first (1..=60; at
+#                                      # least their check interval x failures, below the grace period)
 
 
 # SIP over secure WebSocket (RFC 7118) for the CommSCraft client, e.g. behind an ingress or
