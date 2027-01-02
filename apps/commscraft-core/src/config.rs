@@ -783,7 +783,7 @@ pub struct Health {
     pub stop_linger_seconds: u64,
 }
 
-/// The linger without `[health]` or `stop_linger_seconds`: above common checks of load
+/// The linger with `[health]` but without `stop_linger_seconds`: above common checks of load
 /// balancers (e.g. every 2 s, 3 failures; or every 5 s, 2 failures) and within the grace period.
 pub const DEFAULT_STOP_LINGER: u64 = 15;
 
@@ -2059,13 +2059,10 @@ impl Config {
 
     /// The `wss://` URL named in `/.well-known/commscraft` (SRV-SR-28 checked); `None` when SIP
     /// over WebSocket is off.
-    /// How long an edge or relay serves on after SIGTERM (`[health] stop_linger_seconds`).
+    /// How long an edge or relay serves on after SIGTERM (`[health] stop_linger_seconds`):
+    /// nothing without `[health]`, where no probe could report it not ready.
     pub fn stop_linger(&self) -> std::time::Duration {
-        std::time::Duration::from_secs(
-            self.health
-                .as_ref()
-                .map_or(DEFAULT_STOP_LINGER, |h| h.stop_linger_seconds),
-        )
+        std::time::Duration::from_secs(self.health.as_ref().map_or(0, |h| h.stop_linger_seconds))
     }
 
     pub fn websocket_url(&self) -> Result<Option<String>, String> {
@@ -2520,7 +2517,7 @@ sdes = false
     #[test]
     fn the_stop_linger_is_bounded() {
         let c = Config::parse(GOOD).unwrap();
-        assert_eq!(c.stop_linger().as_secs(), DEFAULT_STOP_LINGER);
+        assert_eq!(c.stop_linger().as_secs(), 0, "no probe, no linger");
         let with = |h: &str| {
             Config::parse(&format!(
                 "{GOOD}\n[health]\nlisten = \"127.0.0.1:8444\"\n{h}\n"

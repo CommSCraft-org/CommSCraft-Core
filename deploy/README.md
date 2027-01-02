@@ -441,7 +441,7 @@ grype 0.87 or later).
 certificate and without authentication; the answers say only live, ready or not ready (not
 ready until the SIP listener is up, and while draining). An edge or relay node stopped with
 SIGTERM reports not ready at once and serves on for `[health] stop_linger_seconds` (default
-15 s) before it closes its ports: let the load balancer in front check `/readyz`, and set the
+15 s; none without `[health]`) before it closes its ports: let the load balancer in front check `/readyz`, and set the
 linger to at least its check interval times the failures it counts (HAProxy `inter 2s fall 3`:
 6 s), plus a margin, and below the stop timeout (systemd `TimeoutStopSec`, Kubernetes grace
 period). A media node ends at once: the front ends reach it directly.

@@ -816,7 +816,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     - An edge or relay carries clients' connections and allocations behind a load balancer
       or Service. It first reports not ready (`/readyz` 503) and serves on for
       `[health] stop_linger_seconds` (1 … 60, default 15: above common load balancer checks
-      such as every 2 s with 3 failures, inside the Kubernetes grace period of 30 s), so new
+      such as every 2 s with 3 failures, inside the Kubernetes grace period of 30 s; none
+      without `[health]`, where no probe could report it), so new
       clients are sent elsewhere before its ports close, then ends. A SIGINT meanwhile ends
       it at once. Measured on a lab VM under systemd: `/readyz` 200 before, 503 one second
       after SIGTERM, the process ended when the linger was over.
