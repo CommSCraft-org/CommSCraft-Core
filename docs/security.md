@@ -803,13 +803,15 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
     one per leg. A node with many legs thus cannot flood the front end and the clients
     with notifications. Answers that come too late end the same way, all of one pass at
     once.
-  - A node without a front end (media, edge, relay) ends at SIGTERM or SIGINT at once: its
-    links close, so a media node stopped by systemd or deleted by Kubernetes (rolling
-    update, node drain) has its conferences moved within a second instead of when the grace
-    period ends in SIGKILL (30 s by default in Kubernetes; measured in a k3s lab with three
-    clients in a video meeting: loss seen after 0.6 s, all three in again with audio and
-    video after 1.1 s, before the change 30.1 s and 30.6 s). It has nothing to drain: it
-    keeps no registrations, and its legs cannot move without the clients.
+  - A node without a front end (media, edge, relay) handles SIGTERM and SIGINT and ends at
+    once, with its last log lines sent to the SIEM (SRV-SR-64). Before, it had no handler: in
+    a container it runs as PID 1, where the kernel ignores a signal without one, so a deleted
+    pod (rolling update, node drain) ran on until SIGKILL at the end of the grace period
+    (30 s by default). Its links now close at once and the conferences move within a second
+    (measured in a k3s lab with three clients in a video meeting: loss seen after 0.6 s, all
+    three in again with audio and video after 1.1 s; before 30.1 s and 30.6 s). It has
+    nothing to drain: it keeps no registrations, and its legs cannot move without the
+    clients.
   - Kubernetes (Helm `mediaNodes`): a StatefulSet of its own with roles `media` and `relay`
     only – no SIP listener and no SIP key (the health probes use the pod's node certificate),
     no store, no keytab, nothing kept across restarts. Each pod has its own node key
