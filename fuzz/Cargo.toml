@@ -138,3 +138,10 @@ path = "fuzz_targets/qoe.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "e2ee"
+path = "fuzz_targets/e2ee.rs"
+test = false
+doc = false
+bench = false
