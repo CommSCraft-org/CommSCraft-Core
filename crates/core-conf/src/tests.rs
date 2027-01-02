@@ -2202,6 +2202,9 @@ mod e2ee {
         let out = ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
         assert_eq!(status(&out), 200);
         assert_eq!(got(&out, ALICE, "ca"), vec![DsMessage::Create]);
+        // The client library creates at epoch 0; another one is refused.
+        let late = DsMessage::Created { epoch: u64::MAX };
+        assert_eq!(status(&ds(&mut e, ALICE, "ea", "ca", &ta, &late)), 400);
         let out = ds(
             &mut e,
             ALICE,
@@ -2223,6 +2226,34 @@ mod e2ee {
                 key_packages: vec![vec![2; 8]],
             }]
         );
+        // A commit that names a member twice is refused before the service sees it.
+        for (added, removed) in [
+            (vec![BOB.into(), BOB.into()], vec![]),
+            (vec![BOB.into()], vec![CAROL.into(), CAROL.into()]),
+        ] {
+            let twice = DsMessage::Commit {
+                epoch: 0,
+                commit: vec![3; 4],
+                added,
+                removed,
+                welcome: vec![4; 4],
+            };
+            let out = ds(&mut e, ALICE, "ea", "ca", &ta, &twice);
+            assert_eq!(status(&out), 400);
+            assert!(got(&out, BOB, "cb").is_empty());
+        }
+        // Nor one that adds a member: alice, who joined twice before her creation, was
+        // offered herself.
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &join(1));
+        assert_eq!(status(&out), 200);
+        let again = DsMessage::Commit {
+            epoch: 0,
+            commit: vec![3; 4],
+            added: vec![ALICE.into()],
+            removed: vec![],
+            welcome: vec![4; 4],
+        };
+        assert_eq!(status(&ds(&mut e, ALICE, "ea", "ca", &ta, &again)), 400);
         let commit = DsMessage::Commit {
             epoch: 0,
             commit: vec![3; 4],
@@ -2241,6 +2272,38 @@ mod e2ee {
                 welcome: vec![4; 4]
             }]
         );
+        // Only the committer commits; only members are removed (names exactly as the
+        // service has them); never at the last epoch.
+        let by = |removed: Vec<String>, epoch| DsMessage::Commit {
+            epoch,
+            commit: vec![6],
+            added: vec![],
+            removed,
+            welcome: vec![],
+        };
+        let out = ds(&mut e, BOB, "eb", "cb", &tb, &by(vec![ALICE.into()], 1));
+        assert_eq!(status(&out), 403);
+        assert!(got(&out, ALICE, "ca").is_empty());
+        let variant = BOB.to_ascii_uppercase().replace("SIP:", "sip:");
+        assert_eq!(
+            status(&ds(&mut e, ALICE, "ea", "ca", &ta, &by(vec![variant], 1))),
+            400
+        );
+        // Not on another epoch either; the committer's commit on another epoch goes to the
+        // service, which answers Stale (so a committer that is behind catches up).
+        assert_eq!(
+            status(&ds(
+                &mut e,
+                BOB,
+                "eb",
+                "cb",
+                &tb,
+                &by(vec![ALICE.into()], 0)
+            )),
+            403
+        );
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &by(vec![], u64::MAX));
+        assert_eq!(got(&out, ALICE, "ca"), vec![DsMessage::Stale { epoch: 1 }]);
         // Not a message for the service, and not a message at all.
         assert_eq!(
             status(&ds(&mut e, BOB, "eb", "cb", &tb, &DsMessage::Committer)),
@@ -2312,5 +2375,26 @@ mod e2ee {
         }));
         assert!(got(&out, BOB, "cb").is_empty());
         assert_eq!(got(&out, BOB, "cb2"), vec![DsMessage::Wait]);
+        // His old leaf is still in the group: he is added again only with its removal.
+        let add = |removed: Vec<String>| DsMessage::Commit {
+            epoch: 1,
+            commit: vec![6],
+            added: vec![BOB.into()],
+            removed,
+            welcome: vec![7],
+        };
+        assert_eq!(
+            status(&ds(&mut e, ALICE, "ea", "ca", &ta, &add(vec![]))),
+            400
+        );
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &add(vec![BOB.into()]));
+        assert_eq!(
+            got(&out, ALICE, "ca"),
+            vec![DsMessage::Accepted { epoch: 2 }]
+        );
+        assert_eq!(
+            got(&out, BOB, "cb2"),
+            vec![DsMessage::Welcome { welcome: vec![7] }]
+        );
     }
 }

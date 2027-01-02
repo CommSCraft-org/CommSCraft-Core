@@ -1,5 +1,6 @@
-# SRV-SR-05/48: continuous fuzzing of every target. Nightly: 5 minutes each with the corpus kept
-# between runs; pull requests that touch the parsers: 30 seconds each. A crash fails the run
+# SRV-SR-05/48: continuous fuzzing of every target. Nightly: 5 minutes each (the slow `conf`
+# target, a whole conferencing server per input, 20 minutes) with the corpus kept between runs;
+# pull requests that touch the parsers: 30 seconds each. A crash fails the run
 # and its input is kept as an artifact (it may contain hostile bytes: open it with care).
 name: fuzz
 
@@ -46,10 +47,12 @@ jobs:
           [ "${{ github.event_name }}" = pull_request ] || SECS=300
           for t in $(sed -n 's/^name = "\(.*\)"/\1/p' fuzz/Cargo.toml | grep -v '^commscraft-core-fuzz$'); do
             echo "== $t"
+            T=$SECS
+            [ "$t" != conf ] || [ "$SECS" -lt 300 ] || T=1200
             mkdir -p "fuzz/corpus/$t" "fuzz/artifacts/$t"
             rc=0
             cargo +nightly fuzz run --fuzz-dir fuzz "$t" "fuzz/corpus/$t" -- \
-              -max_total_time="$SECS" -artifact_prefix="fuzz/artifacts/$t/" -rss_limit_mb=2048 \
+              -max_total_time="$T" -artifact_prefix="fuzz/artifacts/$t/" -rss_limit_mb=2048 \
               > "$RUNNER_TEMP/fuzz-$t.log" 2>&1 || rc=$?
             grep -E '^(Done|SUMMARY|==[0-9]+==)|panicked|Test unit written|^error' "$RUNNER_TEMP/fuzz-$t.log" | tail -5 || true
             if [ "$rc" -ne 0 ] || [ -n "$(ls -A "fuzz/artifacts/$t")" ]; then

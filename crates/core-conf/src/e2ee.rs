@@ -23,7 +23,7 @@ use commscraft_core_auth::Random;
 use commscraft_e2ee::ds::{self, Ds};
 use commscraft_e2ee::wire::{Assembler, DsMessage, DS_TYPE, MAX_DS_MESSAGE, PART_KIND};
 use commscraft_sip_msg::Message;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Octets of content one member may send a second, on average (SRV-SR-61).
 pub const CONTENT_RATE: u64 = 1024 * 1024;
@@ -112,6 +112,14 @@ impl Allowance {
     }
 }
 
+/// Whether `names` holds one of them more than once.
+fn twice(names: &[String]) -> bool {
+    names
+        .iter()
+        .enumerate()
+        .any(|(i, a)| names.iter().skip(i + 1).any(|b| b == a))
+}
+
 /// The group of one conference: the service and which endpoint of each user is the member.
 #[derive(Debug, Default)]
 pub(crate) struct Group {
@@ -123,9 +131,23 @@ pub(crate) struct Group {
     parts: Option<(String, u64, Assembler)>,
     /// The ID of the next message the service sends in parts.
     next_part: u64,
+    /// Members who left and whom no commit has removed yet (their leaf is still in the group).
+    leaving: BTreeSet<String>,
 }
 
 impl Group {
+    /// `aor` leaves the group; until a commit removes it, it is added only with its removal.
+    fn leave(&mut self, aor: &str) -> Vec<ds::Out> {
+        if self.ds.members().iter().any(|m| m == aor) {
+            self.leaving.insert(aor.to_owned());
+        }
+        let outs = self.ds.leave(aor);
+        if self.ds.members().is_empty() {
+            self.leaving.clear();
+        }
+        outs
+    }
+
     /// One INFO's body from `aor` at endpoint `epid`: the message, `None` while its parts
     /// come, or the status that refuses it. SRV-SR-62: parts only from the member's own
     /// endpoint (a join is never in parts), put together within the client library's bounds,
@@ -188,6 +210,47 @@ impl Group {
         };
         if !fits {
             return Err((413, "Request Entity Too Large"));
+        }
+        // What the service would take but leaves it inconsistent with the group it serves:
+        match &message {
+            // The client library creates its group at epoch 0 (a later one could reach the
+            // last epoch, where the next commit has none).
+            DsMessage::Created { epoch } if *epoch != 0 => return Err(BAD),
+            // Only the committer commits, on any epoch (as for parts; the client library
+            // commits only as committer): another member removing it would leave the service
+            // with a committer that does not know it is one, and its stale commits would only
+            // make the focus send.
+            DsMessage::Commit { .. } if self.ds.committer() != Some(aor) => {
+                return Err((403, "Forbidden"))
+            }
+            // The committer's commit on another epoch goes on: the service answers it Stale,
+            // which lets it catch up (it keeps its commit on an error).
+            DsMessage::Commit {
+                epoch,
+                added,
+                removed,
+                ..
+            } if self.ds.epoch() == Some(*epoch) => {
+                // Each name once; nobody added who is a member already (the creator can get
+                // itself offered by joining twice before its creation) or whose leaf is still
+                // in the group (it left and came back) unless the commit removes that too;
+                // only members removed (the service compares names exactly, the group its
+                // leaves); and an epoch after it.
+                let members = self.ds.members();
+                if *epoch == u64::MAX
+                    || twice(added)
+                    || twice(removed)
+                    || added.iter().any(|a| {
+                        members.contains(a) || (self.leaving.contains(a) && !removed.contains(a))
+                    })
+                    || removed
+                        .iter()
+                        .any(|r| !members.contains(r) && !self.leaving.contains(r))
+                {
+                    return Err(BAD);
+                }
+            }
+            _ => {}
         }
         Ok(Some(message))
     }
@@ -254,7 +317,7 @@ impl Conferencing {
                 .get(&aor)
                 .is_some_and(|e| e.as_str() != who.epid)
         {
-            outs.extend(group.ds.leave(&aor));
+            outs.extend(group.leave(&aor));
         }
         // Only the member endpoint speaks for the user once it joined.
         let member = group.endpoints.get(&aor);
@@ -280,9 +343,19 @@ impl Conferencing {
             }
         }
         let is_join = matches!(message, DsMessage::Join { .. });
+        let removed = match &message {
+            DsMessage::Commit { removed, .. } => removed.clone(),
+            _ => Vec::new(),
+        };
         let Some(received) = group.ds.receive(&aor, message) else {
             return vec![Out::Reply(reply(msg, 400, "Bad Request", None))];
         };
+        if received
+            .first()
+            .is_some_and(|o| matches!(o.message, DsMessage::Accepted { .. }))
+        {
+            group.leaving.retain(|l| !removed.contains(l));
+        }
         if is_join {
             group.endpoints.insert(aor.clone(), who.epid.to_string());
         }
@@ -311,7 +384,7 @@ impl Conferencing {
         let mut outs = Vec::new();
         for aor in gone {
             group.endpoints.remove(&aor);
-            outs.extend(group.ds.leave(&aor));
+            outs.extend(group.leave(&aor));
         }
         // A member's allowance outlives its leaving, so leaving and coming back does not fill
         // it again; only beyond twice the members are those of users gone forgotten.
