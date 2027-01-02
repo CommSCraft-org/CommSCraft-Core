@@ -88,9 +88,31 @@ unconfined (an administrator runs it).
    synchronous mode, certificate authentication for replication and the server; one write
    every 100 ms): planned switchover 1.7 s without writes, primary killed (Patroni restarted
    it within the leader TTL) 7.0 s, primary cut off the network 30.8 s (the leader TTL of 30 s);
-   no acknowledged write lost in any case. Without `use_pg_rewind` a primary cut off while it
-   still wrote WAL cannot follow the new timeline and needs `patronictl reinit`; with
-   pg_rewind give it a rewind role with its own client certificate.
+   no acknowledged write lost in any case.
+   A primary cut off while it still writes WAL diverges from the new timeline. Let Patroni
+   bring it back with pg_rewind (`postgresql.use_pg_rewind: true`; needs `wal_log_hints` or
+   data checksums) through a role of its own that signs in with a client certificate, never a
+   password or the superuser:
+   - the role: `CREATE ROLE rewinder LOGIN;` and `GRANT EXECUTE` on exactly the four functions
+     pg_rewind reads the source with – `pg_ls_dir(text, boolean, boolean)`,
+     `pg_stat_file(text, boolean)`, `pg_read_binary_file(text)` and
+     `pg_read_binary_file(text, bigint, bigint, boolean)` (PostgreSQL 17 documentation,
+     pg_rewind, Notes);
+   - a client certificate per member (key generated on the member, 0600 `postgres`,
+     `extendedKeyUsage=clientAuth`, CN `rewinder`), in Patroni's
+     `postgresql.authentication.rewind` with `username: rewinder`, `sslmode: verify-full`,
+     `sslcert`, `sslkey`, `sslrootcert`;
+   - pg_hba, per member address: `hostssl postgres rewinder <member>/32 cert` (the database
+     `postgres` only; the role reaches no other);
+   - Patroni checks the local timeline over a replication connection to its own `listen`
+     address, verified like any other: with `sslmode: verify-full` that name must be in the
+     member's certificate. Listen on the member's address only (`listen: <address>:5432`),
+     or give the certificate the name Patroni connects to (`localhost` when the loopback
+     address is listed) – otherwise the check fails and the member stays on its old
+     timeline without rewinding.
+   Measured on the cluster above (primary cut off for 50 s while writing every 100 ms): the
+   new leader took over after 28.1 s, the old primary rewound itself within 2.1 s of its
+   return and followed as a replica; no acknowledged write lost.
 6. Install the binary to `/usr/local/bin`, the unit to `/etc/systemd/system` (packages: done), then
    `systemctl enable --now commscraft-core`.
 7. Check: `check-tls.sh <fqdn> <ca.pem>`; sign in with the CommSCraft Connect client using Kerberos.
