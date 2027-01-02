@@ -112,6 +112,14 @@ impl Allowance {
     }
 }
 
+/// Whether `names` holds one of them more than once.
+fn twice(names: &[String]) -> bool {
+    names
+        .iter()
+        .enumerate()
+        .any(|(i, a)| names.iter().skip(i + 1).any(|b| b == a))
+}
+
 /// The group of one conference: the service and which endpoint of each user is the member.
 #[derive(Debug, Default)]
 pub(crate) struct Group {
@@ -188,6 +196,14 @@ impl Group {
         };
         if !fits {
             return Err((413, "Request Entity Too Large"));
+        }
+        // A commit names each member once: the service would otherwise add a member twice,
+        // send it everything twice and keep it after it leaves (counted as a member, its next
+        // join refused).
+        if let DsMessage::Commit { added, removed, .. } = &message {
+            if twice(added) || twice(removed) {
+                return Err(BAD);
+            }
         }
         Ok(Some(message))
     }

@@ -2223,6 +2223,22 @@ mod e2ee {
                 key_packages: vec![vec![2; 8]],
             }]
         );
+        // A commit that names a member twice is refused before the service sees it.
+        for (added, removed) in [
+            (vec![BOB.into(), BOB.into()], vec![]),
+            (vec![BOB.into()], vec![CAROL.into(), CAROL.into()]),
+        ] {
+            let twice = DsMessage::Commit {
+                epoch: 0,
+                commit: vec![3; 4],
+                added,
+                removed,
+                welcome: vec![4; 4],
+            };
+            let out = ds(&mut e, ALICE, "ea", "ca", &ta, &twice);
+            assert_eq!(status(&out), 400);
+            assert!(got(&out, BOB, "cb").is_empty());
+        }
         let commit = DsMessage::Commit {
             epoch: 0,
             commit: vec![3; 4],
