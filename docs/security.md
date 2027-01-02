@@ -1,6 +1,6 @@
 # Security model – CommSCraft Core
 
-Status: P0 draft, 2026-12-15; last updated 2027-01-02 (SRV-SR-37 a node certificate from an issuer whose clock is a little ahead is taken at the start and at the next check, not refused; SRV-SR-14 every audit line names its node; SRV-SR-02 failed sign-ins at the web services counted per source and blocked with 429; SRV-SR-67 user certificates of TLS-DSK revoked per address by their issue time; image findings without a fix listed in every scan; review dates for ignored advisories; SRV-SR-66 every pod under Pod Security restricted and OpenShift restricted-v2, checked through admission in CI and run with an OpenShift UID in the lab; SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
+Status: P0 draft, 2026-12-15; last updated 2027-01-02 (SRV-SR-01 key exchange only on P-384 – SecP384r1MLKEM1024, then secp384r1 – and SRV-SR-31 tokens and DPoP proofs without ES256, after the NIST transition timelines; SRV-SR-37 a node certificate from an issuer whose clock is a little ahead is taken at the start and at the next check, not refused; SRV-SR-14 every audit line names its node; SRV-SR-02 failed sign-ins at the web services counted per source and blocked with 429; SRV-SR-67 user certificates of TLS-DSK revoked per address by their issue time; image findings without a fix listed in every scan; review dates for ignored advisories; SRV-SR-66 every pod under Pod Security restricted and OpenShift restricted-v2, checked through admission in CI and run with an OpenShift UID in the lab; SRV-SR-65 backup and restore practised and measured, the keys apart, a restore visible in the audit chain; SRV-SR-64 every log line also to the SIEM, syslog over mutually authenticated TLS; SRV-SR-63 the packages confine the server with SELinux or AppArmor, enforcing; SRV-SR-62 delivery-service messages in parts, groups of up to 100; SRV-SR-55 the client pads frames and content since 2.1.0, mixed versions; SRV-SR-61 burst for padded snapshots; SRV-SR-07 send queue 4 MiB; SRV-SR-61 the content of end-to-end meetings through the delivery service, unread, with an allowance per member; SRV-SR-60 the address book services from outside through the edge, with credit-based flow control; SRV-SR-59 the edge's media relay for clients outside: both relay interfaces in the media relay service, TURN over TLS on the edge's port 443; SRV-SR-58 quality reports and ratings, counted figures only; SRV-SR-57 the application sharing MCU for video-based screen sharing, SFrame screens in end-to-end meetings; SRV-SR-56 media nodes of their own, gathering off the core task, one roster per conference for a lost node, in the Helm chart with policies of their own; focus answers later; SRV-SR-55 end-to-end video with Video Frame Marking; SRV-SR-53 … SRV-SR-55 end-to-end meetings: member credentials, delivery at the focus, SFrame forwarding; SRV-SR-52 simulcast streams per receiver on the forwarding unit; SRV-SR-51 DTLS-SRTP with a hybrid post-quantum key exchange on the MCU legs; SRV-SR-50 AES-256-GCM over post-quantum TLS, post-quantum table, media rules against the frameworks; SRV-SR-49, src-id, video slots). Target: BSI IT-Grundschutz high protection needs
 ([bsi/README.md](bsi/README.md)), 10,000–100,000 users, high availability.
 Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](security-tests.md).
 
@@ -56,10 +56,14 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
 ## Rules
 - **SRV-SR-01** TLS everywhere, no plaintext listener; BSI profile per
   [bsi/krypto-abgleich.md](bsi/krypto-abgleich.md) K1–K4; certificates always validated. Key
-  exchange with the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768 ahead of
-  the classical groups (rustls on aws-lc-rs, `core-store::tls_provider`, used by every listener
-  and by the connections to PostgreSQL and LDAP), against recorded traffic being decrypted later
-  by a quantum computer; TLS-DSK (TLS 1.2 inside MS-SIPAE) keeps the classical groups.
+  exchange only on P-384: the hybrid post-quantum group SecP384r1MLKEM1024 first, then secp384r1
+  for peers without it (rustls on aws-lc-rs, `core-store::tls_provider`, used by every listener
+  and by the connections to PostgreSQL, LDAP and the SIEM, and by `commscraft-core-admin`),
+  against recorded traffic being decrypted later by a quantum computer. No group under 384 bits
+  (neither SecP256r1MLKEM768 nor secp256r1): NIST deprecates them for key establishment now and
+  disallows them after 2027-12-31 (see "Cryptographic transition timelines" below); a peer that
+  offers only those does not connect. TLS-DSK (TLS 1.2 inside MS-SIPAE, no hybrid group
+  exists there) agrees secp384r1 only.
 - **SRV-SR-02** Authentication: Kerberos (AES) and TLS-DSK; NTLM and Digest are not offered in
   the BSI profile. NTLMv2 exists only as an explicit test mode (`[ntlm_test_mode]` with
   `insecure = true`, a warning at every start; never at the certificate service): connectionless
@@ -440,9 +444,11 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   `typ` `at+jwt` (RFC 9068 §4; other values only if the operator lists them), `iss` equal to the
   configured issuer, the configured audience in `aud`, `exp` not passed and `nbf` reached (60 s
   leeway), the identity claim and the required scopes present, and a signature from a key of the
-  provider's JWK set with an algorithm of the BSI profile – ES256, ES384 (TR-02102-1 2026-01
-  Table 5.5, p. 58) or PS256/PS384/PS512 with a modulus of at least 3000 bits (§5.3.1 Table 5.4,
-  p. 57). Never `none` or a MAC; RS256 only where the operator allows it as a documented deviation
+  provider's JWK set with an algorithm of the profile – ES384 (TR-02102-1 2026-01 Table 5.5,
+  p. 58) or PS256/PS384/PS512 with a modulus of at least 3000 bits (§5.3.1 Table 5.4, p. 57); not
+  ES256 and no P-256 key (curves under 384 bits: deprecated for signatures, disallowed after
+  2027-12-31, see below). DPoP proofs likewise (the CommSCraft Connect client signs them with
+  ES384 from the release after 2.2.6 on; earlier releases sign ES256 and are refused). Never `none` or a MAC; RS256 only where the operator allows it as a documented deviation
   (PKCS#1 v1.5 is a legacy method, §1.5, p. 24). Tokens must be bound to a DPoP key (`cnf.jkt`,
   RFC 9449 §6.1), and a DPoP proof passes only after all twelve checks of RFC 9449 §4.3 (type
   `dpop+jwt`, signature with the header key, no private key members, method, normalized target
@@ -1084,7 +1090,7 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
       support and MUST prefer TLS 1.3), TLS 1.2 with ECDHE and AES-GCM only (its
       mandatory-to-implement `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` included, static RSA with
       CBC not offered: a MAY that TR-02102-2 rules out), the hybrid post-quantum groups
-      SecP384r1MLKEM1024 and SecP256r1MLKEM768 first; version, suite and group logged at
+      SecP384r1MLKEM1024 first, then secp384r1; version, suite and group logged at
       every connection;
     - never blocking: a bounded queue (`queue`, 100 … 1 000 000 lines, default 10 000, and at
       most 64 MiB) that a line enters without waiting; a full queue drops and counts the line
@@ -1536,7 +1542,7 @@ down. Where a mechanism is still classical, the gap and its deadline are named.
 
 | Where | What the server uses | Post-quantum status |
 |---|---|---|
-| SIP over TLS, HTTPS, WebSocket, edge tunnels (`tls.rs`, SRV-SR-01) | TLS 1.3 groups SecP384r1MLKEM1024, SecP256r1MLKEM768, X25519MLKEM768, then classical ones; the server picks the client's first shared group | Hybrid ML-KEM-1024 with the CommSCraft Connect client. Skype for Business and Windows clients negotiate a classical group (interop) |
+| SIP over TLS, HTTPS, WebSocket, edge tunnels, PostgreSQL, LDAP, SIEM (`tls.rs`, `core-store::tls_provider`, SRV-SR-01) | TLS 1.3 group SecP384r1MLKEM1024, then secp384r1; nothing under 384 bits | Hybrid ML-KEM-1024 with the CommSCraft Connect client and with peers that offer it; secp384r1 with peers that do not (PostgreSQL 17 names one curve, `ssl_ecdh_curve`: it must be `secp384r1`) |
 | A/V MCU legs of CommSCraft Connect clients (SRV-SR-51) | DTLS 1.3 with SecP384r1MLKEM1024 first, SRTP AEAD_AES_256_GCM | Hybrid ML-KEM-1024 per leg, keys agreed on the media path and not in the signalling; AES-256 (**inference**: 128-bit margin against Grover's search) |
 | A/V MCU legs of clients without DTLS (SRV-SR-50) | SDES `AEAD_AES_256_GCM` where the client offers it, keyed over the TLS above | Post-quantum key transport per TLS hop |
 | A/V MCU legs of Skype for Business clients | SDES `AES_CM_128_HMAC_SHA1_80` | Classical; the only suite those clients take |
@@ -1738,3 +1744,27 @@ BSI TR-02102-1 2026-01, CCN-STIC 807 (November 2026), RD 311/2022 Annex II (ENS)
 | NIST SC-5 (High, documented). IEC 62443-3-3 SR 7.1, SR 7.2 (documented titles). ENS mp.s.4 (documented). NIST SI-10 (High, documented) | Simulcast on the forwarding unit (SRV-SR-52): at most 2 further streams per sender, each with a replay window and bounded depacketizer; slots get the small stream; a stream change only at a key frame, asked for once | `video::tests::slots_take_the_small_simulcast_stream`, `avmcu::tests::a_slot_takes_the_small_simulcast_stream`; the client's `media::video_tests::the_unit_takes_simulcast_streams_apart` |
 | NIST CM-7 (High, documented). MST VK.2.2.08, VK.2.4.02 (documented): unneeded features can be switched off | `[media] srtp_gcm`, `dtls_srtp`, `sfu`, `turn_rfc8656` each switch off on their own | `config::tests::the_media_section_defaults_to_dtls_srtp` |
 
+
+## Cryptographic transition timelines against the security frameworks
+
+NIST's transition timelines ("Cryptographic Algorithm Transitions", CSRC, created 2026-12-23,
+updated 2026-12-30; statuses from SP 800-131A Rev. 3, tables from NIST IR 8547 Rev. 1 §4.1.1–4.1.3;
+documented) set, for new signatures and new key establishment:
+
+| Algorithms | Until 2027-12-31 | 2028 | From 2029 | From 2033 |
+|---|---|---|---|---|
+| P-256, P-224, Ed25519 (signatures); P-256, P-224 ECDH | deprecated | disallowed (legacy use only) | disallowed | disallowed |
+| P-384, P-521, Ed448, RSA ≥ 2048 (signatures); P-384, P-521 ECDH; RSA key transport ≥ 2048 | acceptable | acceptable | deprecated | disallowed (signatures; key establishment as planned for quantum-vulnerable public-key algorithms after 2032-12-31) |
+| ML-KEM (FIPS 203), ML-DSA (FIPS 204), SLH-DSA (FIPS 205) | acceptable | acceptable | acceptable | acceptable |
+
+A disallowed classical scheme may still be one input of a hybrid key establishment with ML-KEM
+and one component of a dual signature (documented, same page). Where the server chooses the
+algorithm it therefore uses nothing under 384 bits today, and hybrids with ML-KEM where the peer
+has them:
+
+| Requirement | Measure | How it is secured |
+|---|---|---|
+| NIST SP 800-131A Rev. 3 / Crypto Transitions (documented): curves under 384 bits deprecated, disallowed after 2027-12-31. BSI TR-02102-2 2026-01 p. 13 (documented): secp256r1 and secp384r1 listed, hybrid ML-KEM groups announced; TR-02102-2 §3.4.2 (documented): (EC)DHE alone recommended only until the end of 2031. CCN-STIC 807 §2, §6 (documented): classical asymmetric mechanisms in ALTA only until 2027-12-31, the hybrid groups Recommended. NIST SC-12, SC-13 (High) | TLS key exchange only SecP384r1MLKEM1024, then secp384r1 — every listener, PostgreSQL, LDAP, SIEM, the admin command; TLS-DSK secp384r1 only | `tls::tests::only_tr_02102_suites_and_groups_are_offered`, `tls::tests::only_the_p384_groups_are_agreed` (a client with only P-256, X25519 or the smaller hybrids does not connect); `core-tlsdsk` handshake tests (the CommSCraft Connect client's identity and groups) |
+| As above for signatures; BSI TR-02102-1 2026-01 Table 5.5 (documented): ECDSA with P-256 and P-384; CCN-STIC 807 §4 (documented): EC keys of at least 384 bits | Access tokens and DPoP proofs: ES384 or RSA-PSS (≥ 3000 bits), no ES256, P-256 keys of a JWK set skipped | `core-token` `rfc7515_es256_example_is_refused`, `rfc9449_proofs_pass_the_checks_of_section_4_3` (the published ES256 proofs refused, the §4.3 checks on a P-384 proof), `oidc::tests` |
+| NIST IR 8547 (documented): migrate to ML-DSA for signatures | JWS with ML-DSA: **open** until a reviewed JOSE implementation exists (the primitive is there: aws-lc-rs 1.20, already a dependency, verifies ML-DSA-44/65/87 in its stable `signature` module; missing are the final JOSE registration of the `alg` values, which is still an IETF draft, and identity providers that sign access tokens with it – inference from the available releases; the verification can then be added to `core-token` like ES384). Certificates: ECDSA P-384 (own CAs); an RSA certificate of an operator stays acceptable through 2028 | Review at each dependency update |
+| Operator duties (inference) | PostgreSQL ≤ 17 names one curve: set `ssl_ecdh_curve = secp384r1` (the default `prime256v1` no longer connects); LDAP (Active Directory) and syslog collectors must offer secp384r1 or SecP384r1MLKEM1024; identity providers must sign access tokens with ES384 or PS256/384/512 | `deploy/README.md`; `deploy/check-tls.sh` refuses P-256 |

@@ -1,8 +1,10 @@
 //! Access tokens of an external OpenID Connect / OAuth 2.0 identity provider, checked by the
 //! CommSCraft Core as a resource server (SRV-SR-31), without I/O:
 //!
-//! - compact JWS ([RFC 7515] §7.1) with the algorithms of the BSI profile: ES256, ES384 (ECDSA,
-//!   TR-02102-1 2026-01 Table 5.5, p. 58) and PS256/PS384/PS512 with moduli of at least 3000 bits
+//! - compact JWS ([RFC 7515] §7.1) with the algorithms of the profile: ES384 (ECDSA P-384,
+//!   TR-02102-1 2026-01 Table 5.5, p. 58; ES256 not: curves under 384 bits are deprecated for
+//!   signatures and disallowed after 2027-12-31, NIST Crypto Transitions, SP 800-131A Rev. 3) and
+//!   PS256/PS384/PS512 with moduli of at least 3000 bits
 //!   (EMSA-PSS, §5.3.1 Table 5.4, p. 57); RS256 only when the operator allows it as a documented
 //!   deviation (PKCS#1 v1.5 is a legacy method, §1.5, p. 24). Never `none`, never a MAC.
 //! - JWK sets ([RFC 7517] §5) of the provider, bounded in size and count.
@@ -39,7 +41,6 @@ pub const MIN_RSA_BITS: usize = 3000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Alg {
-    Es256,
     Es384,
     Ps256,
     Ps384,
@@ -51,7 +52,6 @@ pub enum Alg {
 impl Alg {
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
-            "ES256" => Self::Es256,
             "ES384" => Self::Es384,
             "PS256" => Self::Ps256,
             "PS384" => Self::Ps384,
@@ -63,7 +63,6 @@ impl Alg {
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::Es256 => "ES256",
             Self::Es384 => "ES384",
             Self::Ps256 => "PS256",
             Self::Ps384 => "PS384",
@@ -72,14 +71,8 @@ impl Alg {
         }
     }
 
-    /// The algorithms of the BSI profile (no RS256).
-    pub const PROFILE: [Alg; 5] = [
-        Self::Es256,
-        Self::Es384,
-        Self::Ps256,
-        Self::Ps384,
-        Self::Ps512,
-    ];
+    /// The algorithms of the profile (no RS256, no ES256).
+    pub const PROFILE: [Alg; 4] = [Self::Es384, Self::Ps256, Self::Ps384, Self::Ps512];
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +110,7 @@ pub enum Error {
 /// A public key of the provider or of a DPoP proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicKey {
-    /// P-256 or P-384: uncompressed point coordinates.
+    /// P-384: uncompressed point coordinates (keys on smaller curves are not read).
     Ec {
         crv: Curve,
         x: Vec<u8>,
@@ -131,20 +124,17 @@ pub enum PublicKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Curve {
-    P256,
     P384,
 }
 
 impl Curve {
     fn len(self) -> usize {
         match self {
-            Self::P256 => 32,
             Self::P384 => 48,
         }
     }
     fn name(self) -> &'static str {
         match self {
-            Self::P256 => "P-256",
             Self::P384 => "P-384",
         }
     }
@@ -196,7 +186,6 @@ fn jwk(m: &Map<String, Value>) -> Result<Option<PublicKey>, Error> {
     match text(m, "kty") {
         Some("EC") => {
             let crv = match text(m, "crv") {
-                Some("P-256") => Curve::P256,
                 Some("P-384") => Curve::P384,
                 _ => return Ok(None),
             };
@@ -324,11 +313,9 @@ impl Jws<'_> {
         let msg = self.signing_input.as_bytes();
         let sig = self.signature.as_slice();
         match (self.alg, key) {
-            (Alg::Es256 | Alg::Es384, PublicKey::Ec { crv, x, y }) => {
-                let alg: &'static dyn signature::VerificationAlgorithm = match (self.alg, crv) {
-                    (Alg::Es256, Curve::P256) => &signature::ECDSA_P256_SHA256_FIXED,
-                    (Alg::Es384, Curve::P384) => &signature::ECDSA_P384_SHA384_FIXED,
-                    _ => return Err(Error::NoKey),
+            (Alg::Es384, PublicKey::Ec { crv, x, y }) => {
+                let alg: &'static dyn signature::VerificationAlgorithm = match crv {
+                    Curve::P384 => &signature::ECDSA_P384_SHA384_FIXED,
                 };
                 let mut point = Vec::with_capacity(1 + x.len() + y.len());
                 point.push(4);

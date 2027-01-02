@@ -1,9 +1,10 @@
 //! TLS server configuration in the BSI profile (docs/bsi/krypto-abgleich.md K1–K4):
 //! TLS 1.3 and TLS 1.2 only; TLS 1.3 with AES-GCM; TLS 1.2 with ECDHE and AES-GCM; key exchange
-//! with the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768 first, then
-//! secp384r1/secp256r1 ([BSI TR-02102-2] 2026-01 Tables 3 and 13, pp. 7 and 14, groups and the
-//! announced hybrids p. 13). ChaCha20-Poly1305 and X25519 are not listed there and are therefore
-//! not offered. The profile itself is `commscraft_core_store::tls_provider`.
+//! with the hybrid post-quantum group SecP384r1MLKEM1024 first, then secp384r1 ([BSI TR-02102-2]
+//! 2026-01 Tables 3 and 13, pp. 7 and 14, groups and the announced hybrids p. 13); no group under
+//! 384 bits (NIST Crypto Transitions timelines: deprecated now, disallowed after 2027-12-31).
+//! ChaCha20-Poly1305 and X25519 are not listed in TR-02102-2 and are therefore not offered. The
+//! profile itself is `commscraft_core_store::tls_provider`.
 
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -174,20 +175,12 @@ mod tests {
             .iter()
             .map(|g| format!("{:?}", g.name()))
             .collect();
-        assert_eq!(
-            groups,
-            [
-                "secp384r1MLKEM1024",
-                "secp256r1MLKEM768",
-                "secp384r1",
-                "secp256r1"
-            ]
-        );
+        assert_eq!(groups, ["secp384r1MLKEM1024", "secp384r1"]);
     }
 
     /// In-memory handshake between the server profile and a client offering `groups`; returns
-    /// the negotiated group.
-    fn handshake(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> String {
+    /// the negotiated group, or `None` when the handshake fails.
+    fn handshake(groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) -> Option<String> {
         use rustls::pki_types::ServerName;
         const CERT: &[u8] = include_bytes!("testdata/test-cert.pem");
         const KEY: &[u8] = include_bytes!("testdata/test-key.pem");
@@ -225,42 +218,50 @@ mod tests {
             let mut buf = Vec::new();
             c.write_tls(&mut buf).unwrap();
             s.read_tls(&mut buf.as_slice()).unwrap();
-            s.process_new_packets().unwrap();
+            if s.process_new_packets().is_err() {
+                return None;
+            }
             let mut buf = Vec::new();
             s.write_tls(&mut buf).unwrap();
             c.read_tls(&mut buf.as_slice()).unwrap();
-            c.process_new_packets().unwrap();
+            if c.process_new_packets().is_err() {
+                return None;
+            }
             if !c.is_handshaking() && !s.is_handshaking() {
                 break;
             }
         }
         assert!(!c.is_handshaking());
-        format!("{:?}", c.negotiated_key_exchange_group().unwrap().name())
+        Some(format!(
+            "{:?}",
+            c.negotiated_key_exchange_group().unwrap().name()
+        ))
     }
 
-    /// rustls ranks every hybrid post-quantum group above every classical one and secp384r1
-    /// above secp256r1 (rustls 0.23.49 `NamedGroup::rank`); among equals the client's order
-    /// decides, so the CommSCraft client (SecP384r1MLKEM1024 first) gets it without a
-    /// HelloRetryRequest. A classical-only client still connects.
+    /// The CommSCraft client (SecP384r1MLKEM1024 first) gets the hybrid group; a classical
+    /// client that offers secp384r1 still connects with it (after a HelloRetryRequest where its
+    /// first key share is another group); a client with only groups under 384 bits, or only
+    /// the smaller hybrids, does not connect.
     #[test]
-    fn hybrid_post_quantum_groups_are_preferred() {
+    fn only_the_p384_groups_are_agreed() {
         use rustls::crypto::aws_lc_rs::kx_group as g;
         assert_eq!(
             handshake(vec![
                 g::X25519MLKEM768,
                 g::SECP384R1MLKEM1024,
                 g::SECP256R1MLKEM768
-            ]),
-            "secp384r1MLKEM1024"
+            ])
+            .as_deref(),
+            Some("secp384r1MLKEM1024")
         );
         assert_eq!(
-            handshake(vec![g::SECP256R1, g::SECP256R1MLKEM768]),
-            "secp256r1MLKEM768"
+            handshake(vec![g::X25519, g::SECP256R1, g::SECP384R1]).as_deref(),
+            Some("secp384r1")
         );
+        assert_eq!(handshake(vec![g::SECP256R1, g::SECP256R1MLKEM768]), None);
         assert_eq!(
-            handshake(vec![g::X25519, g::SECP256R1, g::SECP384R1]),
-            "secp384r1"
+            handshake(vec![g::X25519MLKEM768, g::X25519, g::SECP256R1]),
+            None
         );
-        assert_eq!(handshake(vec![g::X25519, g::SECP256R1]), "secp256r1");
     }
 }

@@ -214,16 +214,12 @@ fn tls(o: &Options) -> Result<rustls::ClientConfig, String> {
         .map_err(|e| format!("{}: {e}", o.cert))?;
     let key =
         PrivateKeyDer::from_pem_file(Path::new(&o.key)).map_err(|e| format!("{}: {e}", o.key))?;
-    // Hybrid post-quantum groups first, like the server's profile (TR-02102-2 2026-01 p. 13).
+    // Like the server's profile: SecP384r1MLKEM1024, then secp384r1; nothing under 384 bits
+    // (NIST disallows smaller curves for key establishment after 2027-12-31).
     let provider = {
         use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
         rustls::crypto::CryptoProvider {
-            kx_groups: vec![
-                kx_group::SECP384R1MLKEM1024,
-                kx_group::SECP256R1MLKEM768,
-                kx_group::SECP384R1,
-                kx_group::SECP256R1,
-            ],
+            kx_groups: vec![kx_group::SECP384R1MLKEM1024, kx_group::SECP384R1],
             ..default_provider()
         }
     };
