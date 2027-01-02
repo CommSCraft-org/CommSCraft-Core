@@ -442,6 +442,29 @@ fn start_turn(
     Ok(handoff)
 }
 
+/// Runs a node without a front end (media, edge, relay) until its role ends or the process is
+/// asked to stop (SIGTERM from systemd or Kubernetes, SIGINT). It ends at once: its links close,
+/// so the front ends move a media node's conferences now (the clients join again on another
+/// node) instead of when the grace period ends in SIGKILL. There is nothing to drain: a media
+/// node keeps no registrations, and its legs cannot move without the clients.
+async fn until_stopped(
+    role: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
+    let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT: {e}"))?;
+    tokio::select! {
+        r = role => r,
+        _ = term.recv() => {
+            audit::info("shutting down");
+            Ok(())
+        }
+        _ = int.recv() => {
+            audit::info("shutting down");
+            Ok(())
+        }
+    }
+}
+
 pub async fn run(cfg: Config) -> Result<(), String> {
     let cfg = Arc::new(cfg);
     // SRV-SR-64: from here on every log line also goes to the SIEM.
@@ -559,14 +582,18 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         });
         if roles.edge {
             let revocations = shared.relay_revocations.get().cloned();
-            return crate::edge::run(cfg.clone(), shared.status.clone(), handoff, revocations)
-                .await;
+            return until_stopped(crate::edge::run(
+                cfg.clone(),
+                shared.status.clone(),
+                handoff,
+                revocations,
+            ))
+            .await;
         }
         if roles.media {
-            return crate::medialink::serve(cfg.clone()).await;
+            return until_stopped(crate::medialink::serve(cfg.clone())).await;
         }
-        std::future::pending::<()>().await;
-        return Ok(());
+        return until_stopped(std::future::pending::<Result<(), String>>()).await;
     }
     let (core_tx, core_rx) = mpsc::channel::<ToCore>(4096);
     let membership = start_cluster(&cfg, &shared, core_tx.clone()).await?;
@@ -1652,6 +1679,18 @@ mod send_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// A node without a front end ends with its role (an error stays an error); SIGTERM ends it
+    /// at once (checked in the lab: Kubernetes deletes a media node's pod within a second, and
+    /// the front ends move its conferences then).
+    #[tokio::test]
+    async fn a_node_without_a_front_end_ends_with_its_role() {
+        assert_eq!(super::until_stopped(async { Ok(()) }).await, Ok(()));
+        assert_eq!(
+            super::until_stopped(async { Err("listen failed".to_string()) }).await,
+            Err("listen failed".to_string())
+        );
+    }
     #[test]
     fn draining_ends_when_empty_alone_or_late() {
         use super::drained;
