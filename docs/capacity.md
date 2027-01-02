@@ -1,6 +1,6 @@
 # Capacity targets (Mengengerüst)
 
-Status: P0, fixed 2026-12-15 (owner). Targets for load tests; measured runs under "Measurements". Derived figures
+Status: P0, fixed 2026-12-15 (owner); measurements added 2027-01-02. Targets for load tests; measured runs under "Measurements". Derived figures
 are **inference** and are replaced by measured values per node from P2 on.
 
 ## Input
@@ -62,3 +62,19 @@ sending one IM, held for 7,200 s.
 
 Well below the targets above (about 1,000 endpoints per front end, 20 sign-ins/s); no
 extrapolation. A run over 72 hours is still open.
+
+### TLS-DSK handshake on the core task (2027-01-02)
+
+The server's two legs of a TLS-DSK handshake ([MS-SIPAE] 20250520 §3.3.5.2 step 4: ECDHE,
+the signature with the SIP certificate's key, the check of the user certificate and its
+CertificateVerify) run on the core task. Measured with
+`core-tlsdsk` `measure_the_server_side_of_a_handshake` (release build, `--ignored`, one x86-64
+core, ECDSA P-384 server key): **0.45 ms per handshake** (mean of 200). An RSA-3072 server key
+signs at about the same cost on the same core (`openssl speed`: 0.56 ms RSA-3072 against
+0.70 ms P-384 per signature), and the client's RSA-3072 signature is only verified (0.03 ms).
+
+Against the sizing case above (~110 sign-ins/s across the four nodes left after a site failure,
+~28/s per node) that is about 1.3 % of the core task, and 5 % if one node took all of them
+(inference). The handshake therefore stays on the core task; moving it to a worker becomes
+worth its complexity only well beyond the targets (from about 1,000 TLS-DSK sign-ins/s per node,
+a 45 % share; inference).
