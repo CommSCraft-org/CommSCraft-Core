@@ -171,8 +171,8 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   `event`) and where: the `node` field carries the node's id (the cluster node id, else the
   server's name; the same id its anchors are kept under), so that the lines of many nodes stay
   apart in one SIEM and each node's chain can be checked on its own (GS++ DET.3.1.1; NIST AU-3
-  "where the event occurred"); the configuration is read before the chain starts, so only the
-  line of a configuration error names none.
+  "where the event occurred"); the configuration is read before the chain starts, so its
+  `chain-start` record names the node too, and only the line of a configuration error names none.
 - **SRV-SR-15** Dependencies pinned in `Cargo.lock`, checked with `cargo deny`; a CycloneDX SBOM
   per release (`tools/sbom.sh`, and in CI with signatures: SRV-SR-48); reproducible builds.
 - **SRV-SR-16** Secrets and persistent conversation data are encrypted at rest (AES-256-GCM),

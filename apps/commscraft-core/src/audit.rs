@@ -5,6 +5,7 @@
 //! SRV-SR-10: only identities, reasons, addresses and times – never tokens, keys, signatures
 //! or message content. GS++ DET.3.1.1: what, when, where.
 
+pub use commscraft_core_audit::escape;
 use commscraft_core_audit::{parse_state, Anchor, Chain};
 use commscraft_core_auth::ConnId;
 use commscraft_core_frontend::AuditEvent;
@@ -90,7 +91,7 @@ pub fn init() {
         .as_ref()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| parse_state(&s));
-    let (chain, first) = Chain::start(previous, unix_now());
+    let (chain, first) = Chain::start(previous, unix_now(), NODE.get().map(String::as_str));
     let w = Writer { chain, state };
     let _ = emit(&first, &w);
     // SRV-SR-64: the run's first record too, so that the SIEM links the runs.
@@ -122,22 +123,6 @@ fn emit(line: &str, w: &Writer) -> bool {
         Some(p) if !save(p, &w.chain.last()) => once_in_1000(&STATE_FAILURES),
         _ => false,
     }
-}
-
-/// JSON string escaping (RFC 8259 §7).
-pub fn escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 /// The line without its closing brace (the chain adds `seq` and `chain`).
