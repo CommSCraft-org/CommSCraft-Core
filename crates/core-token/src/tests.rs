@@ -7,49 +7,26 @@
 use super::vectors::*;
 use super::*;
 use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
 use serde_json::json;
 
-fn p256(x: &str, y: &str) -> PublicKey {
-    PublicKey::Ec {
-        crv: Curve::P256,
-        x: b64(x, "x").unwrap(),
-        y: b64(y, "y").unwrap(),
-    }
-}
-
-/// The public key of the RFC 9449 examples (Figure 4).
-fn rfc9449_key() -> PublicKey {
-    p256(
-        "l8tFrhx-34tV3hRICRDY9zCkDlpBhF42UQUfWVAWBFs",
-        "9VE4jf_Ok_o64zbTTlcuNJajHmt6v9TDVrU0CdvGRDA",
-    )
-}
-
-/// **recomputed**: RFC 7515 Appendix A.3 – the published ES256 JWS verifies with its key, and a
-/// changed payload does not.
+/// **recomputed**: RFC 7515 Appendix A.3 – the published ES256 JWS is refused: curves under 384
+/// bits are deprecated for signatures and disallowed after 2027-12-31 (NIST Crypto Transitions,
+/// SP 800-131A Rev. 3), so ES256 is not in the profile.
 #[test]
-fn rfc7515_es256_example_verifies() {
-    let jws = parse(RFC7515_A3_JWS, &[Alg::Es256]).unwrap();
-    assert_eq!(jws.claims["iss"], "joe");
-    jws.verify(&p256(RFC7515_A3_X, RFC7515_A3_Y)).unwrap();
-    let forged = RFC7515_A3_JWS.replacen(".eyJpc3MiOiJqb2Ui", ".eyJpc3MiOiJqb2Uj", 1);
-    let jws = parse(&forged, &[Alg::Es256]);
-    assert!(
-        jws.is_err()
-            || jws
-                .unwrap()
-                .verify(&p256(RFC7515_A3_X, RFC7515_A3_Y))
-                .is_err()
-    );
-    // ES256 is not allowed where only ES384 is.
+fn rfc7515_es256_example_is_refused() {
     assert_eq!(
-        parse(RFC7515_A3_JWS, &[Alg::Es384]).err(),
+        parse(RFC7515_A3_JWS, &Alg::PROFILE).err(),
         Some(Error::Algorithm)
     );
+    assert_eq!(Alg::parse("ES256"), None);
+    // A P-256 key of a JWK set is skipped like a key of another type.
+    let set =
+        json!({"keys": [{"kty": "EC", "crv": "P-256", "x": RFC7515_A3_X, "y": RFC7515_A3_Y}]});
+    assert_eq!(Jwks::parse(set.to_string().as_bytes()).unwrap().keys, []);
 }
 
-/// **recomputed**: RFC 7638 §3.1 and RFC 9449 §6.1 – thumbprints of the published keys.
+/// **recomputed**: RFC 7638 §3.1 – the thumbprint of the published key.
 #[test]
 fn published_thumbprints() {
     let n = b64(RFC7638_N, "n").unwrap();
@@ -58,11 +35,11 @@ fn published_thumbprints() {
         e: vec![1, 0, 1],
     };
     assert_eq!(thumbprint(&key), RFC7638_THUMBPRINT);
-    assert_eq!(thumbprint(&rfc9449_key()), RFC9449_JKT);
 }
 
-/// **recomputed**: RFC 9449 Figures 5 and 13 – the published proofs pass every check of §4.3 for
-/// their requests, including `ath` (Figure 14), and fail for any other request.
+/// RFC 9449 Figures 5 and 13 are ES256 proofs and are refused; the checks of §4.3 run on a P-384
+/// proof with the claims of Figure 13 (`ath` recomputed from Figure 14): it passes for its
+/// request and fails for any other.
 #[test]
 fn rfc9449_proofs_pass_the_checks_of_section_4_3() {
     let token_req = Request {
@@ -72,36 +49,43 @@ fn rfc9449_proofs_pass_the_checks_of_section_4_3() {
         max_age: 60,
         max_ahead: 5,
     };
-    let p = proof(RFC9449_FIG5_PROOF, &token_req, None, &Alg::PROFILE).unwrap();
-    assert_eq!(p.jkt, RFC9449_JKT);
+    assert_eq!(
+        proof(RFC9449_FIG5_PROOF, &token_req, None, &Alg::PROFILE).err(),
+        Some(Error::Algorithm)
+    );
     let resource = Request {
         method: "GET",
         uri: "https://resource.example.org/protectedresource",
         now: 1_562_262_618,
         ..token_req
     };
-    let p = proof(
-        RFC9449_FIG13_PROOF,
-        &resource,
-        Some(RFC9449_FIG13_TOKEN),
-        &Alg::PROFILE,
-    )
-    .unwrap();
-    assert_eq!(p.jkt, RFC9449_JKT);
+    assert_eq!(
+        proof(
+            RFC9449_FIG13_PROOF,
+            &resource,
+            Some(RFC9449_FIG13_TOKEN),
+            &Alg::PROFILE
+        )
+        .err(),
+        Some(Error::Algorithm)
+    );
     let ath = b64e(digest::digest(&digest::SHA256, RFC9449_FIG13_TOKEN.as_bytes()).as_ref());
     assert_eq!(ath, RFC9449_FIG13_ATH);
+    let device = Signer::new();
+    let fig13 = device.sign(
+        json!({"typ": "dpop+jwt", "alg": "ES384", "jwk": device.jwk()}),
+        json!({"jti": "e1j3V_bKic8-LAEB", "htm": "GET",
+               "htu": "https://resource.example.org/protectedresource",
+               "iat": 1_562_262_618, "ath": RFC9449_FIG13_ATH}),
+    );
+    let p = proof(&fig13, &resource, Some(RFC9449_FIG13_TOKEN), &Alg::PROFILE).unwrap();
+    assert_eq!(p.jkt, thumbprint(&device.public));
     // Scheme and host case and the default port do not matter; the path, method and token do.
     let same = Request {
         uri: "HTTPS://Resource.Example.org:443/protectedresource?x=1",
         ..resource.clone()
     };
-    assert!(proof(
-        RFC9449_FIG13_PROOF,
-        &same,
-        Some(RFC9449_FIG13_TOKEN),
-        &Alg::PROFILE
-    )
-    .is_ok());
+    assert!(proof(&fig13, &same, Some(RFC9449_FIG13_TOKEN), &Alg::PROFILE).is_ok());
     for (req, token, want) in [
         (
             Request {
@@ -149,10 +133,7 @@ fn rfc9449_proofs_pass_the_checks_of_section_4_3() {
             Error::Replay,
         ),
     ] {
-        assert_eq!(
-            proof(RFC9449_FIG13_PROOF, &req, token, &Alg::PROFILE).err(),
-            Some(want)
-        );
+        assert_eq!(proof(&fig13, &req, token, &Alg::PROFILE).err(), Some(want));
     }
 }
 
@@ -165,15 +146,15 @@ struct Signer {
 impl Signer {
     fn new() -> Self {
         let pkcs8 =
-            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &SystemRandom::new())
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &SystemRandom::new())
                 .unwrap();
         let pair =
-            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref()).unwrap();
         let point = pair.public_key().as_ref().to_vec();
         let public = PublicKey::Ec {
-            crv: Curve::P256,
-            x: point[1..33].to_vec(),
-            y: point[33..65].to_vec(),
+            crv: Curve::P384,
+            x: point[1..49].to_vec(),
+            y: point[49..97].to_vec(),
         };
         Self { pair, public }
     }
@@ -182,7 +163,7 @@ impl Signer {
         let PublicKey::Ec { x, y, .. } = &self.public else {
             unreachable!()
         };
-        json!({"kty": "EC", "crv": "P-256", "x": b64e(x), "y": b64e(y)})
+        json!({"kty": "EC", "crv": "P-384", "x": b64e(x), "y": b64e(y)})
     }
 
     fn sign(&self, header: Value, claims: Value) -> String {
@@ -210,7 +191,8 @@ fn setup() -> (Signer, Signer, Jwks, Policy) {
         json!({"keys": [
             {"kty": "RSA", "use": "enc", "n": "AQAB", "e": "AQAB"},
             {"kty": "OKP", "crv": "Ed25519", "x": "AA"},
-            {"kid": "k1", "use": "sig", "kty": "EC", "crv": "P-256",
+            {"kid": "k1", "kty": "EC", "crv": "P-256", "x": RFC7515_A3_X, "y": RFC7515_A3_Y},
+            {"kid": "k1", "use": "sig", "kty": "EC", "crv": "P-384",
              "x": idp.jwk()["x"], "y": idp.jwk()["y"]},
         ]})
         .to_string()
@@ -238,9 +220,9 @@ fn access_tokens_are_checked_as_rfc_9068_says() {
     assert_eq!(
         jwks.keys.len(),
         1,
-        "keys for encryption and other types are skipped"
+        "keys for encryption, other types and curves under 384 bits are skipped"
     );
-    let header = json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"});
+    let header = json!({"alg": "ES384", "typ": "at+jwt", "kid": "k1"});
     let good = idp.sign(header.clone(), claims(&device));
     let at = access_token(&good, &jwks, &p, NOW).unwrap();
     assert_eq!(at.identity, "sip:alice@example.test");
@@ -254,13 +236,13 @@ fn access_tokens_are_checked_as_rfc_9068_says() {
     let cases: Vec<(String, Error)> = vec![
         (
             idp.sign(
-                json!({"alg": "ES256", "typ": "JWT", "kid": "k1"}),
+                json!({"alg": "ES384", "typ": "JWT", "kid": "k1"}),
                 claims(&device),
             ),
             Error::Type,
         ),
         (
-            idp.sign(json!({"alg": "ES256", "kid": "k1"}), claims(&device)),
+            idp.sign(json!({"alg": "ES384", "kid": "k1"}), claims(&device)),
             Error::Type,
         ),
         (
@@ -277,14 +259,14 @@ fn access_tokens_are_checked_as_rfc_9068_says() {
         ),
         (
             idp.sign(
-                json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1", "crit": ["exp"]}),
+                json!({"alg": "ES384", "typ": "at+jwt", "kid": "k1", "crit": ["exp"]}),
                 claims(&device),
             ),
             Error::Critical,
         ),
         (
             idp.sign(
-                json!({"alg": "ES256", "typ": "at+jwt", "kid": "k9"}),
+                json!({"alg": "ES384", "typ": "at+jwt", "kid": "k9"}),
                 claims(&device),
             ),
             Error::NoKey,
@@ -333,7 +315,7 @@ fn access_tokens_are_checked_as_rfc_9068_says() {
     let mut loose = p.clone();
     loose.types.push("JWT".into());
     let jwt = idp.sign(
-        json!({"alg": "ES256", "typ": "JWT", "kid": "k1"}),
+        json!({"alg": "ES384", "typ": "JWT", "kid": "k1"}),
         claims(&device),
     );
     assert!(access_token(&jwt, &jwks, &loose, NOW).is_ok());
@@ -371,7 +353,7 @@ fn hostile_tokens_and_key_sets_fail_closed() {
         Jwks::parse(&vec![b' '; MAX_JWKS + 1]),
         Err(Error::Jwks("too large"))
     );
-    let short = json!({"keys": [{"kty": "EC", "crv": "P-256", "x": "AA", "y": "AA"}]});
+    let short = json!({"keys": [{"kty": "EC", "crv": "P-384", "x": "AA", "y": "AA"}]});
     assert!(matches!(
         Jwks::parse(short.to_string().as_bytes()),
         Err(Error::Malformed(_))
@@ -392,7 +374,7 @@ fn dpop_proofs_and_replays() {
         max_age: 60,
         max_ahead: 5,
     };
-    let header = json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": device.jwk()});
+    let header = json!({"typ": "dpop+jwt", "alg": "ES384", "jwk": device.jwk()});
     let body = json!({"jti": "j-1", "htm": "GET", "htu": "wss://edge.example.test/sip", "iat": NOW, "ath": b64e(digest::digest(&digest::SHA256, b"tok").as_ref())});
     // htu in the wss form compares unequal to https; the server builds the https form it expects.
     assert_eq!(
@@ -438,12 +420,11 @@ fn dpop_proofs_and_replays() {
     assert!(cache.check("j-1", NOW + 66, NOW + 130));
 }
 
-/// **recomputed**: RFC 9449 Figures 8/9 – the example token's `cnf.jkt` is the thumbprint of the
-/// proof key (its signing key is not published, so only the claims are read).
+/// RFC 9449 Figures 8/9: the example token is ES256 and is refused.
 #[test]
-fn rfc9449_token_is_bound_to_the_proof_key() {
-    let jws = parse(RFC9449_FIG8_TOKEN, &[Alg::Es256]).unwrap();
-    assert_eq!(jws.claims["cnf"]["jkt"], RFC9449_JKT);
-    assert_eq!(jws.claims["cnf"]["jkt"], thumbprint(&rfc9449_key()));
-    assert_eq!(jws.verify_with(&Jwks::default()), Err(Error::NoKey));
+fn rfc9449_es256_token_is_refused() {
+    assert_eq!(
+        parse(RFC9449_FIG8_TOKEN, &Alg::PROFILE).err(),
+        Some(Error::Algorithm)
+    );
 }

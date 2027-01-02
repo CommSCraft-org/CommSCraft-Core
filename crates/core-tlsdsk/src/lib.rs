@@ -33,8 +33,10 @@ pub const KEY_LABEL: &[u8] = b"client EAP encryption";
 /// Upper bound of the TLS bytes of one round trip in either direction.
 pub const MAX_TOKEN: usize = 32 * 1024;
 
-/// The provider: TLS 1.2 ECDHE AES-128-GCM SHA-256 suites, P-384/P-256 (TR-02102-2). Classical
-/// groups only: TLS-DSK is TLS 1.2 inside MS-SIPAE, where no hybrid group exists.
+/// The provider: TLS 1.2 ECDHE AES-128-GCM SHA-256 suites with P-384 only (TR-02102-2; no
+/// curve under 384 bits, which NIST disallows for key establishment after 2027-12-31: Crypto
+/// Transitions timelines, SP 800-131A Rev. 3). Classical only: TLS-DSK is TLS 1.2 inside
+/// MS-SIPAE, where no hybrid group exists; the CommSCraft Connect client offers P-384.
 pub fn provider() -> CryptoProvider {
     use aws_lc_rs::cipher_suite as cs;
     let base = aws_lc_rs::default_provider();
@@ -43,10 +45,7 @@ pub fn provider() -> CryptoProvider {
             cs::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
             cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         ],
-        kx_groups: vec![
-            aws_lc_rs::kx_group::SECP384R1,
-            aws_lc_rs::kx_group::SECP256R1,
-        ],
+        kx_groups: vec![aws_lc_rs::kx_group::SECP384R1],
         ..base
     }
 }

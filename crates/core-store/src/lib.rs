@@ -1154,9 +1154,12 @@ fn client_tls(ca: &Path, client: Option<(&Path, &Path)>) -> Result<rustls::Clien
 /// The TLS profile of every connection of the server (SIP, HTTPS, WebSocket, PostgreSQL, LDAP):
 /// rustls on aws-lc-rs narrowed to [BSI TR-02102-2] 2026-01: TLS 1.3 with AES-GCM, TLS 1.2 with
 /// ECDHE and AES-GCM (Tables 3 and 13, pp. 7 and 14). Key exchange: the hybrid post-quantum
-/// groups SecP384r1MLKEM1024 and SecP256r1MLKEM768 first – the two the guideline announces for
-/// TLS (p. 13) – then secp384r1 and secp256r1 (p. 13), so peers without a hybrid still connect.
-/// ChaCha20-Poly1305 and X25519 are not listed there and are therefore not offered.
+/// group SecP384r1MLKEM1024 first (announced for TLS, p. 13), then secp384r1 (p. 13) for peers
+/// without it (PostgreSQL, LDAP, syslog collectors with older TLS libraries). No group under
+/// 384 bits: NIST deprecates them for key establishment now and disallows them after
+/// 2027-12-31 (Crypto Transitions timelines, SP 800-131A Rev. 3; NIST IR 8547), so neither
+/// SecP256r1MLKEM768 nor secp256r1. ChaCha20-Poly1305 and X25519 are not listed in TR-02102-2
+/// and are therefore not offered.
 pub fn tls_provider() -> rustls::crypto::CryptoProvider {
     use rustls::crypto::aws_lc_rs::{cipher_suite as cs, default_provider, kx_group};
     rustls::crypto::CryptoProvider {
@@ -1168,12 +1171,7 @@ pub fn tls_provider() -> rustls::crypto::CryptoProvider {
             cs::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
             cs::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
         ],
-        kx_groups: vec![
-            kx_group::SECP384R1MLKEM1024,
-            kx_group::SECP256R1MLKEM768,
-            kx_group::SECP384R1,
-            kx_group::SECP256R1,
-        ],
+        kx_groups: vec![kx_group::SECP384R1MLKEM1024, kx_group::SECP384R1],
         ..default_provider()
     }
 }

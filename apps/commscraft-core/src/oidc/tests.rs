@@ -6,7 +6,7 @@
 )]
 use super::*;
 use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+use aws_lc_rs::signature::{EcdsaKeyPair, KeyPair, ECDSA_P384_SHA384_FIXED_SIGNING};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -26,19 +26,19 @@ pub(crate) struct Key(EcdsaKeyPair);
 impl Key {
     pub(crate) fn new() -> Self {
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
-        Self(EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).unwrap())
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, &rng).unwrap();
+        Self(EcdsaKeyPair::from_pkcs8(&ECDSA_P384_SHA384_FIXED_SIGNING, pkcs8.as_ref()).unwrap())
     }
     fn jwk(&self) -> Value {
         let p = self.0.public_key().as_ref();
-        json!({"kty": "EC", "crv": "P-256", "x": b64(&p[1..33]), "y": b64(&p[33..65])})
+        json!({"kty": "EC", "crv": "P-384", "x": b64(&p[1..49]), "y": b64(&p[49..97])})
     }
     pub(crate) fn public(&self) -> token::PublicKey {
         let p = self.0.public_key().as_ref();
         token::PublicKey::Ec {
-            crv: token::Curve::P256,
-            x: p[1..33].to_vec(),
-            y: p[33..65].to_vec(),
+            crv: token::Curve::P384,
+            x: p[1..49].to_vec(),
+            y: p[49..97].to_vec(),
         }
     }
     fn sign(&self, header: Value, claims: Value) -> String {
@@ -110,7 +110,7 @@ impl Setup {
     }
     pub(crate) fn token_at(&self, bound_to: &Key, now: u64) -> String {
         self.idp.sign(
-            json!({"alg": "ES256", "typ": "at+jwt", "kid": "k1"}),
+            json!({"alg": "ES384", "typ": "at+jwt", "kid": "k1"}),
             json!({"iss": ISS, "aud": "commscraft", "sub": "u1", "upn": "Alice@Example.test",
                    "exp": now + 600, "cnf": {"jkt": token::thumbprint(&bound_to.public())}}),
         )
@@ -125,7 +125,7 @@ impl Setup {
         let ath =
             b64(aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, at.as_bytes()).as_ref());
         self.device.sign(
-            json!({"typ": "dpop+jwt", "alg": "ES256", "jwk": self.device.jwk()}),
+            json!({"typ": "dpop+jwt", "alg": "ES384", "jwk": self.device.jwk()}),
             json!({"jti": jti, "htm": htm, "htu": htu, "iat": now, "ath": ath}),
         )
     }
@@ -202,13 +202,10 @@ fn a_token_can_be_required() {
     let s = setup(true);
     let r = s.v.check(&[], &[], NOW).unwrap_err();
     assert_eq!(r.error, None);
-    assert_eq!(
-        s.v.challenge(None),
-        "DPoP algs=\"ES256 ES384 PS256 PS384 PS512\""
-    );
+    assert_eq!(s.v.challenge(None), "DPoP algs=\"ES384 PS256 PS384 PS512\"");
     assert_eq!(
         s.v.challenge(Some("invalid_token")),
-        "DPoP algs=\"ES256 ES384 PS256 PS384 PS512\", error=\"invalid_token\""
+        "DPoP algs=\"ES384 PS256 PS384 PS512\", error=\"invalid_token\""
     );
 }
 

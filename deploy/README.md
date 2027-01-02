@@ -72,7 +72,10 @@ unconfined (an administrator runs it).
    (a Unix socket, or TCP with TLS and `ca`). The schema is created and migrated at start.
    Over TCP the server signs in with a client certificate (`certificate`, `private_key`;
    pg_hba `hostssl commscraft commscraft <net> cert`, certificate CN = database user); on a
-   Unix socket with `peer`. A password in the connection string is refused.
+   Unix socket with `peer`. A password in the connection string is refused. The server agrees
+   only P-384 key exchange: PostgreSQL 17 and older name one curve, so set
+   `ssl_ecdh_curve = 'secp384r1'` (the default `prime256v1` no longer connects; PostgreSQL 18
+   takes a list: `ssl_groups = 'SecP384r1MLKEM1024:secp384r1'` where its OpenSSL has ML-KEM).
    For high availability run PostgreSQL with synchronous replication and automatic failover
    (e.g. Patroni, or CloudNativePG on Kubernetes; `synchronous_mode` so that no confirmed
    write is lost) and name every database host: `host=db1,db2,db3`. The server uses only the
@@ -143,7 +146,11 @@ the server is a resource server only and never sees passwords. Needs `[websocket
 1. At the provider: a public client (`client_id`) for the CommSCraft Connect client with the
    authorization code flow and PKCE (and the device grant for the command line), DPoP-bound
    access tokens as JWT with `typ` `at+jwt`, the audience `audience`, and a claim with the user's
-   SIP address (`identity_claim`). Signing keys ES256/ES384 or PS256/384/512 with RSA ≥ 3000 bits.
+   SIP address (`identity_claim`). Signing keys ES384 or PS256/384/512 with RSA ≥ 3000 bits (not
+   ES256: curves under 384 bits are disallowed for new signatures after 2027-12-31); the provider
+   must list ES384 among `dpop_signing_alg_values_supported` (Keycloak: realm keys
+   `ecdsa-generated` with `ecdsaEllipticCurveKey` P-384 or `rsa-generated` with PS256, and the
+   client's access token signature algorithm set accordingly).
 2. `[oidc]` as in `config.example.toml`; `ca` holds the trust anchors for the provider's HTTPS.
    The server loads `<issuer>/.well-known/openid-configuration` and the key set at start and
    every 15 minutes; until the first load every token fails.
@@ -645,8 +652,8 @@ log to the SIEM, for protection against an attacker on the node.
 
 `[syslog]` sends every log line also to the SIEM's collector (SRV-SR-64): syslog messages
 (RFC 5424) over TLS with mutual authentication (RFC 5425, port 6514; TLS 1.3 preferred, 1.2
-with ECDHE and AES-GCM, the hybrid post-quantum groups SecP384r1MLKEM1024 and SecP256r1MLKEM768
-first). The message is the sealed JSON line itself, so `commscraft-core --verify-audit` checks
+with ECDHE and AES-GCM, the hybrid post-quantum group SecP384r1MLKEM1024 first, then secp384r1;
+nothing under 384 bits). The message is the sealed JSON line itself, so `commscraft-core --verify-audit` checks
 the SIEM's copy as it checks the journal (the run's `chain-start` record included; lines sent
 again after a reconnect are recognised and counted as repeated, a changed repeat is a problem).
 
@@ -681,7 +688,7 @@ module(load="imtcp" StreamDriver.Name="ossl" StreamDriver.Mode="1"
        StreamDriver.AuthMode="x509/name" PermittedPeer=["pool01.example.org"]
        StreamDriver.CAFile="/etc/rsyslog-tls/ca.pem" StreamDriver.CertFile="/etc/rsyslog-tls/siem.pem"
        StreamDriver.KeyFile="/etc/rsyslog-tls/siem.key"
-       gnutlsPriorityString="MinProtocol=TLSv1.3\nGroups=SecP384r1MLKEM1024:SecP256r1MLKEM768")
+       gnutlsPriorityString="MinProtocol=TLSv1.3\nGroups=SecP384r1MLKEM1024:secp384r1")
 template(name="core" type="string" string="%msg%\n")
 ruleset(name="core") { action(type="omfile" file="/var/log/commscraft-core.log" template="core") stop }
 input(type="imtcp" port="6514" ruleset="core")
