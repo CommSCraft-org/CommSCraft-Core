@@ -49,7 +49,9 @@ Day-to-day operation of a CommSCraft Core pool. Installation and every configura
 ## Logs and the audit chain
 
 - The journal has every line as JSON (`journalctl -u commscraft-core -o cat`); lines never carry
-  passwords, tickets, keys or message content (SRV-SR-10).
+  passwords, tickets, keys or message content (SRV-SR-10). Each line names its node (`node`:
+  the cluster node id, else the server's name); in a SIEM that collects many nodes, check each
+  node's chain on its own lines (filter by `node`, then `--verify-audit - --anchors CONFIG --node ID`).
 - Check the chain regularly and after every incident, against the anchors:
   `journalctl -u commscraft-core -o cat | sudo -u commscraft commscraft-core --verify-audit - --anchors CONFIG`
   (journalctl as root or a journal reader; the verifier as `commscraft`, which opens the store

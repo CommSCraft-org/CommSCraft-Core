@@ -1399,6 +1399,13 @@ impl Roles {
 }
 
 impl Config {
+    /// This node's id: the cluster node id, else the server's name (audit lines and anchors).
+    pub fn node_id(&self) -> String {
+        self.cluster
+            .as_ref()
+            .map_or_else(|| self.server.fqdn.clone(), |c| c.node.clone())
+    }
+
     /// The node's roles: as configured, else derived from the sections (the behaviour before
     /// roles existed: a front end with whatever else is configured).
     pub fn roles(&self) -> Roles {

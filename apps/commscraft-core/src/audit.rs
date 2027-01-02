@@ -22,6 +22,15 @@ struct Writer {
 
 static WRITER: Mutex<Option<Writer>> = Mutex::new(None);
 
+/// GS++ DET.3.1.1 (where): this node's id, named in every line from the chain's start on (the
+/// configuration is read before it; only the line of a configuration error names none).
+static NODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Names `node` in every later line (once per process; a second call changes nothing).
+pub fn set_node(node: &str) {
+    let _ = NODE.set(node.to_string());
+}
+
 /// SRV-SR-45: failures of the log output and of the state file, and whether the last line
 /// could not be written (the node then reports not ready).
 static WRITE_FAILURES: AtomicU64 = AtomicU64::new(0);
@@ -131,12 +140,20 @@ pub fn escape(s: &str) -> String {
     out
 }
 
-pub fn line(kind: &str, fields: &[(&str, String)]) {
-    let ts = unix_now();
+/// The line without its closing brace (the chain adds `seq` and `chain`).
+fn open_line(ts: u64, kind: &str, node: Option<&str>, fields: &[(&str, String)]) -> String {
     let mut s = format!("{{\"ts\":{ts},\"type\":\"{kind}\"");
+    if let Some(node) = node {
+        s.push_str(&format!(",\"node\":\"{}\"", escape(node)));
+    }
     for (k, v) in fields {
         s.push_str(&format!(",\"{k}\":\"{}\"", escape(v)));
     }
+    s
+}
+
+pub fn line(kind: &str, fields: &[(&str, String)]) {
+    let mut s = open_line(unix_now(), kind, NODE.get().map(String::as_str), fields);
     #[cfg(test)]
     if tests::capture(&s) {
         return;
@@ -667,6 +684,20 @@ pub(crate) mod tests {
         CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
         f();
         CAPTURED.with(|c| c.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// The node id follows the type, before the fields; without a cluster, no node.
+    #[test]
+    fn lines_name_the_node() {
+        let f = [("event", "sign-in".to_string())];
+        assert_eq!(
+            super::open_line(7, "audit", Some("fe-2"), &f),
+            r#"{"ts":7,"type":"audit","node":"fe-2","event":"sign-in""#
+        );
+        assert_eq!(
+            super::open_line(7, "audit", None, &f),
+            r#"{"ts":7,"type":"audit","event":"sign-in""#
+        );
     }
 
     #[test]

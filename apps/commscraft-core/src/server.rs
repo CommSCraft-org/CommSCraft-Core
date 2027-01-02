@@ -856,11 +856,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     );
     // SRV-SR-45: the audit chain's state goes to the shared store, outside the log host.
     if let Some(store) = shared.store.clone() {
-        let node = cfg
-            .cluster
-            .as_ref()
-            .map_or_else(|| cfg.server.fqdn.clone(), |c| c.node.clone());
-        tokio::spawn(anchor_audit(store, node, shared.status.clone()));
+        tokio::spawn(anchor_audit(store, cfg.node_id(), shared.status.clone()));
     }
     let (adm, st, keys) = (admission.clone(), shared.status.clone(), oidc.clone());
     tokio::spawn(async move {
