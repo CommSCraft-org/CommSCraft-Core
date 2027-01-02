@@ -190,7 +190,35 @@ impl rustls::client::ResolvesClientCert for NodeIdentity {
     }
 }
 
-/// Loads the node certificate and key: the certificate must be valid now, chain to the
+/// How far the issuer's clock may be ahead of ours: a node certificate that becomes valid within
+/// this time is not a fault. A certificate issued for a starting pod (cert-manager's CSI driver)
+/// carries the issuer's time as `notBefore`, often a second ahead of the node's.
+const ISSUER_SKEW: u64 = 300;
+
+/// Why a node certificate is not taken.
+#[derive(Debug)]
+enum Refused {
+    /// Valid only from this Unix time on, at most [`ISSUER_SKEW`] ahead.
+    NotYet(u64),
+    Invalid(String),
+}
+
+impl From<Refused> for String {
+    fn from(r: Refused) -> Self {
+        match r {
+            Refused::NotYet(from) => format!("node certificate valid only from {from}"),
+            Refused::Invalid(e) => e,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(e: String) -> Self {
+        Self::Invalid(e)
+    }
+}
+
+/// Loads the node certificate and key: the certificate must be valid at `at`, chain to the
 /// cluster CA for client and server use, name `node` and match the key.
 fn certified(
     cert: &Path,
@@ -198,17 +226,17 @@ fn certified(
     node: &str,
     provider: &rustls::crypto::CryptoProvider,
     roots: &RootCertStore,
-) -> Result<rustls::sign::CertifiedKey, String> {
+    at: rustls::pki_types::UnixTime,
+) -> Result<rustls::sign::CertifiedKey, Refused> {
     let (chain, key_der) = identity(cert, key)?;
     let Some(ee) = chain.first() else {
-        return Err(format!("{}: no certificate", cert.display()));
+        return Err(format!("{}: no certificate", cert.display()).into());
     };
     if !certificate_names(ee, node) {
-        return Err(format!("{}: does not name node {node}", cert.display()));
+        return Err(format!("{}: does not name node {node}", cert.display()).into());
     }
     let ee_cert =
         webpki::EndEntityCert::try_from(ee).map_err(|e| format!("{}: {e}", cert.display()))?;
-    let at = rustls::pki_types::UnixTime::now();
     let intermediates = chain.get(1..).unwrap_or_default();
     for usage in [
         webpki::KeyUsage::server_auth(),
@@ -224,7 +252,14 @@ fn certified(
                 None,
                 None,
             )
-            .map_err(|e| format!("{}: {e}", cert.display()))?;
+            .map_err(|e| match e {
+                webpki::Error::CertNotValidYet { time, not_before }
+                    if not_before.as_secs().saturating_sub(time.as_secs()) <= ISSUER_SKEW =>
+                {
+                    Refused::NotYet(not_before.as_secs())
+                }
+                e => Refused::Invalid(format!("{}: {e}", cert.display())),
+            })?;
     }
     let signer = provider
         .key_provider
@@ -244,8 +279,14 @@ fn read_files(cert: &Path, key: &Path) -> Option<(Vec<u8>, Vec<u8>)> {
 const IDENTITY_CHECK: Duration = Duration::from_secs(30);
 
 /// Checks the files: a changed, valid identity replaces the current one (audited); an invalid
-/// one is refused and the current one stays (a warning). `true`: replaced.
+/// one is refused and the current one stays (a warning). One that becomes valid within
+/// [`ISSUER_SKEW`] is checked again at the next look, the current one staying meanwhile.
+/// `true`: replaced.
 pub fn refresh_identity(cfg: &Cluster, id: &NodeIdentity) -> bool {
+    refresh_identity_at(cfg, id, rustls::pki_types::UnixTime::now())
+}
+
+fn refresh_identity_at(cfg: &Cluster, id: &NodeIdentity, at: rustls::pki_types::UnixTime) -> bool {
     let Some(files) = read_files(&cfg.certificate, &cfg.private_key) else {
         return false;
     };
@@ -261,6 +302,7 @@ pub fn refresh_identity(cfg: &Cluster, id: &NodeIdentity) -> bool {
         &cfg.node,
         &crate::tls::provider(),
         &id.roots,
+        at,
     ) {
         Ok(ck) => {
             match id.current.write() {
@@ -275,7 +317,14 @@ pub fn refresh_identity(cfg: &Cluster, id: &NodeIdentity) -> bool {
             ));
             true
         }
-        Err(e) => {
+        Err(Refused::NotYet(from)) => {
+            // The files stay unseen: looked at again at the next check.
+            audit::info(&format!(
+                "cluster: renewed node certificate valid from {from}, taken once it is"
+            ));
+            false
+        }
+        Err(Refused::Invalid(e)) => {
             // Not taken again until the files change once more.
             *seen = files;
             audit::warn(&format!(
@@ -283,6 +332,40 @@ pub fn refresh_identity(cfg: &Cluster, id: &NodeIdentity) -> bool {
             ));
             false
         }
+    }
+}
+
+/// The identity a node starts with. One that becomes valid within [`ISSUER_SKEW`] is taken
+/// (there is no other yet; peers accept it from its `notBefore` on and the links are dialled
+/// again until then) instead of ending the start.
+fn first_identity(
+    cfg: &Cluster,
+    provider: &rustls::crypto::CryptoProvider,
+    roots: &RootCertStore,
+    now: rustls::pki_types::UnixTime,
+) -> Result<rustls::sign::CertifiedKey, String> {
+    let load = |at| {
+        certified(
+            &cfg.certificate,
+            &cfg.private_key,
+            &cfg.node,
+            provider,
+            roots,
+            at,
+        )
+    };
+    match load(now) {
+        Err(Refused::NotYet(from)) => {
+            audit::warn(&format!(
+                "cluster: node certificate valid only in {} s (the issuer's clock is ahead)",
+                from.saturating_sub(now.as_secs())
+            ));
+            load(rustls::pki_types::UnixTime::since_unix_epoch(
+                Duration::from_secs(from),
+            ))
+            .map_err(String::from)
+        }
+        r => r.map_err(String::from),
     }
 }
 
@@ -301,13 +384,7 @@ pub fn tls_with(cfg: &Cluster) -> Result<NodeTls, String> {
     .build()
     .map_err(|e| format!("{}: {e}", cfg.ca.display()))?;
     let files = read_files(&cfg.certificate, &cfg.private_key).unwrap_or_default();
-    let ck = certified(
-        &cfg.certificate,
-        &cfg.private_key,
-        &cfg.node,
-        &provider,
-        &roots,
-    )?;
+    let ck = first_identity(cfg, &provider, &roots, rustls::pki_types::UnixTime::now())?;
     let id = Arc::new(NodeIdentity {
         current: std::sync::RwLock::new(Arc::new(ck)),
         files: Mutex::new(files),
@@ -899,7 +976,8 @@ mod tests {
 
     /// SRV-SR-37: a renewed node certificate is taken while the node runs (new handshakes use
     /// it, mutual TLS keeps working); one for another node, from another CA or not matching the
-    /// key is refused and the current one stays.
+    /// key is refused and the current one stays; one from an issuer whose clock is a little
+    /// ahead is taken at the start and at the next check.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_renewed_node_certificate_is_taken_and_a_wrong_one_refused() {
         let dir = std::env::temp_dir().join(format!("cc-renew-{}", std::process::id()));
@@ -933,8 +1011,19 @@ mod tests {
             assert!(!refresh_identity(&c1, &id), "{cert}");
             assert_eq!(current(&id), der("renew-fe01-a.pem"));
         }
-        // The renewal: B is taken.
+        // The issuer's clock a little ahead (cert-manager sets notBefore to its own time): B a
+        // second before its notBefore stays unseen and A stays; at the next check B is taken.
+        // At the start such a certificate is taken; more than the skew ahead it is refused.
+        const NOT_BEFORE: u64 = 1_797_911_610; // of the renew-* test certificates
+        let at = |t: u64| rustls::pki_types::UnixTime::since_unix_epoch(Duration::from_secs(t));
+        let a = current(&id);
         put("renew-fe01-b.pem", "renew-fe01-b-key.pem");
+        let (provider, roots) = (crate::tls::provider(), roots(&c1.ca).unwrap());
+        assert!(first_identity(&c1, &provider, &roots, at(NOT_BEFORE - 1)).is_ok());
+        assert!(first_identity(&c1, &provider, &roots, at(NOT_BEFORE - ISSUER_SKEW - 1)).is_err());
+        assert!(!refresh_identity_at(&c1, &id, at(NOT_BEFORE - 1)));
+        assert_eq!(current(&id), a);
+        // The renewal: B is taken (the same files, looked at again).
         assert!(refresh_identity(&c1, &id));
         assert_eq!(current(&id), der("renew-fe01-b.pem"));
         // fe02 connects to fe01 with mutual TLS and sees B.
