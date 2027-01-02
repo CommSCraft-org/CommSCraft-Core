@@ -443,26 +443,42 @@ fn start_turn(
 }
 
 /// Runs a node without a front end (media, edge, relay) until its role ends or the process is
-/// asked to stop (SIGTERM from systemd or Kubernetes, SIGINT). It ends at once: its links close,
-/// so the front ends move a media node's conferences now (the clients join again on another
-/// node) instead of when the grace period ends in SIGKILL. There is nothing to drain: a media
-/// node keeps no registrations, and its legs cannot move without the clients.
+/// asked to stop (SIGTERM from systemd or Kubernetes, SIGINT), instead of running on until the
+/// grace period ends in SIGKILL (as PID 1 in a container it ignores a signal it has no handler
+/// for). A media node ends at once (`linger` zero): its links close, so the front ends move its
+/// conferences now and the clients join again on another node; it keeps no registrations and
+/// its legs cannot move without the clients. An edge or relay carries clients' connections
+/// and allocations: it reports not ready first and serves on for `linger`
+/// (`[health] stop_linger_seconds`), so load balancers take it out first, then ends.
 async fn until_stopped(
     role: impl std::future::Future<Output = Result<(), String>>,
+    linger: Duration,
+    status: &Mutex<Status>,
 ) -> Result<(), String> {
     let mut term = signal(SignalKind::terminate()).map_err(|e| format!("SIGTERM: {e}"))?;
     let mut int = signal(SignalKind::interrupt()).map_err(|e| format!("SIGINT: {e}"))?;
+    tokio::pin!(role);
     tokio::select! {
-        r = role => r,
-        _ = term.recv() => {
-            audit::info("shutting down");
-            Ok(())
+        r = &mut role => return r,
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    if !linger.is_zero() {
+        if let Ok(mut s) = status.lock() {
+            s.draining = true;
         }
-        _ = int.recv() => {
-            audit::info("shutting down");
-            Ok(())
+        audit::info(&format!(
+            "stopping: not ready, serving {} s more",
+            linger.as_secs()
+        ));
+        tokio::select! {
+            r = &mut role => return r,
+            _ = tokio::time::sleep(linger) => {}
+            _ = int.recv() => {}
         }
     }
+    audit::info("shutting down");
+    Ok(())
 }
 
 pub async fn run(cfg: Config) -> Result<(), String> {
@@ -582,18 +598,27 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         });
         if roles.edge {
             let revocations = shared.relay_revocations.get().cloned();
-            return until_stopped(crate::edge::run(
-                cfg.clone(),
-                shared.status.clone(),
-                handoff,
-                revocations,
-            ))
+            return until_stopped(
+                crate::edge::run(cfg.clone(), shared.status.clone(), handoff, revocations),
+                cfg.stop_linger(),
+                &shared.status,
+            )
             .await;
         }
         if roles.media {
-            return until_stopped(crate::medialink::serve(cfg.clone())).await;
+            return until_stopped(
+                crate::medialink::serve(cfg.clone()),
+                Duration::ZERO,
+                &shared.status,
+            )
+            .await;
         }
-        return until_stopped(std::future::pending::<Result<(), String>>()).await;
+        return until_stopped(
+            std::future::pending::<Result<(), String>>(),
+            cfg.stop_linger(),
+            &shared.status,
+        )
+        .await;
     }
     let (core_tx, core_rx) = mpsc::channel::<ToCore>(4096);
     let membership = start_cluster(&cfg, &shared, core_tx.clone()).await?;
@@ -1685,12 +1710,43 @@ mod tests {
     /// the front ends move its conferences then).
     #[tokio::test]
     async fn a_node_without_a_front_end_ends_with_its_role() {
-        assert_eq!(super::until_stopped(async { Ok(()) }).await, Ok(()));
+        let status = super::Mutex::new(super::Status::default());
+        let zero = std::time::Duration::ZERO;
         assert_eq!(
-            super::until_stopped(async { Err("listen failed".to_string()) }).await,
+            super::until_stopped(async { Ok(()) }, zero, &status).await,
+            Ok(())
+        );
+        assert_eq!(
+            super::until_stopped(async { Err("listen failed".to_string()) }, zero, &status).await,
             Err("listen failed".to_string())
         );
     }
+
+    /// An edge or relay stopped by SIGTERM reports not ready at once and serves on for its
+    /// linger, then ends (the signal is sent to this test process; the handler is in place
+    /// before, so the process does not end).
+    #[tokio::test]
+    async fn an_edge_reports_not_ready_and_serves_on_before_it_stops() {
+        let status = std::sync::Arc::new(super::Mutex::new(super::Status::default()));
+        let s = status.clone();
+        let linger = std::time::Duration::from_millis(1500);
+        let stop =
+            tokio::spawn(
+                async move { super::until_stopped(std::future::pending(), linger, &s).await },
+            );
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let pid = std::process::id().to_string();
+        let sent = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status();
+        assert!(sent.is_ok_and(|s| s.success()));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(status.lock().unwrap().draining, "not ready at once");
+        assert!(!stop.is_finished(), "serving during the linger");
+        let r = tokio::time::timeout(std::time::Duration::from_secs(3), stop).await;
+        assert!(matches!(r, Ok(Ok(Ok(())))), "ended after the linger");
+    }
+
     #[test]
     fn draining_ends_when_empty_alone_or_late() {
         use super::drained;

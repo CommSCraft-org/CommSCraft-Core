@@ -439,7 +439,12 @@ grype 0.87 or later).
 
 **Health.** `[health] listen` serves `GET /livez` and `GET /readyz` over HTTPS with the SIP
 certificate and without authentication; the answers say only live, ready or not ready (not
-ready until the SIP listener is up, and while draining).
+ready until the SIP listener is up, and while draining). An edge or relay node stopped with
+SIGTERM reports not ready at once and serves on for `[health] stop_linger_seconds` (default
+15 s; none without `[health]`) before it closes its ports: let the load balancer in front check `/readyz`, and set the
+linger to at least its check interval times the failures it counts (HAProxy `inter 2s fall 3`:
+6 s), plus a margin, and below the stop timeout (systemd `TimeoutStopSec`, Kubernetes grace
+period). A media node ends at once: the front ends reach it directly.
 
 **Compose.** `deploy/container/compose.yaml` runs one node with PostgreSQL (Docker Compose or
 Podman Compose). Put `config.toml`, the SIP certificate and key, `krb5.conf` and

@@ -776,6 +776,19 @@ pub struct AdminEntry {
 #[serde(deny_unknown_fields)]
 pub struct Health {
     pub listen: SocketAddr,
+    /// How long an edge or relay serves on after SIGTERM while `/readyz` says 503, so that load
+    /// balancers take it out first: at least their check interval times the failures they
+    /// count, plus a margin, and below the grace period (Kubernetes 30 s by default). 1 … 60 s.
+    #[serde(default = "default_stop_linger")]
+    pub stop_linger_seconds: u64,
+}
+
+/// The linger with `[health]` but without `stop_linger_seconds`: above common checks of load
+/// balancers (e.g. every 2 s, 3 failures; or every 5 s, 2 failures) and within the grace period.
+pub const DEFAULT_STOP_LINGER: u64 = 15;
+
+fn default_stop_linger() -> u64 {
+    DEFAULT_STOP_LINGER
 }
 
 /// SIP over secure WebSocket (RFC 7118) for the CommSCraft client, e.g. behind an ingress on 443.
@@ -1618,6 +1631,13 @@ impl Config {
             return Err("server.fqdn is not a host name".into());
         }
         self.websocket_url()?;
+        if self
+            .health
+            .as_ref()
+            .is_some_and(|h| !(1..=60).contains(&h.stop_linger_seconds))
+        {
+            return Err("health.stop_linger_seconds must be 1 … 60".into());
+        }
         if let Some(o) = &self.oidc {
             o.check()?;
             if self.websocket.is_none() && self.edge_link.is_none() {
@@ -2035,6 +2055,12 @@ impl Config {
                 })
             })
             .collect()
+    }
+
+    /// How long an edge or relay serves on after SIGTERM (`[health] stop_linger_seconds`):
+    /// nothing without `[health]`, where no probe could report it not ready.
+    pub fn stop_linger(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.health.as_ref().map_or(0, |h| h.stop_linger_seconds))
     }
 
     /// The `wss://` URL named in `/.well-known/commscraft` (SRV-SR-28 checked); `None` when SIP
@@ -2485,6 +2511,35 @@ sdes = false
         assert!(admin("approval_ttl_seconds = 299", &two).is_err());
         assert!(admin("approval_ttl_seconds = 86401", &two).is_err());
         assert!(admin("dual_control = [\"other\"]", &two).is_err());
+    }
+
+    /// SRV-SR-56: the stop linger of an edge or relay: none without `[health]`, else 1 … 60 s.
+    #[test]
+    fn the_stop_linger_is_bounded() {
+        let c = Config::parse(GOOD).unwrap();
+        assert_eq!(c.stop_linger().as_secs(), 0, "no probe, no linger");
+        let with = |h: &str| {
+            Config::parse(&format!(
+                "{GOOD}\n[health]\nlisten = \"127.0.0.1:8444\"\n{h}\n"
+            ))
+        };
+        assert_eq!(
+            with("").unwrap().stop_linger().as_secs(),
+            DEFAULT_STOP_LINGER
+        );
+        assert_eq!(
+            with("stop_linger_seconds = 30")
+                .unwrap()
+                .stop_linger()
+                .as_secs(),
+            30
+        );
+        for bad in ["stop_linger_seconds = 0", "stop_linger_seconds = 61"] {
+            assert!(
+                with(bad).unwrap_err().contains("stop_linger_seconds"),
+                "{bad}"
+            );
+        }
     }
 
     /// SRV-SR-28: the URL of `/.well-known/commscraft` is checked when the file is read.
