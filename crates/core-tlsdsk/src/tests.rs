@@ -227,3 +227,36 @@ fn the_configuration_is_tls12_aes_gcm_only() {
         ]
     );
 }
+
+/// Measurement (release build, `--ignored`): the server's share of one TLS-DSK handshake,
+/// both legs, as the core task runs it.
+#[test]
+#[ignore]
+fn measure_the_server_side_of_a_handshake() {
+    let dir = std::env::temp_dir().join(format!("tlsdsk-measure-{}", std::process::id()));
+    identity(&pki().user_issuer, "alice@example.com")
+        .store(&dir)
+        .unwrap();
+    let n = 200u32;
+    let mut server_time = std::time::Duration::ZERO;
+    for _ in 0..n {
+        let mut c = client(commscraft_tlsdsk::Identity::load(&dir, 0).unwrap());
+        let mut s = server().start().unwrap();
+        let hello = c.hello().unwrap();
+        let t = std::time::Instant::now();
+        let TlsStep::Continue(flight) = s.step(&hello).unwrap() else {
+            panic!()
+        };
+        server_time += t.elapsed();
+        let TlsDskStep::Send(cf) = c.step(&flight).unwrap() else {
+            panic!()
+        };
+        let t = std::time::Instant::now();
+        let TlsStep::Finished { .. } = s.step(&cf).unwrap() else {
+            panic!()
+        };
+        server_time += t.elapsed();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!("server side per handshake: {:?}", server_time / n);
+}
