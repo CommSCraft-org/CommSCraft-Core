@@ -16,6 +16,7 @@
 //! | PUT | `/v1/rooms/<guid>` body `{"domain": "…", "name": "…", …}` (see [`PutRoom`]) | chat |
 //! | DELETE | `/v1/rooms/<guid>` (with its chats) | chat |
 //! | DELETE | `/v1/users/<sip>` | users |
+//! | POST | `/v1/users/<sip>/certificates/revoke` (every user certificate issued until now) | users |
 
 use crate::{percent_decode, Request, Response};
 use commscraft_core_auth::normalise_aor;
@@ -208,6 +209,12 @@ pub enum AdminAudit {
     UserDeleted {
         admin: String,
         sip: String,
+    },
+    /// SRV-SR-67: the user certificates of `sip` issued until `until` are revoked.
+    CertificatesRevoked {
+        admin: String,
+        sip: String,
+        until: u64,
     },
     RoomPut {
         admin: String,
@@ -1174,6 +1181,7 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
     let need = match (method.as_str(), req.path.as_str()) {
         ("GET", "/v1/status" | "/metrics" | USERS | ROOMS | APPROVALS) => Some(Role::Read),
         ("PUT" | "DELETE", p) if p.starts_with("/v1/users/") => Some(Role::Users),
+        ("POST", p) if revoke_path(p).is_some() => Some(Role::Users),
         ("PUT" | "DELETE", p) if p.starts_with("/v1/rooms/") => Some(Role::Chat),
         ("POST", OIDC_REFRESH | OIDC_INVALIDATE) => Some(Role::System),
         _ => None,
@@ -1192,6 +1200,52 @@ pub async fn handle(req: &Request, fingerprint: &str, cx: &Context<'_>) -> Outco
         return request_approval(area, &method, req, admin, cx).await;
     }
     dispatch(&method, &req.path, &req.body, &admin.name, cx).await
+}
+
+/// SRV-SR-67: the raw address segment of `/v1/users/<sip>/certificates/revoke`.
+fn revoke_path(p: &str) -> Option<&str> {
+    p.strip_prefix("/v1/users/")?
+        .strip_suffix("/certificates/revoke")
+        .filter(|s| !s.is_empty() && !s.contains('/'))
+}
+
+/// SRV-SR-67: revokes every user certificate of the address issued until now (a user who keeps
+/// the account gets a new one from the certificate service). Not subject to the
+/// four-eyes rule: it only takes access away, and waiting for a second administrator would
+/// keep a stolen certificate usable.
+async fn revoke_certificates(raw: &str, admin: &str, cx: &Context<'_>) -> Outcome {
+    let Some(sip) = percent_decode(raw)
+        .and_then(|s| normalise_aor(&s))
+        .filter(|s| in_domains(s, cx.domains))
+    else {
+        return Outcome::plain(Response::error(400, "not a SIP address of this server"));
+    };
+    // No certificate is older than the longest validity plus the back-dating.
+    let oldest = commscraft_core_certprov::MAX_VALIDITY_DAYS
+        .saturating_mul(86_400)
+        .saturating_add(commscraft_core_certprov::SKEW);
+    match cx
+        .store
+        .revoke_certificates(&sip, cx.now, cx.now.saturating_sub(oldest))
+        .await
+    {
+        Ok(()) => Outcome {
+            response: Response::json(
+                200,
+                &serde_json::json!({ "sip": sip, "revoked_until": cx.now }),
+            ),
+            audit: Some(AdminAudit::CertificatesRevoked {
+                admin: admin.to_string(),
+                sip,
+                until: cx.now,
+            }),
+            reload: true,
+            rooms: false,
+            oidc: None,
+            approval_audit: None,
+        },
+        Err(_) => Outcome::plain(Response::error(503, "store unavailable")),
+    }
 }
 
 /// Carries out a request an administrator with the needed role made (`admin`: their name).
@@ -1218,6 +1272,9 @@ async fn dispatch(method: &str, path: &str, body: &[u8], admin: &str, cx: &Conte
         )),
         (m, p) if p == ROOMS || p.starts_with("/v1/rooms/") => {
             rooms(m, p, &req.body, &admin.name, cx).await
+        }
+        ("POST", p) if revoke_path(p).is_some() => {
+            revoke_certificates(revoke_path(p).unwrap_or_default(), &admin.name, cx).await
         }
         ("GET", USERS) => match cx.store.users().await {
             Ok(users) => {
@@ -1708,6 +1765,60 @@ mod tests {
 
     fn body(o: &Outcome) -> serde_json::Value {
         serde_json::from_slice(&o.response.body).unwrap()
+    }
+
+    /// SRV-SR-67: role users revokes an address's certificates (stored, audited, reloaded),
+    /// also under the four-eyes rule for users; others are refused, foreign addresses too.
+    #[test]
+    fn certificates_are_revoked_by_the_users_role() {
+        run(async {
+            let store = Store::open_sqlite(Path::new(":memory:")).unwrap();
+            let admins = admins();
+            let domains = vec!["example.org".to_string()];
+            let cx = Context {
+                admins: &admins,
+                domains: &domains,
+                store: &store,
+                status: Status::default(),
+                now: 40_000_000,
+                oidc: false,
+                dual_control: &[Area::Users],
+                approval_ttl: 3600,
+                new_id: [0; 16],
+            };
+            let path = "/v1/users/sip%3Aalice%40example.org/certificates/revoke";
+            let o = handle(&req("POST", path, ""), &"aa".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 403);
+            assert!(!o.reload);
+            let o = handle(&req("POST", path, ""), &"bb".repeat(32), &cx).await;
+            assert_eq!(o.response.status, 200, "{:?}", body(&o));
+            assert_eq!(body(&o)["revoked_until"], 40_000_000);
+            assert!(o.reload);
+            assert!(matches!(
+                o.audit,
+                Some(AdminAudit::CertificatesRevoked { ref admin, ref sip, until: 40_000_000 })
+                    if admin == "operator" && sip == "sip:alice@example.org"
+            ));
+            assert_eq!(
+                store.certificate_revocations().await.unwrap(),
+                vec![("sip:alice@example.org".to_string(), 40_000_000)]
+            );
+            for bad in [
+                "/v1/users/sip%3Aalice%40other.org/certificates/revoke",
+                "/v1/users/alice/certificates/revoke",
+            ] {
+                let o = handle(&req("POST", bad, ""), &"bb".repeat(32), &cx).await;
+                assert_eq!(o.response.status, 400, "{bad}");
+            }
+            for unknown in [
+                "/v1/users//certificates/revoke",
+                "/v1/users/a/b/certificates/revoke",
+                "/v1/users/sip%3Aalice%40example.org/certificates",
+            ] {
+                let o = handle(&req("POST", unknown, ""), &"bb".repeat(32), &cx).await;
+                assert_eq!(o.response.status, 404, "{unknown}");
+            }
+        });
     }
 
     #[test]

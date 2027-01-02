@@ -68,6 +68,7 @@ impl Acceptor for ServerKerberos {
             principal: principal.to_string(),
             mic: Box::new(SharedMic::of(principal)),
             lifetime: Some(36_000),
+            valid_from: None,
         })
     }
 }
@@ -75,6 +76,10 @@ impl Acceptor for ServerKerberos {
 struct Dir;
 
 impl Directory for Dir {
+    fn certificate_valid(&self, _principal: &str, _valid_from: u64) -> bool {
+        true
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         matches!(
             (principal, aor),

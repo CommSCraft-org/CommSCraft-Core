@@ -606,6 +606,16 @@ pub fn admin(a: &commscraft_core_web::admin::AdminAudit, peer: SocketAddr) {
                 ("peer", peer),
             ],
         ),
+        AdminAudit::CertificatesRevoked { admin, sip, until } => line(
+            "audit",
+            &[
+                ("event", "admin-certificates-revoked".into()),
+                ("admin", admin.clone()),
+                ("aor", sip.clone()),
+                ("until", until.to_string()),
+                ("peer", peer),
+            ],
+        ),
         AdminAudit::UserDeleted { admin, sip } => line(
             "audit",
             &[

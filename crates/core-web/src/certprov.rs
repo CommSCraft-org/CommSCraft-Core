@@ -128,7 +128,15 @@ pub fn handle(req: &Request, principal: &str, cx: &Context<'_>) -> (Response, Ce
     {
         return refused(&refusal(Code::InvalidSipUri));
     }
-    match cx.issuer.issue(&parsed, cx.now, cx.serial) {
+    // SRV-SR-67: back-dated as far as a revocation of the address allows (a certificate
+    // issued now must not count as issued before a revocation of this second).
+    let entity = format!("sip:{}", parsed.entity.to_ascii_lowercase());
+    let Some(not_before) = (cx.now.saturating_sub(commscraft_core_certprov::SKEW)..=cx.now)
+        .find(|t| cx.directory.certificate_valid(&entity, *t))
+    else {
+        return refused(&refusal(Code::InternalError));
+    };
+    match cx.issuer.issue_from(&parsed, not_before, cx.now, cx.serial) {
         Ok(der) => {
             let mut serial = cx.serial;
             if let Some(b) = serial.first_mut() {

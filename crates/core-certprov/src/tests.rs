@@ -88,6 +88,17 @@ fn the_client_gets_a_certificate_it_can_use() {
         rustls_pki_types::pem::PemObject::from_pem_slice(ca_pem.as_bytes()).unwrap();
     let (_, ca) = x509_parser::parse_x509_certificate(&ca_der).unwrap();
     cert.verify_signature(Some(ca.public_key())).unwrap();
+
+    // SRV-SR-67: notBefore as asked, only within the back-dating.
+    let der = issuer.issue_from(&req, now - 299, now, [0xff; 16]).unwrap();
+    let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+    assert_eq!(cert.validity().not_before.timestamp(), (now - 299) as i64);
+    for bad in [now + 1, now - SKEW - 1] {
+        assert_eq!(
+            issuer.issue_from(&req, bad, now, [0xff; 16]),
+            Err(Code::InternalError)
+        );
+    }
 }
 
 #[test]

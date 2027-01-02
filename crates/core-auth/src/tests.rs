@@ -41,6 +41,7 @@ impl Acceptor for TestAcceptor {
             principal: principal.to_string(),
             mic: Box::new(TestMic(KEY)),
             lifetime: Some(36_000),
+            valid_from: None,
         })
     }
 }
@@ -48,6 +49,10 @@ impl Acceptor for TestAcceptor {
 struct Dir;
 
 impl Directory for Dir {
+    fn certificate_valid(&self, _principal: &str, _valid_from: u64) -> bool {
+        true
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         principal == "alice@EXAMPLE.TEST" && aor == "sip:alice@example.test"
     }
@@ -419,6 +424,7 @@ impl TlsDskHandshake for ScriptHandshake {
                         principal: principal.to_string(),
                         mic: Box::new(TestMic(KEY)),
                         lifetime: Some(86_400),
+                        valid_from: None,
                     },
                 })
             }
@@ -438,6 +444,10 @@ impl TlsDskAcceptor for ScriptAcceptor {
 struct TlsDir;
 
 impl Directory for TlsDir {
+    fn certificate_valid(&self, _principal: &str, _valid_from: u64) -> bool {
+        true
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         principal == "sip:alice@example.test" && aor == "sip:alice@example.test"
     }
@@ -728,6 +738,7 @@ impl NtlmExchange for FakeNtlm {
             principal: "alice@EXAMPLE.TEST".into(),
             mic: Box::new(TestMic(KEY)),
             lifetime: None,
+            valid_from: None,
         })
     }
 }

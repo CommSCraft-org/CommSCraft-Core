@@ -577,6 +577,7 @@ commscraft-core-admin status
 commscraft-core-admin user-put sip:bob@example.org bob@EXAMPLE.ORG
 commscraft-core-admin users
 commscraft-core-admin user-delete sip:bob@example.org
+commscraft-core-admin user-revoke-certificates sip:bob@example.org  # TLS-DSK certificates issued until now
 commscraft-core-admin metrics        # OpenMetrics text
 commscraft-core-admin oidc-refresh   # role system: fetch the provider's key set now
 commscraft-core-admin oidc-invalidate k1  # role system: never use key k1 (none named: drop all)
@@ -594,6 +595,9 @@ commscraft-core-admin approvals                    # what waits, with the reques
 commscraft-core-admin approve <id>                 # by another administrator: in effect
 commscraft-core-admin reject <id>                  # by another one, or withdrawn by the first
 ```
+
+Revoking an address's TLS-DSK certificates (SRV-SR-67) takes effect at once, without
+approval: it only takes access away.
 
 Approval by the requester and approval without the role are refused, and so is approval after
 `approval_ttl_seconds` (default 1 h). Every request, approval, rejection and refusal is in the

@@ -152,11 +152,19 @@ impl Shared {
 
     /// Rebuilds the directory from the configuration and the store.
     pub async fn reload(&self) -> Result<usize, String> {
-        let stored = match &self.store {
-            Some(s) => s.users().await.map_err(|e| e.to_string())?,
-            None => Vec::new(),
+        let (stored, revoked) = match &self.store {
+            Some(s) => (
+                s.users().await.map_err(|e| e.to_string())?,
+                s.certificate_revocations()
+                    .await
+                    .map_err(|e| e.to_string())?,
+            ),
+            None => (Vec::new(), Vec::new()),
         };
-        let d = self.cfg.directory(&stored);
+        let d = self
+            .cfg
+            .directory(&stored)
+            .with_certificate_revocations(revoked);
         let n = stored.len();
         match self.directory.write() {
             Ok(mut w) => *w = d,
@@ -170,6 +178,14 @@ impl Shared {
 pub struct SharedDirectory(pub Arc<RwLock<Directory>>);
 
 impl commscraft_core_auth::Directory for SharedDirectory {
+    fn certificate_valid(&self, principal: &str, valid_from: u64) -> bool {
+        // A poisoned lock fails closed.
+        self.0
+            .read()
+            .map(|d| d.certificate_valid(principal, valid_from))
+            .unwrap_or(false)
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         // A poisoned lock fails closed.
         self.0

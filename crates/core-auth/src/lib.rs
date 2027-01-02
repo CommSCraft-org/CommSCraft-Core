@@ -186,6 +186,10 @@ pub struct Accepted {
     pub mic: Box<dyn Mic + Send>,
     /// Seconds the client's ticket stays valid, if known.
     pub lifetime: Option<u64>,
+    /// SRV-SR-67: the start of the credential's validity (Unix seconds) for a credential the
+    /// server revokes by its issue time (a TLS-DSK user certificate: its notBefore); `None` for
+    /// the others.
+    pub valid_from: Option<u64>,
 }
 
 /// GSS_Accept_sec_context for one authentication protocol (§3.3.5.2 step 4).
@@ -197,6 +201,10 @@ pub trait Acceptor {
 /// users identified through authentication protocol processing to the address-of-records").
 pub trait Directory {
     fn may_use(&self, principal: &str, aor: &str) -> bool;
+    /// SRV-SR-67: whether a certificate of `principal` valid from `valid_from` (its notBefore,
+    /// Unix seconds) is still valid – false once the certificates of that principal issued
+    /// until then were revoked. Required (no default), so no wrapper can forget to pass it on.
+    fn certificate_valid(&self, principal: &str, valid_from: u64) -> bool;
     /// True if `aor` is an enabled user (routing answers 480 for it, 404 otherwise).
     fn knows(&self, _aor: &str) -> bool {
         false
@@ -288,6 +296,19 @@ struct Sa {
     /// TLS-DSK: the handshake is done, the first signed request (third round trip) has not come
     /// yet; authorization and replacement of older SAs happen then (§3.3.5.2 steps 7–10).
     fresh: bool,
+    /// SRV-SR-67: the start of the credential's validity, if it can be revoked by that.
+    valid_from: Option<u64>,
+}
+
+impl Sa {
+    /// SRV-SR-34, SRV-SR-67: the directory still lets this SA's principal use its address
+    /// with its credential.
+    fn allowed(&self, directory: &dyn Directory) -> bool {
+        directory.may_use(&self.principal, &self.aor)
+            && self
+                .valid_from
+                .is_none_or(|t| directory.certificate_valid(&self.principal, t))
+    }
 }
 
 pub struct Authenticator {
@@ -622,6 +643,7 @@ impl Authenticator {
                 window: ReplayWindow::default(),
                 waiting: false,
                 fresh: false,
+                valid_from: None,
             },
         );
         Outcome::Authenticated {
@@ -923,6 +945,7 @@ impl Authenticator {
             window: ReplayWindow::default(),
             waiting: false,
             fresh: false,
+            valid_from: accepted.valid_from,
         };
         sa.opaque = match opaque {
             Some(o) => o,
@@ -960,7 +983,7 @@ impl Authenticator {
         let id = SaId(self.next);
         self.next = self.next.saturating_add(1);
         // Step 9: is the principal allowed to use the From address?
-        if !directory.may_use(&sa.principal, &aor) {
+        if !sa.allowed(directory) {
             let principal = sa.principal.clone();
             self.sas.insert(id, sa);
             let mut reply = response(req, 403, "Forbidden", None);
@@ -1090,6 +1113,7 @@ impl Authenticator {
                     window: ReplayWindow::default(),
                     waiting: true,
                     fresh: true,
+                    valid_from: accepted.valid_from,
                 };
                 let id = SaId(self.next);
                 self.next = self.next.saturating_add(1);
@@ -1167,7 +1191,7 @@ impl Authenticator {
             // TLS-DSK third round trip (§3.3.5.2 steps 9–10): the certificate names the SIP
             // address itself; the directory decides whether that address may sign in.
             sa.fresh = false;
-            if principal != aor || !directory.may_use(&principal, &aor) {
+            if principal != aor || !sa.allowed(directory) {
                 self.sas.insert(id, sa);
                 let mut reply = response(req, 403, "Forbidden", None);
                 let _ = self.sign(id, &mut reply, now, rng);
@@ -1505,7 +1529,7 @@ impl Authenticator {
         let gone: Vec<(SaId, ConnId, String)> = self
             .sas
             .iter()
-            .filter(|(_, s)| !directory.may_use(&s.principal, &s.aor))
+            .filter(|(_, s)| !s.allowed(directory))
             .map(|(id, s)| (*id, s.conn, s.aor.clone()))
             .collect();
         let mut conns: Vec<(ConnId, String)> = Vec::new();

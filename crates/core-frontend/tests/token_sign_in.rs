@@ -26,6 +26,10 @@ impl Acceptor for NoKerberos {
 struct Dir;
 
 impl Directory for Dir {
+    fn certificate_valid(&self, _principal: &str, _valid_from: u64) -> bool {
+        true
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         principal == aor && aor == "sip:alice@example.test"
     }

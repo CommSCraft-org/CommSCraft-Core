@@ -30,3 +30,4 @@ commscraft-ocauthws = { workspace = true }
 commscraft-tlsdsk = { workspace = true }
 rcgen = { version = "0.14.7", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1.54.2", features = ["rt"] }
+x509-parser = "0.18.1"

@@ -4,6 +4,7 @@
 //! commscraft-core-admin [options] status | metrics | users
 //! commscraft-core-admin [options] user-put <sip> <principal> [--disabled]
 //! commscraft-core-admin [options] user-delete <sip>
+//! commscraft-core-admin [options] user-revoke-certificates <sip>
 //! commscraft-core-admin [options] rooms
 //! commscraft-core-admin [options] room-put <guid> <domain> <name> [--description TEXT]
 //!     [--auditorium] [--open] [--disabled] [--members SIP,…] [--managers SIP,…]
@@ -38,7 +39,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 
 const USAGE: &str =
     "usage: commscraft-core-admin [--url URL] [--ca FILE] [--cert FILE] [--key FILE] [--connect HOST:PORT] \
-status | metrics | users | user-put <sip> <principal> [--disabled] | user-delete <sip> | rooms | \
+status | metrics | users | user-put <sip> <principal> [--disabled] | user-delete <sip> | user-revoke-certificates <sip> | rooms | \
 room-put <guid> <domain> <name> [--description TEXT] [--auditorium] [--open] [--disabled] \
 [--members SIP,...] [--managers SIP,...] [--presenters SIP,...] | room-delete <guid> | \
 oidc-refresh | oidc-invalidate [<kid> ...] | approvals | approve <id> | reject <id> | e2ee-key <file>";
@@ -146,6 +147,12 @@ fn request(command: &[String]) -> Result<(&'static str, String, Vec<u8>), String
             )
         }
         ["user-delete", sip] => ("DELETE", format!("/v1/users/{}", segment(sip)), Vec::new()),
+        // SRV-SR-67: every user certificate of the address issued until now.
+        ["user-revoke-certificates", sip] => (
+            "POST",
+            format!("/v1/users/{}/certificates/revoke", segment(sip)),
+            Vec::new(),
+        ),
         ["rooms"] => ("GET", "/v1/rooms".into(), Vec::new()),
         ["room-put", guid, domain, name, rest @ ..] => (
             "PUT",
@@ -381,6 +388,14 @@ mod tests {
         // A path in a SIP address cannot escape its segment.
         let (_, p, _) = request(&s(&["user-delete", "../../metrics"])).unwrap();
         assert_eq!(p, "/v1/users/..%2F..%2Fmetrics");
+        let (m, p, _) = request(&s(&["user-revoke-certificates", "sip:a@example.org"])).unwrap();
+        assert_eq!(
+            (m, p.as_str()),
+            (
+                "POST",
+                "/v1/users/sip%3Aa%40example.org/certificates/revoke"
+            )
+        );
     }
 
     #[test]

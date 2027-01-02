@@ -62,7 +62,8 @@ Day-to-day operation of a CommSCraft Core pool. Installation and every configura
 ## Users and administrators
 
 - Users who may sign in are in `[[users]]` or the store, changed through the admin API
-  (`user-put [--disabled]`, `user-delete`); the four-eyes principle and approvals are in
+  (`user-put [--disabled]`, `user-delete`, `user-revoke-certificates` for the TLS-DSK
+  certificates of an address, SRV-SR-67); the four-eyes principle and approvals are in
   `deploy/README.md`, "Admin API". A disabled or deleted user is revoked on every node within
   `[store] directory_poll_seconds` (SRV-SR-34). The address book import (`[ldap]`) only feeds
   the address book.

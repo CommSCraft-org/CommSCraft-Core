@@ -73,9 +73,20 @@ impl Acceptor for NoKerberos {
     }
 }
 
-struct Dir;
+/// alice may sign in; `revoked_until`: her certificates issued until then are revoked
+/// (SRV-SR-67; compared with the notBefore plus the issuer's back-dating, as the server does).
+#[derive(Default)]
+struct Dir {
+    revoked_until: Option<u64>,
+}
 
 impl Directory for Dir {
+    fn certificate_valid(&self, principal: &str, valid_from: u64) -> bool {
+        assert_eq!(principal, "sip:alice@example.test");
+        self.revoked_until
+            .is_none_or(|t| valid_from.saturating_add(300) > t)
+    }
+
     fn may_use(&self, principal: &str, aor: &str) -> bool {
         principal == "sip:alice@example.test" && aor == "sip:alice@example.test"
     }
@@ -103,6 +114,7 @@ impl ClientRandom for ClientRng {
 
 struct Lab {
     core: Core,
+    dir: Dir,
     client_roots: Arc<RootCertStore>,
     issuer: CertIssuer,
 }
@@ -139,6 +151,7 @@ fn lab() -> Lab {
     client_roots.add(server_ca.der().clone()).unwrap();
     Lab {
         core,
+        dir: Dir::default(),
         client_roots: Arc::new(client_roots),
         issuer: CertIssuer::from_pem(&user_ca.pem(), &user_key.serialize_pem(), 180).unwrap(),
     }
@@ -203,7 +216,7 @@ fn sign_in(
             commscraft_sip_msg::parse(&req.to_bytes().unwrap(), &Default::default()).unwrap();
         let mut env = Env {
             acceptor: &mut NoKerberos,
-            directory: &Dir,
+            directory: &lab.dir,
             rng: &mut rng,
         };
         for o in lab.core.on_message(1, &wire, t, &mut env) {
@@ -263,7 +276,7 @@ fn the_commscraft_registrar_signs_in_with_tls_dsk() {
     let wire = commscraft_sip_msg::parse(&bye.to_bytes().unwrap(), &Default::default()).unwrap();
     let mut env = Env {
         acceptor: &mut NoKerberos,
-        directory: &Dir,
+        directory: &lab.dir,
         rng: &mut Lcg(9),
     };
     let out = lab.core.on_message(1, &wire, now(), &mut env);
@@ -316,4 +329,50 @@ fn without_a_certificate_the_client_is_sent_to_the_certificate_service() {
         "{dbg}"
     );
     assert!(lab.core.registrar().is_empty());
+}
+
+#[test]
+fn a_revoked_certificate_gets_403_and_a_new_one_signs_in() {
+    let mut lab = lab();
+    let id = identity(&lab.issuer, "alice@example.test");
+    // SRV-SR-67: every certificate of alice issued until now is revoked.
+    lab.dir.revoked_until = Some(now());
+    let mut c = client(&lab, Some(id));
+    let (events, audit, codes) = sign_in(&mut lab, &mut c);
+    assert_eq!(codes.last(), Some(&403), "{events:?}");
+    assert!(audit.iter().any(|a| matches!(
+        a,
+        AuditEvent::Rejected { principal: Some(p), .. } if p == "sip:alice@example.test"
+    )));
+    assert!(lab.core.registrar().is_empty());
+    assert!(lab.core.authenticator().is_empty());
+
+    // A certificate issued after the revocation signs in.
+    lab.dir.revoked_until = Some(now() - 1);
+    let id = identity(&lab.issuer, "alice@example.test");
+    let mut c = client(&lab, Some(id));
+    let (_, _, codes) = sign_in(&mut lab, &mut c);
+    assert_eq!(codes.last(), Some(&200));
+}
+
+#[test]
+fn revoking_the_certificate_ends_the_session() {
+    let mut lab = lab();
+    let id = identity(&lab.issuer, "alice@example.test");
+    let mut c = client(&lab, Some(id));
+    let (_, _, codes) = sign_in(&mut lab, &mut c);
+    assert_eq!(codes.last(), Some(&200));
+    assert_eq!(lab.core.registrar().len(), 1);
+    // Nothing changed: the session stays.
+    assert!(lab.core.revoke(&lab.dir, now(), &mut Lcg(1)).is_empty());
+    // The certificate is revoked: the session ends and its connection closes.
+    lab.dir.revoked_until = Some(now());
+    let out = lab.core.revoke(&lab.dir, now(), &mut Lcg(1));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::Audit(AuditEvent::SessionRevoked { aor, .. }) if aor == "sip:alice@example.test"
+    )));
+    assert!(out.iter().any(|o| matches!(o, Output::Close(1))));
+    assert!(lab.core.registrar().is_empty());
+    assert!(lab.core.authenticator().is_empty());
 }

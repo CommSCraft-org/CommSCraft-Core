@@ -233,6 +233,17 @@ pub struct Events {
     pub elsewhere: Notify,
 }
 
+/// The users with their revision, and the certificate revocations (SRV-SR-67; read after the
+/// users: a revocation made in between is already in, and its revision makes the next poll
+/// load again).
+async fn load(
+    store: &commscraft_core_store::Store,
+) -> Result<(Vec<commscraft_core_store::User>, u64, Vec<(String, u64)>), String> {
+    let (users, revision) = bounded(store.users_at()).await?;
+    let revoked = bounded(store.certificate_revocations()).await?;
+    Ok((users, revision, revoked))
+}
+
 /// The watch task. `core`: the front end's core (none on a relay-only node).
 pub async fn watch(
     shared: Shared,
@@ -267,6 +278,12 @@ pub async fn watch(
         .read()
         .map(|d| d.aors().clone())
         .unwrap_or_default();
+    // SRV-SR-67: the certificate revocations loaded last (at first those of the start).
+    let mut certificates: Vec<(String, u64)> = shared
+        .directory
+        .read()
+        .map(|d| d.certificate_revocations())
+        .unwrap_or_default();
     // Whether the last read failed: the first failure and the return are logged.
     let mut out = false;
     let mut tick = tokio::time::interval(poll);
@@ -290,8 +307,11 @@ pub async fn watch(
         let step = w.polled(read.ok(), crate::server::now());
         let (users, revision) = match step {
             Step::Nothing => continue,
-            Step::Load => match bounded(store.users_at()).await {
-                Ok((u, r)) => (u, Some(r)),
+            Step::Load => match load(&store).await {
+                Ok((u, r, c)) => {
+                    certificates = c;
+                    (u, Some(r))
+                }
                 Err(e) => {
                     out = true;
                     crate::audit::warn(&format!("directory: cannot load the users: {e}"));
@@ -303,7 +323,11 @@ pub async fn watch(
             },
             Step::FailClosed => (Vec::new(), None),
         };
-        let d = shared.cfg.directory(&users);
+        // SRV-SR-67: failing closed keeps the revocations loaded last (none is lifted).
+        let d = shared
+            .cfg
+            .directory(&users)
+            .with_certificate_revocations(certificates.clone());
         let now_allowed = d.aors().clone();
         let poisoned = match shared.directory.write() {
             Ok(mut g) => {

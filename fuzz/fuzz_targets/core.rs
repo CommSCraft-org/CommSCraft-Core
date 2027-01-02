@@ -27,12 +27,17 @@ impl Acceptor for Krb {
             principal: "alice@EXAMPLE.TEST".into(),
             mic: Box::new(Open),
             lifetime: Some(3600),
+            valid_from: None,
         })
     }
 }
 
 struct Dir;
 impl Directory for Dir {
+    fn certificate_valid(&self, _principal: &str, _valid_from: u64) -> bool {
+        true
+    }
+
     fn may_use(&self, p: &str, aor: &str) -> bool {
         p == "alice@EXAMPLE.TEST" && aor == "sip:alice@example.test"
     }

@@ -152,6 +152,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (node, run, seq)
     );
     CREATE INDEX audit_anchors_ts ON audit_anchors (node, ts);",
+    // 9: SRV-SR-67: the user certificates of an address issued until `revoked_until` are
+    // revoked (one row per address, the latest revocation; changes raise the revision).
+    "CREATE TABLE certificate_revocations (
+        sip TEXT PRIMARY KEY,
+        revoked_until BIGINT NOT NULL
+    );",
 ];
 
 /// Raises the directory's revision (in the transaction of a change of `sip_users`).
@@ -1011,6 +1017,89 @@ impl Store {
                     > 0
             }
         })
+    }
+
+    /// SRV-SR-67: revokes every user certificate of `sip` issued until `until` (Unix seconds).
+    /// A later revocation of the same address replaces an earlier one, never the other way
+    /// round; rows older than any certificate can be (`forget_before`) are removed. Raises the
+    /// directory's revision, so every node ends the sessions of those certificates.
+    pub async fn revoke_certificates(
+        &self,
+        sip: &str,
+        until: u64,
+        forget_before: u64,
+    ) -> Result<(), Error> {
+        if !sip_ok(sip) {
+            return Err(Error::Invalid("sip"));
+        }
+        let (until, forget) = (to_i64(until), to_i64(forget_before));
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let mut c = self.sqlite()?;
+                let tx = c.transaction()?;
+                tx.execute(
+                    "INSERT INTO certificate_revocations (sip, revoked_until) VALUES (?1, ?2)
+                     ON CONFLICT (sip) DO UPDATE SET
+                     revoked_until = max(certificate_revocations.revoked_until, excluded.revoked_until)",
+                    rusqlite::params![sip, until],
+                )?;
+                tx.execute(
+                    "DELETE FROM certificate_revocations WHERE revoked_until < ?1",
+                    [forget],
+                )?;
+                tx.execute(RAISE_REVISION, [])?;
+                tx.commit()?;
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    let mut c = self.pg().await?;
+                    let tx = c.transaction().await?;
+                    tx.execute(
+                        "INSERT INTO certificate_revocations (sip, revoked_until) VALUES ($1, $2)
+                         ON CONFLICT (sip) DO UPDATE SET revoked_until =
+                         GREATEST(certificate_revocations.revoked_until, EXCLUDED.revoked_until)",
+                        &[&sip, &until],
+                    )
+                    .await?;
+                    tx.execute(
+                        "DELETE FROM certificate_revocations WHERE revoked_until < $1",
+                        &[&forget],
+                    )
+                    .await?;
+                    tx.execute(RAISE_REVISION, &[]).await?;
+                    Ok(tx.commit().await?)
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// SRV-SR-67: every address whose certificates issued until a time are revoked, with that
+    /// time.
+    pub async fn certificate_revocations(&self) -> Result<Vec<(String, u64)>, Error> {
+        let sql = "SELECT sip, revoked_until FROM certificate_revocations ORDER BY sip";
+        match &self.backend {
+            Backend::Sqlite(_) => {
+                let c = self.sqlite()?;
+                let mut st = c.prepare(sql)?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, to_u64(r.get(1)?))))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            }
+            Backend::Postgres(_) => {
+                self.retry(|| async {
+                    Ok(self
+                        .pg()
+                        .await?
+                        .query(sql, &[])
+                        .await?
+                        .iter()
+                        .map(|r| (r.get(0), to_u64(r.get(1))))
+                        .collect())
+                })
+                .await
+            }
+        }
     }
 }
 

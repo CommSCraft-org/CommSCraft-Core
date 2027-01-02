@@ -149,7 +149,7 @@ impl Handshake {
             .peer_certificates()
             .and_then(|c| c.first())
             .ok_or("no client certificate")?;
-        let (entity, not_after) = identity(cert.as_ref())?;
+        let (entity, not_before, not_after) = identity(cert.as_ref())?;
         let mut block = Zeroizing::new([0u8; 128]);
         self.conn
             .export_keying_material(&mut block[..], KEY_LABEL, None)
@@ -167,6 +167,8 @@ impl Handshake {
             principal: format!("sip:{entity}"),
             mic: Box::new(mic),
             lifetime: Some(not_after.saturating_sub((self.now)())),
+            // SRV-SR-67: the directory may have revoked the certificates issued until then.
+            valid_from: Some(not_before),
         })
     }
 }
@@ -198,9 +200,9 @@ impl TlsDskHandshake for Handshake {
     }
 }
 
-/// The SIP address (`user@domain`, lower case) from the subject CN and the certificate's end of
-/// validity (Unix seconds). The chain was verified by rustls; this only reads it.
-pub fn identity(der: &[u8]) -> Result<(String, u64), String> {
+/// The SIP address (`user@domain`, lower case) from the subject CN and the certificate's start
+/// and end of validity (Unix seconds). The chain was verified by rustls; this only reads it.
+pub fn identity(der: &[u8]) -> Result<(String, u64, u64), String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).map_err(|e| e.to_string())?;
     let mut cns = cert.subject().iter_common_name();
     let cn = cns
@@ -221,8 +223,9 @@ pub fn identity(der: &[u8]) -> Result<(String, u64), String> {
     if !ok {
         return Err("the CN is not a SIP address".into());
     }
+    let not_before = u64::try_from(cert.validity().not_before.timestamp()).unwrap_or(0);
     let not_after = u64::try_from(cert.validity().not_after.timestamp()).unwrap_or(0);
-    Ok((entity, not_after))
+    Ok((entity, not_before, not_after))
 }
 
 /// HMAC-SHA256 with the TLS-DSK keys: the server signs with the server key and checks the
