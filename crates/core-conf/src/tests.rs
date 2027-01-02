@@ -2289,10 +2289,13 @@ mod e2ee {
             status(&ds(&mut e, ALICE, "ea", "ca", &ta, &by(vec![variant], 1))),
             400
         );
-        assert_eq!(
-            status(&ds(&mut e, ALICE, "ea", "ca", &ta, &by(vec![], u64::MAX))),
-            400
-        );
+        // A commit on another epoch goes to the service, which answers Stale (so a committer
+        // that is behind catches up), whoever sends it.
+        let out = ds(&mut e, BOB, "eb", "cb", &tb, &by(vec![ALICE.into()], 0));
+        assert_eq!(status(&out), 200);
+        assert_eq!(got(&out, BOB, "cb"), vec![DsMessage::Stale { epoch: 1 }]);
+        let out = ds(&mut e, ALICE, "ea", "ca", &ta, &by(vec![], u64::MAX));
+        assert_eq!(got(&out, ALICE, "ca"), vec![DsMessage::Stale { epoch: 1 }]);
         // Not a message for the service, and not a message at all.
         assert_eq!(
             status(&ds(&mut e, BOB, "eb", "cb", &tb, &DsMessage::Committer)),

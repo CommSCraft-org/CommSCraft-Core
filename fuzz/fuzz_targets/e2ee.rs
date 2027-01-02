@@ -8,9 +8,10 @@
 //! parts comes back whole, the service sends only to who is a member before or after the
 //! message (the committer, the members, the ones it welcomes), and its member list never holds
 //! anyone twice. What the Core refuses before the service (`core-conf`: a creation at another
-//! epoch than 0; a commit not from the committer, at the last epoch, naming someone twice, adding
-//! a member or one who left and was not removed yet, or removing a non-member) never reaches it
-//! here either.
+//! epoch than 0; a commit on the current epoch not from the committer, at the last epoch, naming
+//! someone twice, adding a member or one who left and was not removed yet, or removing a
+//! non-member) never reaches it here either; a commit on another epoch goes to the service,
+//! which answers it Stale.
 #![no_main]
 use commscraft_e2ee::ds::{Ds, Out};
 use commscraft_e2ee::wire::{Assembler, CredentialRequest, CredentialResponse, DsMessage};
@@ -54,7 +55,7 @@ impl Core {
         let members = self.ds.members();
         match m {
             DsMessage::Created { epoch } => *epoch != 0,
-            DsMessage::Commit { epoch, added, removed, .. } => {
+            DsMessage::Commit { epoch, added, removed, .. } if self.ds.epoch() == Some(*epoch) => {
                 self.ds.committer() != Some(uri)
                     || *epoch == u64::MAX
                     || twice(added)

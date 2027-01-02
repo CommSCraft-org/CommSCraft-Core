@@ -735,11 +735,13 @@ Every rule has an ID `SRV-SR-nn` and regression tests in [security-tests.md](sec
   - One commit per epoch, the first wins; only members commit; welcomes only to participants
     that asked to join and were offered; at most 100 members (the client's SR-101, SR-108).
     The focus keeps the service consistent with the group it serves before the service sees
-    a message: a creation at another epoch than 0 and a commit at the last epoch get 400; a
-    whole commit not from the committer gets 403 (as parts do); a commit that names an added
-    or removed member twice, adds someone who is a member already (the creator can get itself
-    offered by joining twice before its creation) or who left and whose leaf no commit has
-    removed yet (unless it removes it too), or removes someone who is not a member, gets 400.
+    a message: a creation at another epoch than 0 gets 400. On the current epoch, a whole
+    commit not from the committer gets 403 (as parts do), and a commit at the last epoch or
+    one that names an added or removed member twice, adds someone who is a member already
+    (the creator can get itself offered by joining twice before its creation) or who left and
+    whose leaf no commit has removed yet (unless it removes it too), or removes someone who is
+    not a member, gets 400. A commit on another epoch goes on to the service, which answers it
+    Stale, so a committer that is behind catches up.
     Otherwise a member could be listed twice, kept after it leaves, removed again after it
     came back, or the committer changed without knowing it, and the meeting's group stuck.
   - One endpoint per user is the member; a join of another endpoint of the same user replaces

@@ -216,12 +216,14 @@ impl Group {
             // The client library creates its group at epoch 0 (a later one could reach the
             // last epoch, where the next commit has none).
             DsMessage::Created { epoch } if *epoch != 0 => return Err(BAD),
+            // A commit on another epoch goes on: the service answers it Stale, which is what
+            // lets a committer that is behind catch up (it keeps its commit on an error).
             DsMessage::Commit {
                 epoch,
                 added,
                 removed,
                 ..
-            } => {
+            } if self.ds.epoch() == Some(*epoch) => {
                 // Only the committer commits (as for parts): another member removing it would
                 // leave the service with a committer that does not know it is one.
                 if self.ds.committer() != Some(aor) {
