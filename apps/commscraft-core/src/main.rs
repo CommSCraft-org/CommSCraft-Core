@@ -55,11 +55,7 @@ fn anchors_for(
     since: u64,
 ) -> Result<Vec<commscraft_core_audit::Anchor>, String> {
     let cfg = load_for(config, node)?;
-    let node = node.map(str::to_string).unwrap_or_else(|| {
-        cfg.cluster
-            .as_ref()
-            .map_or_else(|| cfg.server.fqdn.clone(), |c| c.node.clone())
-    });
+    let node = node.map_or_else(|| cfg.node_id(), str::to_string);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -253,14 +249,17 @@ fn main() -> ExitCode {
             // Written when the server ends (Ctrl-C): the heap at its largest, by call site.
             #[cfg(feature = "heap-profile")]
             let _profiler = dhat::Profiler::new_heap();
-            audit::init();
+            // The configuration first, so that the chain's first line names the node too.
             let cfg = match load_for(path, args.get(2).copied()) {
                 Ok(c) => c,
                 Err(e) => {
+                    audit::init();
                     audit::fatal(&e);
                     return ExitCode::from(1);
                 }
             };
+            audit::set_node(&cfg.node_id());
+            audit::init();
             let rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()

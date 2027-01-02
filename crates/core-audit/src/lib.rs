@@ -25,6 +25,22 @@ use sha2::{Digest, Sha256};
 
 pub const SEED: [u8; 32] = [0; 32];
 
+/// JSON string escaping (RFC 8259 §7).
+pub fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 || c == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -66,17 +82,19 @@ pub struct Anchor {
 }
 
 impl Chain {
-    /// A new run. `previous` is the last chain value of the previous run, if known. Returns the
-    /// chain and the `chain-start` record to write first.
-    pub fn start(previous: Option<[u8; 32]>, ts: u64) -> (Self, String) {
+    /// A new run. `previous` is the last chain value of the previous run, if known; `node` the
+    /// writer's node, named in the record. Returns the chain and the `chain-start` record to
+    /// write first.
+    pub fn start(previous: Option<[u8; 32]>, ts: u64, node: Option<&str>) -> (Self, String) {
         let mut c = Self {
             seq: 0,
             prev: previous.unwrap_or(SEED),
             run: SEED,
         };
         let prev = previous.map_or_else(|| "none".to_string(), |p| hex(&p));
+        let node = node.map_or_else(String::new, |n| format!(",\"node\":\"{}\"", escape(n)));
         let line = c.seal(&format!(
-            "{{\"ts\":{ts},\"type\":\"chain-start\",\"prev\":\"{prev}\""
+            "{{\"ts\":{ts},\"type\":\"chain-start\"{node},\"prev\":\"{prev}\""
         ));
         c.run = c.prev;
         (c, line)
@@ -342,7 +360,7 @@ mod tests {
     use super::*;
 
     fn run(previous: Option<[u8; 32]>, n: usize) -> (Chain, Vec<String>) {
-        let (mut c, first) = Chain::start(previous, 100);
+        let (mut c, first) = Chain::start(previous, 100, None);
         let mut lines = vec![first];
         for i in 0..n {
             lines.push(c.seal(&format!(
@@ -366,7 +384,7 @@ mod tests {
         lines.push(c.seal("{\"ts\":200,\"type\":\"audit\",\"event\":\"x\""));
         anchors.push(c.anchor());
         // Restart: the next run continues the chain.
-        let (mut c2, second) = Chain::start(Some(parse_state(&c.last()).unwrap()), 300);
+        let (mut c2, second) = Chain::start(Some(parse_state(&c.last()).unwrap()), 300, None);
         lines.push(second);
         lines.push(c2.seal("{\"ts\":301,\"type\":\"audit\",\"event\":\"y\""));
         anchors.push(c2.anchor());
@@ -380,7 +398,7 @@ mod tests {
         let first_run = &lines[..5];
         assert!(matches!(&all(first_run)[..], [Problem::MissingRun(_)]));
         // The log rewritten from scratch with a consistent chain: the anchors differ.
-        let (mut f, forged_start) = Chain::start(None, 100);
+        let (mut f, forged_start) = Chain::start(None, 100, None);
         let mut forged = vec![forged_start];
         for i in 0..4 {
             forged.push(f.seal(&format!("{{\"ts\":{},\"type\":\"audit\"", 101 + i)));
@@ -389,7 +407,7 @@ mod tests {
         assert!(!all(&forged).is_empty());
         // One line changed and the rest of its run recomputed: the anchor of that run differs.
         let mut changed = lines.clone();
-        let (mut g, s0) = Chain::start(None, 100);
+        let (mut g, s0) = Chain::start(None, 100, None);
         changed[0] = s0;
         for (i, line) in changed.iter_mut().enumerate().take(5).skip(1) {
             *line = g.seal(&format!(
@@ -401,7 +419,7 @@ mod tests {
             .iter()
             .any(|p| matches!(p, Problem::MissingRun(_) | Problem::AnchorMismatch(_))));
         // A run without a predecessor (the state file lost) after others: a gap.
-        let (_, lost) = Chain::start(None, 400);
+        let (_, lost) = Chain::start(None, 400, None);
         let mut fresh = lines.clone();
         fresh.push(lost);
         assert!(matches!(&check(&fresh).problems[..], [Problem::Gap(8)]));
@@ -417,6 +435,19 @@ mod tests {
         let r = check(&lines);
         assert_eq!(r.problems, []);
         assert_eq!((r.lines, r.runs, r.fresh_runs), (10, 2, 1));
+    }
+
+    /// The chain-start record names the node (escaped) and verifies like any other.
+    #[test]
+    fn a_run_named_by_its_node_verifies() {
+        let (mut c, first) = Chain::start(None, 100, Some("fe-\"1"));
+        assert!(
+            first.starts_with(r#"{"ts":100,"type":"chain-start","node":"fe-\"1","prev":"none","#)
+        );
+        let lines = vec![first, c.seal(r#"{"ts":101,"type":"info","node":"fe-1""#)];
+        let r = check(&lines);
+        assert_eq!(r.problems, []);
+        assert_eq!((r.lines, r.runs), (2, 1));
     }
 
     #[test]
@@ -469,7 +500,7 @@ mod tests {
         lines.extend(other);
         assert_eq!(check(&lines).problems, [Problem::Gap(4)]);
         let (_, mut lines) = run(None, 2);
-        let (_, fresh) = Chain::start(None, 200);
+        let (_, fresh) = Chain::start(None, 200, None);
         lines.push(fresh);
         assert_eq!(check(&lines).problems, [Problem::Gap(4)]);
     }
@@ -481,18 +512,18 @@ mod tests {
         let (c1, mut lines) = run(None, 2);
         let backed_up = parse_state(&c1.last()).unwrap();
         // The run after the backup.
-        let (c2, second) = Chain::start(Some(backed_up), 200);
+        let (c2, second) = Chain::start(Some(backed_up), 200, None);
         lines.push(second);
         let kept = parse_state(&c2.last()).unwrap();
         let mut keeping = lines.clone();
         // Restored with the backup's state file.
-        let (_, restored) = Chain::start(Some(backed_up), 300);
+        let (_, restored) = Chain::start(Some(backed_up), 300, None);
         lines.push(restored);
         let r = check(&lines);
         // One gap; the restored run names a predecessor, so it is no fresh start.
         assert_eq!((r.problems, r.fresh_runs), (vec![Problem::Gap(5)], 1));
         // Restored with the state file the node kept.
-        let (_, continued) = Chain::start(Some(kept), 300);
+        let (_, continued) = Chain::start(Some(kept), 300, None);
         keeping.push(continued);
         assert!(check(&keeping).problems.is_empty());
     }
