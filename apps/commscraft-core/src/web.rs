@@ -6,6 +6,7 @@
 
 use crate::audit;
 use crate::config::{Config, Directory};
+use commscraft_core_frontend::Source;
 use commscraft_core_store::Store;
 use commscraft_core_web::admin::{self, Admin, Status};
 use commscraft_core_web::autodiscover;
@@ -56,6 +57,54 @@ pub struct Shared {
     pub core_keys: Arc<Vec<[u8; 48]>>,
     /// Revocations for the relays on the edges (SRV-SR-59), with `[edge_link]` and a relay.
     pub edge_revocations: Option<Arc<crate::directory::Recent>>,
+    /// SRV-SR-02: failed sign-ins at the web services, per source.
+    pub http_lockout: Arc<HttpLockout>,
+}
+
+/// SRV-SR-02: failed sign-ins at the HTTPS services (certificate service, address book
+/// services; Negotiate and access tokens) counted per source with the SIP core's source policy
+/// (GS++ BER.3.11): once a source reaches the threshold its further requests with credentials
+/// get 429 with Retry-After (RFC 6585 §4) until the block ends; the block doubles up to its
+/// longest. Identity is never proven on these failures, so nothing is counted per principal
+/// (that would let anyone lock out anyone).
+pub struct HttpLockout(Mutex<commscraft_core_frontend::lockout::Lockout<Source>>);
+
+impl HttpLockout {
+    pub fn new(policy: commscraft_core_frontend::LockoutPolicy) -> Self {
+        Self(Mutex::new(commscraft_core_frontend::lockout::Lockout::new(
+            policy,
+            commscraft_core_frontend::MAX_TRACKED,
+        )))
+    }
+
+    /// The answer for a blocked source, if `peer` is blocked at `now` (a poisoned lock refuses,
+    /// fail closed).
+    pub fn refuse(&self, peer: SocketAddr, now: u64) -> Option<Response> {
+        let until = match self.0.lock() {
+            Ok(l) => l.blocked_until(&Source::from(peer.ip()), now)?,
+            Err(_) => now.saturating_add(1),
+        };
+        let mut r = Response::new(429, "text/plain", Vec::new());
+        r.headers
+            .push(("retry-after", until.saturating_sub(now).max(1).to_string()));
+        Some(r)
+    }
+
+    /// A failed sign-in from `peer`; audits a block that starts now.
+    pub fn failed(&self, peer: SocketAddr, now: u64) {
+        let source = Source::from(peer.ip());
+        let until = self.0.lock().ok().and_then(|mut l| l.failure(&source, now));
+        if let Some(until) = until {
+            audit::event(
+                &commscraft_core_frontend::AuditEvent::Blocked {
+                    conn: None,
+                    subject: format!("web source {source}"),
+                    until,
+                },
+                Some(peer),
+            );
+        }
+    }
 }
 
 /// Issuer and HTTP Kerberos acceptor of the certificate service.
@@ -409,6 +458,10 @@ async fn cert_request(
         Step::Respond(resp) => return resp,
         Step::Authenticate(t) => t,
     };
+    // SRV-SR-02: a blocked source gets no further attempt.
+    if let Some(resp) = shared.http_lockout.refuse(peer, crate::server::now()) {
+        return resp;
+    }
     let k = svc.clone();
     let accepted = tokio::task::spawn_blocking(move || {
         let mut acceptor = k.kerberos.lock().map_err(|_| "lock".to_string())?;
@@ -421,6 +474,7 @@ async fn cert_request(
             audit::warn(&format!(
                 "certificate service: Kerberos token not accepted (peer {peer})"
             ));
+            shared.http_lockout.failed(peer, crate::server::now());
             return certprov::unauthorized();
         }
     };
@@ -531,6 +585,10 @@ async fn book_with_token(
             .map(|(_, v)| v.as_str())
             .collect()
     };
+    // SRV-SR-02: a blocked source gets no further attempt.
+    if let Some(resp) = shared.http_lockout.refuse(peer, crate::server::now()) {
+        return Err(resp);
+    }
     let htu = format!("{base}{}", r.path);
     let checked = verifier.check_request(
         &values("authorization"),
@@ -548,6 +606,7 @@ async fn book_with_token(
                     "address book service: access token refused: {} (peer {peer})",
                     refusal.reason
                 ));
+                shared.http_lockout.failed(peer, crate::server::now());
                 return Err(book_challenge(shared, refusal.error, outside));
             }
         },
@@ -557,6 +616,7 @@ async fn book_with_token(
                 "address book service: access token refused: {} (peer {peer})",
                 refusal.reason
             ));
+            shared.http_lockout.failed(peer, crate::server::now());
             return Err(book_challenge(shared, refusal.error, outside));
         }
     };
@@ -626,6 +686,10 @@ async fn book_request(
         Ok(t) => t,
         Err(_) => return book_challenge(shared, None, false),
     };
+    // SRV-SR-02: a blocked source gets no further attempt.
+    if let Some(resp) = shared.http_lockout.refuse(peer, crate::server::now()) {
+        return resp;
+    }
     let accepted = tokio::task::spawn_blocking(move || {
         let mut acceptor = kerberos.lock().map_err(|_| "lock".to_string())?;
         commscraft_core_auth::Acceptor::accept(&mut *acceptor, &token).map(|a| a.principal)
@@ -637,6 +701,7 @@ async fn book_request(
             audit::warn(&format!(
                 "address book service: Kerberos token not accepted (peer {peer})"
             ));
+            shared.http_lockout.failed(peer, crate::server::now());
             return book_challenge(shared, None, false);
         }
     };
@@ -789,7 +854,40 @@ pub fn meet_config(
 
 #[cfg(test)]
 mod tests {
-    use super::{challenge, names_dpop, Request};
+    use super::{challenge, names_dpop, HttpLockout, Request};
+
+    /// SRV-SR-02: failed web sign-ins block their source (IPv6 by /64) after the threshold with
+    /// 429 and Retry-After; other sources and the time after the block go on.
+    #[test]
+    fn failed_web_sign_ins_block_the_source() {
+        let l = HttpLockout::new(commscraft_core_frontend::LockoutPolicy {
+            threshold: 3,
+            window: 300,
+            block: 60,
+            max_block: 3600,
+        });
+        let a: std::net::SocketAddr = "192.0.2.7:4000".parse().unwrap();
+        let b: std::net::SocketAddr = "192.0.2.8:4000".parse().unwrap();
+        for _ in 0..2 {
+            l.failed(a, 1000);
+        }
+        assert!(l.refuse(a, 1000).is_none());
+        l.failed(a, 1001);
+        let r = l.refuse(a, 1001).unwrap();
+        assert_eq!(r.status, 429);
+        assert_eq!(r.headers, [("retry-after", "60".to_string())]);
+        assert!(l.refuse(b, 1001).is_none());
+        assert!(l.refuse(a, 1061).is_none());
+        let v6 = |p: u16, host: &str| -> std::net::SocketAddr {
+            format!("[2001:db8:0:1::{host}]:{p}").parse().unwrap()
+        };
+        for i in 0..3 {
+            l.failed(v6(1, &format!("{i}")), 2000);
+        }
+        assert!(l.refuse(v6(9, "ffff"), 2000).is_some());
+        let other: std::net::SocketAddr = "[2001:db8:0:2::1]:1".parse().unwrap();
+        assert!(l.refuse(other, 2000).is_none());
+    }
 
     /// SRV-SR-60: from outside, only the DPoP challenge.
     #[test]

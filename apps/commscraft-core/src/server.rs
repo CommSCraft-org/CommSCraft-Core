@@ -483,6 +483,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
             _ => None,
         },
         core_keys: Arc::new(core_keys.clone()),
+        http_lockout: Arc::new(crate::web::HttpLockout::new(cfg.lockout.source_policy())),
     };
     let n = shared.reload().await.map_err(|e| format!("store: {e}"))?;
     audit::info(&format!(
