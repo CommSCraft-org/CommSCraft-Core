@@ -482,8 +482,9 @@ conference stays on one media node, and its first leg goes to the least loaded o
 - Network policies of their own: in only the cluster port from the front ends, the relay
   ports and the health probes; out only DNS and media.
 - When a media node is lost, the front ends end its legs with a BYE carrying
-  `Reason: SIP;cause=503`, and the clients join again on another node. Draining a
-  Kubernetes node therefore drops the media of its conferences for a moment; keep
+  `Reason: SIP;cause=503`, and the clients join again on another node. A media node ends at
+  SIGTERM at once, so a deleted pod (rolling update, node drain) moves its conferences
+  within about a second; the media of those conferences stops for that moment. Keep
   `mediaNodes.podDisruptionBudget.maxUnavailable` at 1.
 
 **Node identities in Kubernetes** (`cluster.identity`):
